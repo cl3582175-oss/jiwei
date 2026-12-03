@@ -9,7 +9,7 @@ import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
 import log from 'electron-log/main'
 import * as schema from './knowledgeSchema'
 import { defaultDataDir, readBootConfig } from '../lib/config'
-import { upgradeSnapshot } from '../lib/updateBackup'
+import { upgradeSnapshot, writePrivateSnapshot } from '../lib/updateBackup'
 import type { UpgradeNotice } from '@shared/updates'
 import { backfillLexicalSearchFields, registerPayloadFunctions } from './derivedPayloads'
 import { backfillLegacyRepresentations, LEGACY_BACKFILL_KEY } from './legacyRepresentationBackfill'
@@ -90,7 +90,7 @@ async function initializeDatabase(): Promise<DB> {
     if (!isNew && pending) {
       const target = join(backupsDir(), `pre-migrate-${Date.now()}.db`)
       log.info('[db] pending migrations, creating pre-migration backup')
-      await conn.backup(target)
+      await writePrivateSnapshot(target, (partial) => conn.backup(partial))
     }
     assertKnowledgeConnection(conn)
     validateRepresentationMetadata(conn)

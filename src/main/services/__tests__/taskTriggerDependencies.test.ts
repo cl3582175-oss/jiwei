@@ -8,7 +8,7 @@ import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TaskInput, Trigger } from '@shared/tasks'
-import { controlledContextProfile } from '../ai/__tests__/contextBudgetFixture'
+import { controlledContextProfile, controlledModelTransport } from '../ai/__tests__/contextBudgetFixture'
 
 const fixture = vi.hoisted(() => ({
   directory: '',
@@ -64,14 +64,11 @@ vi.mock('../../events', async (original) => ({
 vi.mock('../ai/embedding', async (original) => ({ ...(await original<object>()), isReady: async () => false }))
 vi.mock('../ai/model', async (original) => {
   const actual = await original<typeof import('../ai/model')>()
-  return {
-    ...actual,
-    buildModel: (options: Parameters<typeof actual.buildModel>[0]) => {
-      const built = actual.buildModel(options)
-      fixture.beforeBuild?.()
-      return { ...built, contextProfile: controlledContextProfile('fixture', fixture.contextLimit) }
-    }
-  }
+  return controlledModelTransport(actual, (options, build) => {
+    const built = build(options)
+    fixture.beforeBuild?.()
+    return { ...built, contextProfile: controlledContextProfile('fixture', fixture.contextLimit) }
+  })
 })
 
 import { openKnowledgeConnection } from '../../db/knowledgeConnection'

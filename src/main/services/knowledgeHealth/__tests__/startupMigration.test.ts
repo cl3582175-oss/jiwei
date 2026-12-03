@@ -1,5 +1,16 @@
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, readdirSync, realpathSync } from 'node:fs'
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  readdirSync,
+  realpathSync
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
@@ -85,13 +96,20 @@ describe('production database startup with real file-backed SQLite', () => {
     }
   })
   it('backs up the old database, migrates/backfills once, and restores the old snapshot equivalently', async () => {
+    const backupDirectory = join(paths.root, 'backups')
+    mkdirSync(backupDirectory)
+    if (process.platform !== 'win32') chmodSync(backupDirectory, 0o755)
     const [a, b] = await Promise.all([openDatabase(), openDatabase()])
     expect(a).toBe(b)
     expect(assertKnowledgeConnection(getSqlite())).toBe(realpathSync(join(paths.root, 'jiwei.db')))
     const first = getSqlite().prepare('SELECT * FROM representation_revisions').all()
     expect(first).toHaveLength(1)
-    const backup = readdirSync(join(paths.root, 'backups')).find((n) => n.startsWith('pre-migrate-'))!
-    const restored = new Database(join(paths.root, 'backups', backup))
+    const backup = join(
+      backupDirectory,
+      readdirSync(backupDirectory).find((n) => n.startsWith('pre-migrate-'))!
+    )
+    if (process.platform !== 'win32') expect(statSync(backup).mode & 0o777).toBe(0o600)
+    const restored = new Database(backup)
     try {
       expect(restored.prepare('SELECT text FROM blocks').get()).toEqual({ text: 'fixture-source' })
       expect(restored.prepare("SELECT name FROM sqlite_master WHERE name='representation_revisions'").get()).toBeUndefined()

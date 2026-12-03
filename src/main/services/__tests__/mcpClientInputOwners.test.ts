@@ -10,7 +10,7 @@ import { createServer, type Server, type ServerResponse } from 'node:http'
 import { McpServer, type RegisteredTool } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { z } from 'zod'
-import { controlledContextProfile } from '../ai/__tests__/contextBudgetFixture'
+import { controlledContextProfile, controlledModelTransport } from '../ai/__tests__/contextBudgetFixture'
 
 const fixture = vi.hoisted(() => ({
   directory: '',
@@ -67,13 +67,10 @@ vi.mock('electron-log/main', () => ({ default: { info() {}, warn() {}, error() {
 vi.mock('../ai/embedding', async (original) => ({ ...(await original<object>()), isReady: async () => false }))
 vi.mock('../ai/model', async (original) => {
   const actual = await original<typeof import('../ai/model')>()
-  return {
-    ...actual,
-    buildModel: (options: Parameters<typeof actual.buildModel>[0]) => ({
-      ...actual.buildModel(options),
-      contextProfile: controlledContextProfile('fixture')
-    })
-  }
+  return controlledModelTransport(actual, (options, build) => ({
+    ...build(options),
+    contextProfile: controlledContextProfile('fixture')
+  }))
 })
 
 import { openKnowledgeConnection } from '../../db/knowledgeConnection'

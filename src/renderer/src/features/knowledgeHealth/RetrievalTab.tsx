@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { Fragment, useEffect, useState, useSyncExternalStore } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { HealthInput } from '@shared/knowledgeHealthSchemas'
 import { Button } from '@/components/ui/shadcn-button'
@@ -40,8 +40,10 @@ export function RetrievalTab({ advanced }: { advanced: boolean }) {
       <Alert>
         <AlertDescription>{text('replayHelp')}</AlertDescription>
       </Alert>
-      <TraceRetentionSettings key={vaultId} vaultId={vaultId} />
-      <DetailedTraceSetting key={vaultId} />
+      <Fragment key={vaultId}>
+        <TraceRetentionSettings vaultId={vaultId} />
+        <DetailedTraceSetting />
+      </Fragment>
       <div className="flex flex-wrap items-end gap-2">
         <Field className="max-w-lg">
           <FieldLabel htmlFor="health-run-search">{text('search')}</FieldLabel>

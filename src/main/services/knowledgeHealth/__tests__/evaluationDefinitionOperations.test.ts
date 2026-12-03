@@ -255,6 +255,12 @@ it('uses numbered answer lines for new official Flash configurations and retains
   })
 
   db.prepare('UPDATE providers SET send_effort=0 WHERE id=?').run(request.judgeTarget.providerId)
+  // A frozen target promising explicit "off" cannot use the provider's unspecified default.
+  expect(await configureEvaluationDefinition(request)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } })
+  expect(await listEvaluationDefinitions({ vaultId })).toMatchObject({
+    data: { items: expect.arrayContaining([text.data, json.data]), total: { value: 2 } }
+  })
+  db.prepare("UPDATE providers SET send_effort=1, base_url='https://example.invalid' WHERE id=?").run(request.judgeTarget.providerId)
   expect(await configureEvaluationDefinition(request)).toEqual(text)
 })
 it('keeps an older frozen judge input identity unavailable and appends a new metric configuration for the revised contract', async () => {

@@ -328,6 +328,9 @@ beforeEach(() => {
   fixture.connection = db
   fixture.orm = drizzle(db)
   db.loadExtension(getLoadablePath())
+  // Exercise queue and ledger writes with the desktop vault's SQLite journal settings.
+  db.pragma('journal_mode = WAL')
+  db.pragma('synchronous = NORMAL')
   db.pragma('foreign_keys=ON')
   registerPayloadFunctions(db)
   migrate(fixture.orm, { migrationsFolder: 'resources/migrations' })

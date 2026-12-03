@@ -6,7 +6,7 @@ import { getLoadablePath } from 'sqlite-vec'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { controlledContextProfile } from '../ai/__tests__/contextBudgetFixture'
+import { controlledContextProfile, controlledModelTransport } from '../ai/__tests__/contextBudgetFixture'
 
 interface Tab {
   id: string
@@ -84,53 +84,51 @@ vi.mock('../recognize', () => ({
 }))
 vi.mock('../ai/model', async (original) => {
   const actual = await original<typeof import('../ai/model')>()
-  return {
-    buildModel: (options: Parameters<typeof actual.buildModel>[0]) => ({
-      ...actual.buildModel({
-        ...options,
-        fetch: async (_input, init) => {
-          fixture.calls.push(JSON.stringify(JSON.parse(String(init?.body)).messages))
-          fixture.beforeReturn?.()
-          const chunk = {
-              id: 'capture-' + fixture.calls.length,
-              object: 'chat.completion.chunk',
-              created: 1,
-              model: 'fixture',
-              choices: [
-                {
-                  index: 0,
-                  delta: {
-                    role: 'assistant',
-                    tool_calls: [
-                      {
-                        index: 0,
-                        id: 'capture-cue',
-                        type: 'function',
-                        function: { name: 'submit', arguments: JSON.stringify({ cue: 'ACTUAL_CAPTURE_CUE' }) }
-                      }
-                    ]
-                  },
-                  finish_reason: null
-                }
-              ]
-            },
-            end = {
-              ...chunk,
-              choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
-              usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }
-            }
-          if (fixture.chat) {
-            chunk.choices[0].delta = { role: 'assistant', content: fixture.chatReply } as never
-            end.choices[0].finish_reason = 'stop'
+  return controlledModelTransport(actual, (options, build) => ({
+    ...build({
+      ...options,
+      fetch: async (_input, init) => {
+        fixture.calls.push(JSON.stringify(JSON.parse(String(init?.body)).messages))
+        fixture.beforeReturn?.()
+        const chunk = {
+            id: 'capture-' + fixture.calls.length,
+            object: 'chat.completion.chunk',
+            created: 1,
+            model: 'fixture',
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  role: 'assistant',
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'capture-cue',
+                      type: 'function',
+                      function: { name: 'submit', arguments: JSON.stringify({ cue: 'ACTUAL_CAPTURE_CUE' }) }
+                    }
+                  ]
+                },
+                finish_reason: null
+              }
+            ]
+          },
+          end = {
+            ...chunk,
+            choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+            usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }
           }
-          return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(end)}\n\ndata: [DONE]\n\n`, {
-            headers: { 'content-type': 'text/event-stream' }
-          })
+        if (fixture.chat) {
+          chunk.choices[0].delta = { role: 'assistant', content: fixture.chatReply } as never
+          end.choices[0].finish_reason = 'stop'
         }
-      }),
-      contextProfile: controlledContextProfile('fixture')
-    })
-  }
+        return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: ${JSON.stringify(end)}\n\ndata: [DONE]\n\n`, {
+          headers: { 'content-type': 'text/event-stream' }
+        })
+      }
+    }),
+    contextProfile: controlledContextProfile('fixture')
+  }))
 })
 vi.mock('../ai/embedding', async (original) => ({ ...(await original<object>()), isReady: async () => false }))
 
