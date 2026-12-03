@@ -324,7 +324,7 @@ const handlers: Handlers = {
     info: () => appSvc.appInfo(),
     openDataDir: () => appSvc.openDataDir(),
     changeDataDir: ({ win }) => appSvc.changeDataDir(win),
-    flushDone: ({ win }) => resolveFlush(win),
+    flushDone: ({ win }, requestId, state) => resolveFlush(win, requestId, state),
     sessionEndDone: ({ win }, receipt) => resolveRendererSessionEnd(win, receipt)
   },
   vaults: {

@@ -70,7 +70,7 @@ it('runs the actual vault switch only after the live manual-draft transition exp
     focus() {},
     webContents: {
       send(event: string, value: unknown) {
-        if (event === 'event:app:flush') resolveFlush(win as unknown as BrowserWindow)
+        if (event === 'event:app:flush') resolveFlush(win as unknown as BrowserWindow, (value as { requestId: string }).requestId, 'saved')
         else events.emit(event.slice(6), value)
       }
     }

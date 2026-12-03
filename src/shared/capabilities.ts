@@ -910,7 +910,10 @@ export const capabilities = {
     info: cap<AppInfo>()({ description: '应用版本与数据目录信息', params: none }),
     openDataDir: cap<void>()({ description: '在系统文件管理器中打开数据目录', params: none }),
     changeDataDir: cap<boolean>()({ description: '把当前知识库迁移到新的空文件夹并重启', params: none }),
-    flushDone: cap<void>()({ description: '渲染进程完成保存后回复主进程', params: none }),
+    flushDone: cap<void>()({
+      description: '渲染进程报告正在保存、保存失败或已保存',
+      params: [id('requestId'), ['state', z.enum(['pending', 'saved', 'failed'])]]
+    }),
     sessionEndDone: cap<void>()({ description: '确认当前主窗口的会话结束决定', params: [['receipt', SessionEndReceiptSchema]] })
   },
   vaults: {

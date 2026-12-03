@@ -1212,8 +1212,8 @@ export interface JiweiEvents {
   'capture:deliver': import('./capture').CaptureDelivery
   'capture:changed': import('./capture').CaptureState
   'capture:release': { id: string }
-  /** 应用即将退出 / 重载：请立即保存未写入的内容，然后调用 app.flushDone() */
-  'app:flush': void
+  /** 应用即将退出 / 重载。回执必须对应本次保存请求。 */
+  'app:flush': { requestId: string }
   'app:session-end': import('./sessionEnd').SessionEndRequest
   /** 笔记派生数据（标题、字数、段落）已更新 */
   'notes:changed': { ids: string[] }

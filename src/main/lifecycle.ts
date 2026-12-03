@@ -5,27 +5,44 @@ import { SessionEndReceiptSchema, type SessionEndRequest, type SessionEndReceipt
 
 // 退出 / 重启前让渲染进程把未写入的编辑立即推送到主进程。
 
-let waiters: (() => void)[] = []
+type FlushWaiter = { win: BrowserWindow; pending(): void; finish(saved: boolean): void }
+const waiters = new Map<string, FlushWaiter>()
 
 /** 渲染进程调用 app.flushDone() 时触发 */
-export function resolveFlush(win: BrowserWindow | null): void {
-  if (!win || win !== getMainWindow()) return
-  const w = waiters
-  waiters = []
-  w.forEach((fn) => fn())
+export function resolveFlush(win: BrowserWindow | null, requestId: string, state: 'pending' | 'saved' | 'failed'): void {
+  const waiter = waiters.get(requestId)
+  if (!waiter || win !== waiter.win || win !== getMainWindow()) return
+  if (state === 'pending') waiter.pending()
+  else waiter.finish(state === 'saved')
 }
 
 export function requestRendererFlush(timeoutMs = 1500): Promise<void> {
-  const main = getMainWindow()
-  const wins = main ? [main] : []
-  if (wins.length === 0) return Promise.resolve()
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs)
-    waiters.push(() => {
-      clearTimeout(timer)
-      resolve()
-    })
-    for (const w of wins) w.webContents.send('event:app:flush')
+  const win = getMainWindow()
+  if (!win) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    // Pages without a note editor keep the original no-listener fallback. Once
+    // the editor claims the flush, a timeout is a failed save and prevents exit.
+    const requestId = randomUUID()
+    const waiter: FlushWaiter = {
+      win,
+      pending() {
+        clearTimeout(timer)
+        timer = setTimeout(() => waiter.finish(false), 30_000)
+      },
+      finish(saved) {
+        clearTimeout(timer)
+        waiters.delete(requestId)
+        if (saved) resolve()
+        else reject(new Error('RENDERER_FLUSH_FAILED'))
+      }
+    }
+    let timer = setTimeout(() => waiter.finish(true), timeoutMs)
+    waiters.set(requestId, waiter)
+    try {
+      win.webContents.send('event:app:flush', { requestId })
+    } catch {
+      waiter.finish(false)
+    }
   })
 }
 

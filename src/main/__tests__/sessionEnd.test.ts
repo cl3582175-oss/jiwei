@@ -28,7 +28,7 @@ it('requires the actual main window and current request receipt, independently o
   const [event, request] = win.webContents.send.mock.calls[0]
   expect(event).toBe('event:app:session-end')
   expect(request.reason).toBe('vault_switch')
-  lifecycle.resolveFlush(win as unknown as BrowserWindow)
+  lifecycle.resolveFlush(win as unknown as BrowserWindow, request.requestId, 'saved')
   lifecycle.resolveRendererSessionEnd({} as BrowserWindow, { requestId: request.requestId, decision: 'allow' })
   lifecycle.resolveRendererSessionEnd(win as unknown as BrowserWindow, { requestId: id, decision: 'allow' })
   await Promise.resolve()
@@ -92,10 +92,10 @@ it('keeps repeated actual quit events prevented until the current session decisi
   guard.beforeQuit({ preventDefault() {} })
   const second = win.webContents.send.mock.calls.at(-1)![1]
   lifecycle.resolveRendererSessionEnd(win as unknown as BrowserWindow, { requestId: second.requestId, decision: 'allow' })
-  await vi.waitFor(() => expect(win.webContents.send).toHaveBeenCalledWith('event:app:flush'))
+  await vi.waitFor(() => expect(win.webContents.send).toHaveBeenCalledWith('event:app:flush', { requestId: expect.any(String) }))
   expect(guard.authorized()).toBe(false)
   expect(shutdown).not.toHaveBeenCalled()
-  lifecycle.resolveFlush(win as unknown as BrowserWindow)
+  lifecycle.resolveFlush(win as unknown as BrowserWindow, win.webContents.send.mock.calls.at(-1)![1].requestId, 'saved')
   await vi.waitFor(() => expect(shutdown).toHaveBeenCalledOnce())
   const approved = { preventDefault: vi.fn() }
   guard.beforeQuit(approved)
