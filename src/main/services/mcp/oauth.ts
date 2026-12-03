@@ -8,6 +8,7 @@ import { getDb } from '../../db'
 import { mcpServers } from '../../db/schema'
 import { tr } from '../../lib/messages'
 import { openJson, sealJson } from './secrets'
+import { captureMcpInputOwner } from './inputOwner'
 
 // 远程 MCP 服务器的 OAuth 2.1 登录（动态注册 + PKCE，按 MCP 规范由官方 SDK 完成协议部分）。
 // 积微负责：保存客户端信息与令牌（钥匙串加密）、在系统浏览器里打开登录页、在 127.0.0.1 上接收回调。
@@ -115,7 +116,8 @@ export class JiweiOAuthProvider implements OAuthClientProvider {
     private serverId: string,
     /** 测试时不打开系统浏览器，而是交给调用方 */
     private open: (url: URL) => Promise<void> | void = openAuthorization,
-    private validateAuthorization?: (url: URL) => void
+    private validateAuthorization?: (url: URL) => void,
+    private assertOwner: () => void = captureMcpInputOwner(serverId).assertCurrent
   ) {}
 
   get redirectUrl(): string {
@@ -131,30 +133,38 @@ export class JiweiOAuthProvider implements OAuthClientProvider {
     }
   }
   state(): string {
+    this.assertOwner()
     this.pendingState = randomBytes(16).toString('hex')
     return this.pendingState
   }
   clientInformation(): OAuthClientInformationMixed | undefined {
+    this.assertOwner()
     return load(this.serverId).client
   }
   saveClientInformation(info: OAuthClientInformationMixed): void {
+    this.assertOwner()
     save(this.serverId, { client: info })
   }
   tokens(): OAuthTokens | undefined {
+    this.assertOwner()
     return load(this.serverId).tokens
   }
   saveTokens(tokens: OAuthTokens): void {
+    this.assertOwner()
     save(this.serverId, { tokens })
   }
   saveCodeVerifier(verifier: string): void {
+    this.assertOwner()
     save(this.serverId, { verifier })
   }
   codeVerifier(): string {
+    this.assertOwner()
     const v = load(this.serverId).verifier
     if (!v) throw new Error('No code verifier')
     return v
   }
   invalidateCredentials(scope: 'all' | 'client' | 'tokens' | 'verifier' | 'discovery'): void {
+    this.assertOwner()
     const s = load(this.serverId)
     if (scope === 'all') clearOAuth(this.serverId)
     else if (scope === 'client') save(this.serverId, { ...s, client: undefined })
@@ -162,8 +172,10 @@ export class JiweiOAuthProvider implements OAuthClientProvider {
     else if (scope === 'verifier') save(this.serverId, { ...s, verifier: undefined })
   }
   async redirectToAuthorization(url: URL): Promise<void> {
+    this.assertOwner()
     this.validateAuthorization?.(url)
     await ensureCallbackServer()
+    this.assertOwner()
     const state = url.searchParams.get('state') ?? this.pendingState
     this.codePromise = new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -174,11 +186,16 @@ export class JiweiOAuthProvider implements OAuthClientProvider {
     })
     this.opened = true
     await this.open(url)
+    this.assertOwner()
   }
   /** SDK 抛出 UnauthorizedError 之后：等浏览器回调带回授权码 */
   waitForCode(): Promise<string> {
+    this.assertOwner()
     if (!this.codePromise)
       return Promise.reject(new Error(tr('服务器要求登录，但没有给出登录地址', 'The server requires sign-in but gave no URL')))
-    return this.codePromise
+    return this.codePromise.then((code) => {
+      this.assertOwner()
+      return code
+    })
   }
 }

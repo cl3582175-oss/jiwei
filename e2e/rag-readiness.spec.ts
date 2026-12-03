@@ -125,7 +125,7 @@ test('scan import shows real readiness and passes persisted status into chat as 
   ).toContain('资料处理情况（回答时如实说明你没有读到的部分）')
   await chat()
   await expect(page.getByTestId('chat-readiness')).toContainText(readyZh.readyScanAll)
-  await expect(page.getByText('本回答没有引用你的知识库，内容来自模型的通用知识。', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('本回答未标注知识库引用。', { exact: true })).toHaveCount(0)
 })
 
 test('unsupported format is explicit while ready source adds no chat notice', async () => {

@@ -1,4 +1,5 @@
 import type { GraphEdge, GraphNode, KnowledgeGraph } from '@shared/types'
+import type { GraphQualityView } from '@shared/knowledgeGraphQuality'
 import { arrowEnds, familyOf, type RelationFamily } from '@shared/graphRelations'
 import { mix, type Tokens } from '../visuals/tokens'
 
@@ -11,6 +12,17 @@ import { mix, type Tokens } from '../visuals/tokens'
  */
 
 export const FAMILIES: RelationFamily[] = ['assoc', 'structure', 'reasoning', 'tension']
+
+/** Color reflects a recorded state, never semantic verification. */
+export function qualityEmphasis(
+  node: GraphQualityView['nodes'][number] | undefined,
+  layers: readonly string[]
+): 'conflict' | 'pending' | null {
+  if (!node) return null
+  if ((layers.includes('conflict') && node.conflictRelation) || (layers.includes('version') && node.versionState === 'outdated'))
+    return 'conflict'
+  return layers.includes('pending') && (node.pendingRelation || node.ownedCandidates.length > 0) ? 'pending' : null
+}
 
 export function categoryColors(g: KnowledgeGraph, c: Tokens): Map<string, string> {
   return new Map(g.categories.map((cat, i) => [cat.id, c.viz[i % c.viz.length]]))

@@ -1,0 +1,1 @@
+ALTER TABLE `job_input_requests` ADD `intent` text;

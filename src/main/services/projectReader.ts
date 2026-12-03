@@ -1,3 +1,5 @@
+import type Database from 'better-sqlite3'
+import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { and, eq } from 'drizzle-orm'
 import { ProjectReaderSourceSchema, type ProjectReaderSource } from '@shared/context'
 import { getDb, getSqlite } from '../db'
@@ -11,8 +13,8 @@ const metadata = (raw: string | null): Record<string, unknown> => {
   return value as Record<string, unknown>
 }
 
-function liveReaderSource(reader: ProjectReaderSource): boolean {
-  return !!getSqlite()
+function liveReaderSource(reader: ProjectReaderSource, connection?: Database.Database): boolean {
+  return !!(connection ?? getSqlite())
     .prepare(
       `SELECT 1 FROM project_sources ps
     JOIN chat_projects p ON p.id=ps.project_id AND p.deleted_at IS NULL
@@ -37,8 +39,12 @@ export function sourceReaderProject(sourceId: string): string | null {
 }
 
 /** Additional restriction on existing attachment rows: reader provenance never becomes a permanent grant. */
-export function readerSourceAccessible(sourceId: string, conversationId: string): boolean {
-  const row = getDb().select({ meta: conversations.meta }).from(conversations).where(eq(conversations.id, conversationId)).get()
+export function readerSourceAccessible(sourceId: string, conversationId: string, connection?: Database.Database): boolean {
+  const row = (connection ? drizzle(connection) : getDb())
+    .select({ meta: conversations.meta })
+    .from(conversations)
+    .where(eq(conversations.id, conversationId))
+    .get()
   // Decision attachments retain their existing owner check in canReadSource.
   if (!row) return true
   try {
@@ -46,7 +52,29 @@ export function readerSourceAccessible(sourceId: string, conversationId: string)
     if (meta.readerSource === undefined) return true
     const parsed = ProjectReaderSourceSchema.safeParse(meta.readerSource)
     if (!parsed.success) return false
-    return parsed.data.sourceId !== sourceId || liveReaderSource(parsed.data)
+    return parsed.data.sourceId !== sourceId || liveReaderSource(parsed.data, connection)
+  } catch {
+    return false
+  }
+}
+
+/** Read authority for an existing project-owned payload in a dedicated file reader.
+ * This checks the actual reader provenance and live project relation, not a caller project ID grant. */
+export function hasProjectReaderGrant(sourceId: string, projectId: string, conversationId: string, connection: Database.Database): boolean {
+  const row = connection.prepare('SELECT meta FROM conversations WHERE id=? AND deleted_at IS NULL').get(conversationId) as
+    { meta: string | null } | undefined
+  if (!row) return false
+  try {
+    const parsed = ProjectReaderSourceSchema.safeParse(metadata(row.meta).readerSource)
+    return (
+      parsed.success &&
+      parsed.data.sourceId === sourceId &&
+      parsed.data.projectId === projectId &&
+      !!connection
+        .prepare('SELECT 1 FROM conversation_attachments WHERE conversation_id=? AND source_id=? AND removed_at IS NULL')
+        .get(conversationId, sourceId) &&
+      liveReaderSource(parsed.data, connection)
+    )
   } catch {
     return false
   }

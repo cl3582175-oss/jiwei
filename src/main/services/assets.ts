@@ -1,6 +1,8 @@
+import { previewResponse } from './knowledgeHealth/preview'
+import { storedAssetPath } from './assetPaths'
 import { sandboxResponse } from './sandbox'
 import { pdfDecoderResponse } from './pdfDecoderAssets'
-import { createHash } from 'crypto'
+import { createHash, randomUUID } from 'crypto'
 import { createReadStream } from 'fs'
 import { Readable } from 'stream'
 import { copyFile, mkdir, rename, rm, stat, writeFile } from 'fs/promises'
@@ -64,7 +66,7 @@ const safeExt = (name: string): string =>
     .slice(0, 10) || 'bin'
 
 export function assetPath(id: string, ext: string): string {
-  return join(assetsDir(), id.slice(0, 2), id.slice(2, 4), `${id}.${ext}`)
+  return storedAssetPath(assetsDir(), id, ext)
 }
 
 /** 每日播客 AI 语音目录：<数据目录>/podcast/<日期>/；只保留当天 */
@@ -82,8 +84,24 @@ function sha256File(path: string): Promise<string> {
   })
 }
 
-function register(id: string, ext: string, size: number): { row: typeof assets.$inferSelect; existed: boolean } {
-  const db = getDb()
+function importOwner(): { db: ReturnType<typeof getDb>; directory: string; assertCurrent: () => void } {
+  const db = getDb(),
+    directory = assetsDir()
+  return {
+    db,
+    directory,
+    assertCurrent: () => {
+      if (getDb() !== db || assetsDir() !== directory) throw new Error('ASSET_IMPORT_OWNER_CHANGED')
+    }
+  }
+}
+
+function register(
+  db: ReturnType<typeof getDb>,
+  id: string,
+  ext: string,
+  size: number
+): { row: typeof assets.$inferSelect; existed: boolean } {
   const existing = db.select().from(assets).where(eq(assets.id, id)).get()
   if (existing) return { row: existing, existed: true }
   const row = { id, ext, mime: MIME[ext] ?? null, size, createdAt: Date.now() }
@@ -93,39 +111,54 @@ function register(id: string, ext: string, size: number): { row: typeof assets.$
 
 /** 导入磁盘文件（流式计算哈希，适合大视频） */
 export async function importFile(path: string): Promise<{ row: typeof assets.$inferSelect; existed: boolean }> {
+  const owner = importOwner()
   const ext = safeExt(path)
   const id = await sha256File(path)
-  const dest = assetPath(id, ext)
+  owner.assertCurrent()
+  const dest = storedAssetPath(owner.directory, id, ext)
   const s = await stat(path)
+  owner.assertCurrent()
   const exists = await stat(dest).then(
     () => true,
     () => false
   )
+  owner.assertCurrent()
   if (!exists) {
     await mkdir(join(dest, '..'), { recursive: true })
-    const tmp = `${dest}.tmp-${process.pid}`
-    await copyFile(path, tmp)
-    await rename(tmp, dest)
+    owner.assertCurrent()
+    const tmp = `${dest}.tmp-${randomUUID()}`
+    try {
+      await copyFile(path, tmp)
+      owner.assertCurrent()
+      await rename(tmp, dest)
+      owner.assertCurrent()
+    } finally {
+      await rm(tmp, { force: true })
+    }
   }
-  return register(id, ext, s.size)
+  owner.assertCurrent()
+  return register(owner.db, id, ext, s.size)
 }
 
 /** 导入内存中的字节（粘贴 / 拖入编辑器的图片） */
 export async function importBytes(name: string, mime: string, bytes: Uint8Array): Promise<AssetRef> {
+  const owner = importOwner()
   const extFromMime = Object.entries(MIME).find(([, m]) => m === mime)?.[0]
   const ext = safeExt(name) !== 'bin' ? safeExt(name) : (extFromMime ?? 'bin')
   const id = createHash('sha256').update(bytes).digest('hex')
-  const dest = assetPath(id, ext)
-  if (
-    !(await stat(dest).then(
-      () => true,
-      () => false
-    ))
-  ) {
+  const dest = storedAssetPath(owner.directory, id, ext)
+  const exists = await stat(dest).then(
+    () => true,
+    () => false
+  )
+  owner.assertCurrent()
+  if (!exists) {
     await mkdir(join(dest, '..'), { recursive: true })
+    owner.assertCurrent()
     await writeFile(dest, bytes)
+    owner.assertCurrent()
   }
-  const { row } = register(id, ext, bytes.byteLength)
+  const { row } = register(owner.db, id, ext, bytes.byteLength)
   return { id, url: assetUrl(id, ext), mime: row.mime, size: row.size }
 }
 
@@ -196,6 +229,7 @@ export function registerSchemePrivileges(): void {
 export function registerProtocol(): void {
   protocol.handle('jiwei', async (req) => {
     const url = new URL(req.url)
+    if (url.hostname === 'health-preview') return previewResponse(req)
     if (url.hostname === 'pdfjs') return pdfDecoderResponse(url.pathname)
     if (url.hostname === 'sandbox') return sandboxResponse(url.pathname.slice(1))
     if (url.hostname === 'recording') {

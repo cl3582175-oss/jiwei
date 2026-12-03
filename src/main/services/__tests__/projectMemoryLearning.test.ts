@@ -1,12 +1,28 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
-import { eq, getTableColumns, getTableName } from 'drizzle-orm'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { eq } from 'drizzle-orm'
+import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
+import { getLoadablePath } from 'sqlite-vec'
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { blocks, chatProjects, conversationAttachments, conversations, messages, notes, projectSources, sources } from '../../db/schema'
-import type { Proposal } from '@shared/types'
+import { blocks, chatProjects, conversations, messages, notes } from '../../db/schema'
+import { v7 as uuidv7 } from 'uuid'
+import type { Memory, Proposal } from '@shared/types'
+import { openKnowledgeConnection } from '../../db/knowledgeConnection'
+import { registerPayloadFunctions } from '../../db/derivedPayloads'
+import { jsonToYState } from '../../lib/yjson'
+import { createRequestReadSession } from '../ai/requestReadSession'
+import { readEvidenceText } from '../ai/evidenceReader'
+import { selectedContextHit } from '../ai/selectedContext'
+import { createCitationSnapshotter } from '../knowledgeHealth/evidence'
+import {
+  captureEvidenceDependencies,
+  graphEvidenceRoots,
+  deriveEvidenceDependencies,
+  mergeEvidenceDependencies
+} from '../ai/evidenceDependencies'
 
 type ExtractOutput = {
   memories: { op: 'add' | 'update' | 'invalidate'; ref?: string; kind?: 'fact'; content?: string; quote?: string }[]
@@ -26,11 +42,21 @@ const fixture = vi.hoisted(() => ({
 vi.mock('electron', () => ({
   app: { getPath: () => fixture.directory, getAppPath: () => process.cwd(), isPackaged: false },
   dialog: {},
-  shell: {}
+  shell: {},
+  BrowserWindow: { getAllWindows: () => [] }
 }))
 vi.mock('electron-log/main', () => ({ default: { info: () => {}, warn: () => {} } }))
-vi.mock('../../db', () => ({ getDb: () => fixture.db, getSqlite: () => fixture.sql }))
-vi.mock('../../events', () => ({ emit: (event: string, payload: unknown) => fixture.events.push({ event, payload }) }))
+vi.mock('../../db', () => ({ onDatabaseClosing: () => () => {}, getDb: () => fixture.db, getSqlite: () => fixture.sql }))
+vi.mock('../../events', async (original) => {
+  const actual = await original<typeof import('../../events')>()
+  return {
+    ...actual,
+    emit: (event: string, payload: unknown) => {
+      fixture.events.push({ event, payload })
+      actual.emit(event as keyof import('@shared/types').JiweiEvents, payload as never)
+    }
+  }
+})
 vi.mock('../settings', () => ({
   getSettings: () => ({ language: 'zh-CN', ai: { chat: { providerId: 'controlled', model: 'test-model' } } }),
   setSettings: () => {}
@@ -90,10 +116,68 @@ function conversation(id: string, projectId: string | null): void {
     .run()
 }
 
-function proposal(projectId: string | null, text: string): Proposal {
+// Explicit source-free producer fixtures. They are provenance metadata, not a
+// claim of model inference or source-byte capture.
+function knownEvidence(): Memory['evidence'] {
   return {
-    id: 'proposal',
-    noteId: 'note',
+    vaultId: 'memory-fixture',
+    evidenceDependencies: mergeEvidenceDependencies(uuidv7(), [])
+  }
+}
+function actualAssistantNoteInput(conversationId: string) {
+  const connection = fixture.sql!,
+    root = { vaultId: 'memory-fixture', entityType: 'note' as const, entityId: 'note' },
+    messageId = uuidv7(),
+    text = 'MEMORY_ACTUAL_NOTE_SOURCE_SENTINEL'
+  connection.prepare('INSERT INTO note_docs(note_id,state,updated_at) VALUES(?,?,1)').run(
+    'note',
+    Buffer.from(
+      jsonToYState({
+        type: 'doc',
+        content: [
+          {
+            type: 'cornellRow',
+            attrs: { id: 'memory-native-row' },
+            content: [
+              { type: 'cornellCue', content: [] },
+              {
+                type: 'cornellBody',
+                content: [{ type: 'paragraph', attrs: { id: 'memory-native-paragraph' }, content: [{ type: 'text', text }] }]
+              }
+            ]
+          }
+        ]
+      })
+    )
+  )
+  const reader = createRequestReadSession(
+    { connection, vaultId: root.vaultId },
+    {
+      requestedHardScope: [root],
+      currentSupplements: [root],
+      conversationId,
+      purpose: 'semantic_judgment',
+      sink: { type: 'local' },
+      queryEmbeddingSink: null,
+      constraints: []
+    }
+  )
+  try {
+    const view = readEvidenceText(reader, root),
+      snapshot = createCitationSnapshotter(reader)(selectedContextHit(reader, view, view.units[0])),
+      graph = captureEvidenceDependencies(reader, messageId, [snapshot])
+    connection
+      .prepare('UPDATE messages SET id=?,content=?,context=? WHERE id=?')
+      .run(messageId, text, JSON.stringify({ evidenceDependencies: graph }), conversationId + '-reply')
+    return { messageId, text, graph, root }
+  } finally {
+    reader.release()
+  }
+}
+function proposal(projectId: string | null, text: string, noteId = 'note'): Proposal {
+  const result: Proposal = {
+    id: uuidv7(),
+    noteId,
     title: 'Test',
     skill: 'test-skill',
     auto: false,
@@ -106,19 +190,36 @@ function proposal(projectId: string | null, text: string): Proposal {
     model: null,
     memoryProjectId: projectId
   }
+  fixture
+    .sql!.prepare(
+      `INSERT INTO proposals(id,note_id,title,ops,op_status,status,created_at)
+    VALUES(?,?,?,?,?,'resolved',1) ON CONFLICT(id) DO UPDATE SET note_id=excluded.note_id,ops=excluded.ops`
+    )
+    .run(
+      result.id,
+      result.noteId,
+      result.title,
+      JSON.stringify({ ops: result.ops, evidenceDependencies: { ...knownEvidence()!.evidenceDependencies!, artifactRef: result.id } }),
+      '[]'
+    )
+  return result
 }
 
 beforeEach(() => {
   fixture.directory = mkdtempSync(join(tmpdir(), 'jiwei-project-learning-'))
-  fixture.sql = new Database(':memory:')
-  for (const table of [blocks, chatProjects, conversations, messages, conversationAttachments, notes, projectSources, sources]) {
-    fixture.sql.exec(
-      `CREATE TABLE "${getTableName(table)}" (${Object.values(getTableColumns(table))
-        .map((column) => `"${column.name}" ${column.getSQLType()}${column.primary ? ' PRIMARY KEY' : ''}`)
-        .join(', ')})`
-    )
-  }
+  mkdirSync(join(fixture.directory, 'vault'))
+  fixture.sql = openKnowledgeConnection(join(fixture.directory, 'vault', 'jiwei.db'))
+  fixture.sql.loadExtension(getLoadablePath())
+  registerPayloadFunctions(fixture.sql)
   fixture.db = drizzle(fixture.sql)
+  migrate(fixture.db, { migrationsFolder: 'resources/migrations' })
+  writeFileSync(
+    join(fixture.directory, 'jiwei-config.json'),
+    JSON.stringify({
+      dataDir: join(fixture.directory, 'vault'),
+      vaults: [{ id: 'memory-fixture', name: 'Controlled fixture', path: join(fixture.directory, 'vault') }]
+    })
+  )
   fixture.db.insert(notes).values({ id: 'note', title: 'Public note', learnedAt: 1, editedAt: 1, createdAt: 1, updatedAt: 1 }).run()
   for (const [id, memory] of [
     [PROJECT_A, 'project'],
@@ -139,6 +240,151 @@ afterEach(() => {
 })
 
 describe('project-scoped learning', () => {
+  it.each(['retained', 'before', 'during'] as const)(
+    'screenshot-derived user text keeps its dependency in automatic memory when revoked %s extraction',
+    async (timing) => {
+      conversation('capture-user', null)
+      const input = actualAssistantNoteInput('capture-user'),
+        userId = uuidv7(),
+        graph = deriveEvidenceDependencies(userId, input.graph),
+        text = 'SCREENSHOT_DERIVED_USER_SENTINEL'
+      fixture
+        .sql!.prepare('UPDATE messages SET id=?,content=?,context=? WHERE id=?')
+        .run(userId, text, JSON.stringify({ browserCaptureId: uuidv7(), targets: [], evidenceDependencies: graph }), 'capture-user-user')
+      // An interrupted/empty assistant cannot stand in for the actual user input.
+      fixture.sql!.prepare("UPDATE messages SET content='',status='error' WHERE id=?").run(input.messageId)
+      const revoke = () => fixture.db!.update(notes).set({ aiExcluded: true, userAiExcluded: true }).where(eq(notes.id, 'note')).run()
+      fixture.output = {
+        memories: [{ op: 'add', kind: 'fact', content: 'SCREENSHOT_LEARNED_MEMORY_SENTINEL' }],
+        concepts: [],
+        episode: null
+      }
+      if (timing === 'before') {
+        revoke()
+        expect(await learnFromConversation('capture-user')).toEqual({ added: 0, concepts: 0, episode: false })
+        expect(fixture.requests).toEqual([])
+      } else if (timing === 'during') {
+        fixture.duringRequest = revoke
+        await expect(learnFromConversation('capture-user')).rejects.toThrow('MEMORY_INPUT_UNAVAILABLE')
+        expect(listMemories()).toEqual([])
+      } else {
+        expect(await learnFromConversation('capture-user')).toEqual({ added: 1, concepts: 0, episode: false })
+        expect(fixture.requests[0].prompt).toContain(text)
+        const learned = listMemories().find((memory) => memory.content === 'SCREENSHOT_LEARNED_MEMORY_SENTINEL')!
+        expect(graphEvidenceRoots(learned.evidence!.evidenceDependencies!)).toContainEqual(input.root)
+        revoke()
+        expect(userCard(true) ?? '').not.toContain(learned.content)
+        expect(getMemory(learned.id)?.content).toBe(learned.content)
+      }
+    }
+  )
+  it('keeps legacy feedback local without certifying it or sending its unknown output to skill induction', async () => {
+    for (let i = 0; i < 3; i++) {
+      const output = proposal(null, 'UNKNOWN_FEEDBACK_SENTINEL')
+      fixture.sql!.prepare("UPDATE proposals SET ops=json_remove(ops,'$.evidenceDependencies') WHERE id=?").run(output.id)
+      recordProposalDecision(output, 0, 'rejected')
+    }
+    expect(await induceSkillPreferences()).toEqual([])
+    expect(fixture.requests).toEqual([])
+    expect(profileDb().prepare('SELECT before FROM skill_feedback').all()).toEqual(Array(3).fill({ before: 'UNKNOWN_FEEDBACK_SENTINEL' }))
+  })
+  it('retains the actual admitted reply dependency in automatic memories and omits revoked replies, candidates and prior episodes from later extraction', async () => {
+    conversation('lineage', null)
+    const input = actualAssistantNoteInput('lineage')
+    fixture.output = {
+      memories: [{ op: 'add', kind: 'fact', content: 'LEARNED_NOTE_MEMORY_SENTINEL' }],
+      concepts: [],
+      episode: 'LEARNED_NOTE_EPISODE_SENTINEL'
+    }
+    expect(await learnFromConversation('lineage')).toEqual({ added: 1, concepts: 0, episode: true })
+    expect(fixture.requests[0].prompt).toContain(input.text)
+    const learned = listMemories().find((memory) => memory.kind === 'fact')!
+    expect(graphEvidenceRoots(learned.evidence!.evidenceDependencies!)).toContainEqual(input.root)
+    expect(userCard(true)).toContain(learned.content)
+    fixture.db!.update(notes).set({ aiExcluded: true, userAiExcluded: true }).where(eq(notes.id, 'note')).run()
+    fixture
+      .db!.insert(messages)
+      .values({
+        id: uuidv7(),
+        conversationId: 'lineage',
+        role: 'user',
+        content: 'An independent later message',
+        createdAt: 3,
+        updatedAt: 3
+      })
+      .run()
+    fixture.requests = []
+    fixture.output = { memories: [], concepts: [], episode: null }
+    await learnFromConversation('lineage')
+    expect(fixture.requests).toHaveLength(1)
+    expect(fixture.requests[0].prompt).not.toContain(input.text)
+    expect(fixture.requests[0].prompt).not.toContain('LEARNED_NOTE_')
+    expect(userCard(true) ?? '').not.toContain('LEARNED_NOTE_')
+    expect(getMemory(learned.id)?.content).toBe(learned.content)
+    expect(fixture.sql!.prepare('SELECT content FROM messages WHERE id=?').get(input.messageId)).toEqual({ content: input.text })
+  })
+
+  it('rejects automatic memory results if actual note provenance is revoked during the model await', async () => {
+    conversation('revoked-pending', null)
+    actualAssistantNoteInput('revoked-pending')
+    fixture.output = {
+      memories: [{ op: 'add', kind: 'fact', content: 'MUST_NOT_SAVE_STALE_MEMORY' }],
+      concepts: [],
+      episode: 'MUST_NOT_SAVE_STALE_EPISODE'
+    }
+    fixture.duringRequest = () =>
+      fixture.db!.update(notes).set({ aiExcluded: true, userAiExcluded: true }).where(eq(notes.id, 'note')).run()
+    await expect(learnFromConversation('revoked-pending')).rejects.toThrow('MEMORY_INPUT_UNAVAILABLE')
+    expect(listMemories()).toEqual([])
+    expect(profileDb().prepare('SELECT * FROM extract_state').all()).toEqual([])
+  })
+
+  it('omits unknown legacy assistant text and unverified pointed quotes before the automatic model request', async () => {
+    conversation('legacy-lineage', null)
+    fixture.db!.update(messages).set({ content: 'LEGACY_ASSISTANT_MEMORY_SENTINEL' }).where(eq(messages.id, 'legacy-lineage-reply')).run()
+    fixture
+      .db!.update(messages)
+      .set({ context: JSON.stringify({ targets: [{ quote: 'UNVERIFIED_POINTED_MEMORY_SENTINEL' }] }) })
+      .where(eq(messages.id, 'legacy-lineage-user'))
+      .run()
+    await learnFromConversation('legacy-lineage')
+    expect(fixture.requests).toHaveLength(1)
+    expect(fixture.requests[0].prompt).not.toContain('LEGACY_ASSISTANT_MEMORY_SENTINEL')
+    expect(fixture.requests[0].prompt).not.toContain('UNVERIFIED_POINTED_MEMORY_SENTINEL')
+  })
+
+  it.each(['mail_read', 'mcp_call'])(
+    'omits an old complete %s reply from automatic learning while retaining its local text',
+    async (tool) => {
+      conversation('old-opaque-input', null)
+      const input = actualAssistantNoteInput('old-opaque-input')
+      fixture
+        .db!.update(messages)
+        .set({ steps: JSON.stringify([{ id: 'actual-recorded-external-input', tool, status: 'done' }]) })
+        .where(eq(messages.id, input.messageId))
+        .run()
+      await learnFromConversation('old-opaque-input')
+      expect(fixture.requests).toHaveLength(1)
+      expect(fixture.requests[0].prompt).not.toContain(input.text)
+      expect(fixture.db!.select().from(messages).where(eq(messages.id, input.messageId)).get()?.content).toBe(input.text)
+      expect(listMemories()).toEqual([])
+    }
+  )
+
+  it('keeps an old unversioned complete reply out of automatic learning without depending on recorded tool steps', async () => {
+    conversation('old-unversioned-input', null)
+    const input = actualAssistantNoteInput('old-unversioned-input')
+    fixture
+      .sql!.prepare("UPDATE messages SET context=json_remove(context,'$.evidenceDependencies.inputProtocol') WHERE id=?")
+      .run(input.messageId)
+    const stored = fixture.sql!.prepare('SELECT content,context,steps FROM messages WHERE id=?').get(input.messageId)
+    await learnFromConversation('old-unversioned-input')
+    expect(fixture.requests).toHaveLength(1)
+    expect(fixture.requests[0].prompt).not.toContain(input.text)
+    expect(fixture.sql!.prepare('SELECT content,context,steps FROM messages WHERE id=?').get(input.messageId)).toEqual(stored)
+    expect(listMemories()).toEqual([])
+  })
+
   it('resolves only live project membership and leaves ordinary and default-memory conversations global', () => {
     conversation('a', PROJECT_A)
     conversation('ordinary', null)
@@ -167,11 +413,11 @@ describe('project-scoped learning', () => {
   it('uses only project candidates and episodes, persists learned content locally, and redacts global concept evidence', async () => {
     conversation('a', PROJECT_A)
     setUserProfile({ avoid: 'PROFILE-AVOID' })
-    saveMemory({ kind: 'fact', content: 'GLOBAL-CANDIDATE' }, 'ai')
-    saveMemory({ kind: 'fact', content: 'PROJECT-A-CANDIDATE', projectId: PROJECT_A }, 'ai')
-    saveMemory({ kind: 'fact', content: 'PROJECT-B-CANDIDATE', projectId: PROJECT_B }, 'ai')
-    saveMemory({ kind: 'episode', key: 'conv:a', content: 'GLOBAL-EPISODE' }, 'ai')
-    saveMemory({ kind: 'episode', key: 'conv:a', content: 'PROJECT-A-EPISODE', projectId: PROJECT_A }, 'ai')
+    saveMemory({ kind: 'fact', content: 'GLOBAL-CANDIDATE' }, 'ai', knownEvidence())
+    saveMemory({ kind: 'fact', content: 'PROJECT-A-CANDIDATE', projectId: PROJECT_A }, 'ai', knownEvidence())
+    saveMemory({ kind: 'fact', content: 'PROJECT-B-CANDIDATE', projectId: PROJECT_B }, 'ai', knownEvidence())
+    saveMemory({ kind: 'episode', key: 'conv:a', content: 'GLOBAL-EPISODE' }, 'ai', knownEvidence())
+    saveMemory({ kind: 'episode', key: 'conv:a', content: 'PROJECT-A-EPISODE', projectId: PROJECT_A }, 'ai', knownEvidence())
     fixture.output = {
       memories: [{ op: 'add', kind: 'fact', content: 'PROJECT-A-LEARNED', quote: 'PROJECT-A-QUOTE' }],
       concepts: [{ name: '条件概率', signal: 'confused', note: 'PROJECT-A-CONCEPT-SECRET' }],
@@ -199,8 +445,8 @@ describe('project-scoped learning', () => {
 
   it('keeps default-memory projects on the ordinary global learning path', async () => {
     conversation('default', DEFAULT_PROJECT)
-    saveMemory({ kind: 'fact', content: 'GLOBAL-CANDIDATE' }, 'ai')
-    saveMemory({ kind: 'fact', content: 'PROJECT-A-CANDIDATE', projectId: PROJECT_A }, 'ai')
+    saveMemory({ kind: 'fact', content: 'GLOBAL-CANDIDATE' }, 'ai', knownEvidence())
+    saveMemory({ kind: 'fact', content: 'PROJECT-A-CANDIDATE', projectId: PROJECT_A }, 'ai', knownEvidence())
     fixture.output = { memories: [{ op: 'add', kind: 'fact', content: 'GLOBAL-LEARNED' }], concepts: [], episode: 'GLOBAL-LEARNED-EPISODE' }
     expect(await learnFromConversation('default')).toEqual({ added: 1, concepts: 0, episode: true })
     expect(fixture.requests[0].prompt).toContain('GLOBAL-CANDIDATE')
@@ -210,10 +456,10 @@ describe('project-scoped learning', () => {
 
   it('applies updates, invalidations, and reinforcement only to references in the current project', async () => {
     conversation('a', PROJECT_A)
-    const global = saveMemory({ kind: 'fact', content: 'GLOBAL-UNCHANGED' }, 'ai')
-    const b = saveMemory({ kind: 'fact', content: 'PROJECT-B-UNCHANGED', projectId: PROJECT_B }, 'ai')
-    const a = saveMemory({ kind: 'fact', content: 'PROJECT-A-OLD', projectId: PROJECT_A, pinned: false }, 'ai')
-    const archived = saveMemory({ kind: 'fact', content: 'PROJECT-A-INVALIDATE', projectId: PROJECT_A }, 'ai')
+    const global = saveMemory({ kind: 'fact', content: 'GLOBAL-UNCHANGED' }, 'ai', knownEvidence())
+    const b = saveMemory({ kind: 'fact', content: 'PROJECT-B-UNCHANGED', projectId: PROJECT_B }, 'ai', knownEvidence())
+    const a = saveMemory({ kind: 'fact', content: 'PROJECT-A-OLD', projectId: PROJECT_A, pinned: false }, 'ai', knownEvidence())
+    const archived = saveMemory({ kind: 'fact', content: 'PROJECT-A-INVALIDATE', projectId: PROJECT_A }, 'ai', knownEvidence())
     profileDb().prepare('UPDATE memories SET use_count = 10 WHERE id = ?').run(a.id)
     fixture.output = {
       memories: [
@@ -275,9 +521,9 @@ describe('project-scoped learning', () => {
   })
 
   it('does not pool skill samples across scopes or include other scopes in the induction prompt', async () => {
-    saveMemory({ kind: 'skill', skill: 'test-skill', content: 'GLOBAL-SKILL-EXISTING' }, 'ai')
-    saveMemory({ kind: 'skill', skill: 'test-skill', content: 'A-SKILL-EXISTING', projectId: PROJECT_A }, 'ai')
-    saveMemory({ kind: 'skill', skill: 'test-skill', content: 'B-SKILL-EXISTING', projectId: PROJECT_B }, 'ai')
+    saveMemory({ kind: 'skill', skill: 'test-skill', content: 'GLOBAL-SKILL-EXISTING' }, 'ai', knownEvidence())
+    saveMemory({ kind: 'skill', skill: 'test-skill', content: 'A-SKILL-EXISTING', projectId: PROJECT_A }, 'ai', knownEvidence())
+    saveMemory({ kind: 'skill', skill: 'test-skill', content: 'B-SKILL-EXISTING', projectId: PROJECT_B }, 'ai', knownEvidence())
     for (let index = 0; index < 2; index++) {
       recordProposalDecision(proposal(null, 'GLOBAL-SAMPLE'), 0, 'rejected')
       recordProposalDecision(proposal(PROJECT_A, 'A-PRIVATE-SAMPLE'), 0, 'rejected')
@@ -359,7 +605,7 @@ describe('project-scoped learning', () => {
     fixture.db!.insert(notes).values({ id: 'public', title: 'Public control', learnedAt: 1, editedAt: 1, createdAt: 1, updatedAt: 1 }).run()
     for (let index = 0; index < 3; index++) {
       recordProposalDecision(proposal(null, 'PROJECT-PRIVATE-SAMPLE'), 0, 'rejected')
-      recordProposalDecision({ ...proposal(null, 'PUBLIC-SAMPLE'), noteId: 'public' }, 0, 'rejected')
+      recordProposalDecision(proposal(null, 'PUBLIC-SAMPLE', 'public'), 0, 'rejected')
     }
     fixture.db!.update(notes).set({ aiExcluded: true }).where(eq(notes.id, 'note')).run()
     fixture.output = { preferences: [{ content: 'PUBLIC-LEARNED-PREFERENCE' }] }

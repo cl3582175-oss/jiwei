@@ -17,7 +17,7 @@ vi.mock('../../download', () => ({
   download: async (spec: { size: number }, progress: (p: { received: number; total: number; speed: number; mirror: string }) => void) =>
     progress({ received: spec.size, total: spec.size, speed: 1, mirror: 'fixture' })
 }))
-import { downloadSize, install } from '../localEmbedding'
+import { downloadSize, embeddingCapacityFromProps, install } from '../localEmbedding'
 
 beforeEach(() => {
   fixture.blockingRuntime = true
@@ -37,4 +37,26 @@ it('does not count an unfinished background upgrade as downloaded bytes for mode
   const seen: { received: number; total: number }[] = []
   await install((p) => seen.push(p))
   expect(seen.at(-1)).toMatchObject({ received: 309855456, total: 309855456 })
+})
+
+it('uses the reported per-slot capacity from any managed runtime within launch limits', () => {
+  expect(embeddingCapacityFromProps({ default_generation_settings: { n_ctx: 4096 }, total_slots: 4 })).toEqual({
+    state: 'known', value: 4096, unit: 'tokens'
+  })
+  expect(embeddingCapacityFromProps({ default_generation_settings: { n_ctx: 32768 }, total_slots: 4 })).toEqual({
+    state: 'known', value: 8192, unit: 'tokens'
+  })
+})
+
+it('requires a valid capacity and expected slot count before allowing counted inputs', () => {
+  for (const props of [
+    {},
+    { default_generation_settings: { n_ctx: '8192' }, total_slots: 4 },
+    { default_generation_settings: { n_ctx: 8192 }, total_slots: 1 },
+    { default_generation_settings: { n_ctx: 32769 }, total_slots: 4 }
+  ]) {
+    expect(embeddingCapacityFromProps(props)).toEqual({
+      state: 'unknown', value: null, reasonCode: 'LOCAL_RUNTIME_CAPACITY_UNMEASURED', unit: 'tokens'
+    })
+  }
 })

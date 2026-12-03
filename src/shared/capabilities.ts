@@ -1,3 +1,6 @@
+import { healthInputs } from './knowledgeHealthSchemas'
+import { SessionEndReceiptSchema } from './sessionEnd'
+import type { HealthOutputs, HealthResult } from './knowledgeHealth'
 import {
   ProjectCreateSchema,
   ProjectUpdateSchema,
@@ -7,9 +10,15 @@ import {
   type ChatProjectSource,
   type ChatSearchHit
 } from './chatProjects'
-import type { Readiness } from './readiness'
+import type { Readiness, SourceIndexStatus } from './readiness'
 import type { Effort } from './ai'
-import type { LocalComputeStatus } from './localCompute'
+import { LocalRerankerActionSchema, type LocalComputeStatus, type LocalRerankerStatus } from './localCompute'
+import {
+  DocumentComponentEngineSchema,
+  DocumentComponentJobIdSchema,
+  type DocumentComponentResult,
+  type DocumentComponentStatus
+} from './documentComponents'
 import { RELATIONS } from './graphRelations'
 import { SourceSelectorSchema } from './sourceTarget'
 import { AnimationSchema } from './manim'
@@ -54,6 +63,7 @@ import {
   type FeedItem,
   type DiscoveryStatus,
   type LearningPath,
+  type RemedyResult,
   type SearchConnection,
   type PodcastState,
   type TtsProvider,
@@ -91,7 +101,7 @@ import {
 import { z } from 'zod'
 import { ImportOptionsSchema } from './importer'
 import type { Insights } from './insights'
-import { WorkCreateSchema, WorkUpdateSchema, type VideoRender, type Work } from './works'
+import { WorkCreateSchema, WorkUpdateSchema, type VideoRender, type Work, type WorkGatherResult } from './works'
 import { AdvisorAskSchema, AdvisorWeightsSchema, DecideSchema, ReviewDecisionSchema, type Decision } from './advisor'
 import {
   EventRange,
@@ -187,6 +197,7 @@ import type {
   Revision,
   RevisionInfo,
   SearchHit,
+  KnowledgeSearchResult,
   Segment,
   Settings,
   SkillInfo,
@@ -242,8 +253,435 @@ export type ResultOf<C> = C extends Capability<ParamList, infer R> ? R : never
 
 const none = [] as const
 const id = (name = 'id') => [name, S.Id] as const
+const knowledgeSearchParams = [
+  ['query', z.string().min(1).max(40001)],
+  ['scope', S.ChatScopeSchema],
+  ['limit', z.number().int().min(1).max(30).optional()],
+  ['filters', RecordingFiltersSchema.optional()]
+] as const
+
+/** T003 contract inventory. T013 activates only operations with genuine handlers. */
+export const knowledgeHealthCapabilities = {
+  prepareIndependentMediaReference: cap<HealthResult<HealthOutputs['prepareIndependentMediaReference']>>()({
+    description: '读取原音哈希和完整时长以准备独立人工参考',
+    params: [['input', healthInputs.prepareIndependentMediaReference]]
+  }),
+  saveIndependentMediaReference: cap<HealthResult<HealthOutputs['saveIndependentMediaReference']>>()({
+    description: '明确确认独立完整听核后保存不可变人工原音参考',
+    params: [['input', healthInputs.saveIndependentMediaReference]]
+  }),
+  readIndependentMediaReference: cap<HealthResult<HealthOutputs['readIndependentMediaReference']>>()({
+    description: '重新核验原音和权限后读取独立人工参考',
+    params: [['input', healthInputs.readIndependentMediaReference]]
+  }),
+  readIssueResolution: cap<HealthResult<HealthOutputs['readIssueResolution']>>()({
+    description: '读取原问题复验与独立人工对照依据',
+    params: [['input', healthInputs.readIssueResolution]]
+  }),
+  previewIssueResolution: cap<HealthResult<HealthOutputs['previewIssueResolution']>>()({
+    description: '核对正式复验与用户原件对照后预览问题关闭',
+    params: [['input', healthInputs.previewIssueResolution]]
+  }),
+  confirmIssueResolution: cap<HealthResult<HealthOutputs['confirmIssueResolution']>>()({
+    description: '重新校验真实复验证据并记录用户关闭确认',
+    params: [['input', healthInputs.confirmIssueResolution]]
+  }),
+  loadRepresentation: cap<HealthResult<HealthOutputs['loadRepresentation']>>()({
+    description: '读取获准表示版本与逻辑单元',
+    params: [['input', healthInputs.loadRepresentation]]
+  }),
+  resolveLocation: cap<HealthResult<HealthOutputs['resolveLocation']>>()({
+    description: '解析受控来源定位目标',
+    params: [['input', healthInputs.resolveLocation]]
+  }),
+  releaseSourcePreview: cap<HealthResult<HealthOutputs['releaseSourcePreview']>>()({
+    description: '释放只读来源预览',
+    params: [['input', healthInputs.releaseSourcePreview]]
+  }),
+  verifySourcePreview: cap<HealthResult<HealthOutputs['verifySourcePreview']>>()({
+    description: '重新验证只读来源预览',
+    params: [['input', healthInputs.verifySourcePreview]]
+  }),
+  summary: cap<HealthResult<HealthOutputs['summary']>>()({ description: '读取逐库健康统计', params: [['input', healthInputs.summary]] }),
+  listSources: cap<HealthResult<HealthOutputs['listSources']>>()({
+    description: '分页读取来源状态',
+    params: [['input', healthInputs.listSources]]
+  }),
+  sourceDetail: cap<HealthResult<HealthOutputs['sourceDetail']>>()({
+    description: '读取来源处理与覆盖详情',
+    params: [['input', healthInputs.sourceDetail]]
+  }),
+  listIssues: cap<HealthResult<HealthOutputs['listIssues']>>()({
+    description: '分页读取健康问题',
+    params: [['input', healthInputs.listIssues]]
+  }),
+  reviewIssue: cap<HealthResult<HealthOutputs['reviewIssue']>>()({
+    description: '保存独立人工问题结论',
+    params: [['input', healthInputs.reviewIssue]]
+  }),
+  startCheck: cap<HealthResult<HealthOutputs['startCheck']>>()({
+    description: '启动本地只读事实检查',
+    params: [['input', healthInputs.startCheck]]
+  }),
+  taskAction: cap<HealthResult<HealthOutputs['taskAction']>>()({
+    description: '安全暂停、恢复、重试或取消任务',
+    params: [['input', healthInputs.taskAction]]
+  }),
+  export: cap<HealthResult<HealthOutputs['export']>>()({ description: '预览并确认授权诊断导出', params: [['input', healthInputs.export]] }),
+  getLocationPrefs: cap<HealthResult<HealthOutputs['getLocationPrefs']>>()({
+    description: '读取健康中心位置偏好',
+    params: [['input', healthInputs.getLocationPrefs]]
+  }),
+  saveLocationPrefs: cap<HealthResult<HealthOutputs['saveLocationPrefs']>>()({
+    description: '保存不含正文的位置偏好',
+    params: [['input', healthInputs.saveLocationPrefs]]
+  }),
+  saveDraft: cap<HealthResult<HealthOutputs['saveDraft']>>()({
+    description: '保存严格修正草稿',
+    params: [['input', healthInputs.saveDraft]]
+  }),
+  loadDraft: cap<HealthResult<HealthOutputs['loadDraft']>>()({
+    description: '恢复获准的未发布草稿',
+    params: [['input', healthInputs.loadDraft]]
+  }),
+  editDraft: cap<HealthResult<HealthOutputs['editDraft']>>()({
+    description: '通过新编辑序列撤销或重做草稿',
+    params: [['input', healthInputs.editDraft]]
+  }),
+  discardDraft: cap<HealthResult<HealthOutputs['discardDraft']>>()({
+    description: '放弃未发布草稿',
+    params: [['input', healthInputs.discardDraft]]
+  }),
+  previewChange: cap<HealthResult<HealthOutputs['previewChange']>>()({
+    description: '预览全部修正影响',
+    params: [['input', healthInputs.previewChange]]
+  }),
+  confirmChange: cap<HealthResult<HealthOutputs['confirmChange']>>()({
+    description: '确认修正并构建候选',
+    params: [['input', healthInputs.confirmChange]]
+  }),
+  previewPublication: cap<HealthResult<HealthOutputs['previewPublication']>>()({
+    description: '预览候选发布或历史回滚的资格与影响',
+    params: [['input', healthInputs.previewPublication]]
+  }),
+  confirmPublication: cap<HealthResult<HealthOutputs['confirmPublication']>>()({
+    description: '原子确认发布或历史回滚',
+    params: [['input', healthInputs.confirmPublication]]
+  }),
+  previewRejection: cap<HealthResult<HealthOutputs['previewRejection']>>()({
+    description: '预览非有效候选拒绝影响',
+    params: [['input', healthInputs.previewRejection]]
+  }),
+  confirmRejection: cap<HealthResult<HealthOutputs['confirmRejection']>>()({
+    description: '确认安全拒绝候选',
+    params: [['input', healthInputs.confirmRejection]]
+  }),
+  unitMap: cap<HealthResult<HealthOutputs['unitMap']>>()({
+    description: '读取来源、逻辑单元与投影映射',
+    params: [['input', healthInputs.unitMap]]
+  }),
+  readMultimodalVerification: cap<HealthResult<HealthOutputs['readMultimodalVerification']>>()({
+    description: '分页核验所选修订实际保存的多模态结果',
+    params: [['input', healthInputs.readMultimodalVerification]]
+  }),
+  listSpeakerReferenceChoices: cap<HealthResult<HealthOutputs['listSpeakerReferenceChoices']>>()({
+    description: '为真实原生cue临时读取可选人物引用与显示名',
+    params: [['input', healthInputs.listSpeakerReferenceChoices]]
+  }),
+  strategyVersions: cap<HealthResult<HealthOutputs['strategyVersions']>>()({
+    description: '分页读取本人可见的真实策略修订与配方元数据',
+    params: [['input', healthInputs.strategyVersions]]
+  }),
+  strategyComparison: cap<HealthResult<HealthOutputs['strategyComparison']>>()({
+    description: '比较所选实际策略并按显式本地预算诊断检索',
+    params: [['input', healthInputs.strategyComparison]]
+  }),
+  auxiliaryMetadata: cap<HealthResult<HealthOutputs['auxiliaryMetadata']>>()({
+    description: '读取实际辅助字段的作者版本与已记录时间',
+    params: [['input', healthInputs.auxiliaryMetadata]]
+  }),
+  strategyBuildContext: cap<HealthResult<HealthOutputs['strategyBuildContext']>>()({
+    description: '读取实际已注册策略的构建选项且不执行',
+    params: [['input', healthInputs.strategyBuildContext]]
+  }),
+  readCoverageMatrix: cap<HealthResult<HealthOutputs['readCoverageMatrix']>>()({
+    description: '分页读取实际对象字段证据、查找与已发送范围矩阵',
+    params: [['input', healthInputs.readCoverageMatrix]]
+  }),
+  readResourceWaterfall: cap<HealthResult<HealthOutputs['readResourceWaterfall']>>()({
+    description: '分页读取已记录耗时与输入计数并保留未知费用',
+    params: [['input', healthInputs.readResourceWaterfall]]
+  }),
+  readCoverageSupplement: cap<HealthResult<HealthOutputs['readCoverageSupplement']>>()({
+    description: '为实际矩阵单格读取限定来源的补查请求且不执行',
+    params: [['input', healthInputs.readCoverageSupplement]]
+  }),
+  readCoverageWitness: cap<HealthResult<HealthOutputs['readCoverageWitness']>>()({
+    description: '重新核验实际矩阵单格并读取精确保留证据范围',
+    params: [['input', healthInputs.readCoverageWitness]]
+  }),
+  readClaimReview: cap<HealthResult<HealthOutputs['readClaimReview']>>()({
+    description: '读取实际回答的论断、证据和独立人工结论',
+    params: [['input', healthInputs.readClaimReview]]
+  }),
+  readClaimReviewHistory: cap<HealthResult<HealthOutputs['readClaimReviewHistory']>>()({
+    description: '分页读取当前论断或冲突的完整独立复核历史',
+    params: [['input', healthInputs.readClaimReviewHistory]]
+  }),
+  readClaimModelJobs: cap<HealthResult<HealthOutputs['readClaimModelJobs']>>()({
+    description: '分页读取当前论断已确认的模型任务且不生成或重跑',
+    params: [['input', healthInputs.readClaimModelJobs]]
+  }),
+  previewClaimReview: cap<HealthResult<HealthOutputs['previewClaimReview']>>()({
+    description: '预览有真实证据绑定的论断与冲突记录',
+    params: [['input', healthInputs.previewClaimReview]]
+  }),
+  confirmClaimReview: cap<HealthResult<HealthOutputs['confirmClaimReview']>>()({
+    description: '确认追加当前已审阅的论断或冲突记录',
+    params: [['input', healthInputs.confirmClaimReview]]
+  }),
+  prepareClaimModelWork: cap<HealthResult<HealthOutputs['prepareClaimModelWork']>>()({
+    description: '为实际论断读取受限的模型建议请求且不执行',
+    params: [['input', healthInputs.prepareClaimModelWork]]
+  }),
+  readTrends: cap<HealthResult<HealthOutputs['readTrends']>>()({
+    description: '读取当前库实际采集的质量、任务、SQLite与用量趋势且不触发采样',
+    params: [['input', healthInputs.readTrends]]
+  }),
+  previewCloneExperiment: cap<HealthResult<HealthOutputs['previewCloneExperiment']>>()({
+    description: '预览克隆实际冻结实验并核对单变量控制条件且不执行',
+    params: [['input', healthInputs.previewCloneExperiment]]
+  }),
+  readExperimentComparison: cap<HealthResult<HealthOutputs['readExperimentComparison']>>()({
+    description: '分页比较实际实验配置的完整冻结分母及逐题退步',
+    params: [['input', healthInputs.readExperimentComparison]]
+  }),
+  readGraphQuality: cap<HealthResult<HealthOutputs['readGraphQuality']>>()({
+    description: '读取当前库已授权的局部图谱质量元数据且不返回正文摘要',
+    params: [['input', healthInputs.readGraphQuality]]
+  }),
+  readDuplicateUnits: cap<HealthResult<HealthOutputs['readDuplicateUnits']>>()({
+    description: '分页读取实际来源修订的比较单元',
+    params: [['input', healthInputs.readDuplicateUnits]]
+  }),
+  readDuplicateUnitText: cap<HealthResult<HealthOutputs['readDuplicateUnitText']>>()({
+    description: '重新核验并分页读取实际选中单元的原文',
+    params: [['input', healthInputs.readDuplicateUnitText]]
+  }),
+  readDuplicateGroups: cap<HealthResult<HealthOutputs['readDuplicateGroups']>>()({
+    description: '分页读取本人已确认的相同或近似分组',
+    params: [['input', healthInputs.readDuplicateGroups]]
+  }),
+  readDuplicateGroupMembers: cap<HealthResult<HealthOutputs['readDuplicateGroupMembers']>>()({
+    description: '分页读取实际分组成员与独立人工标记',
+    params: [['input', healthInputs.readDuplicateGroupMembers]]
+  }),
+  readDuplicateReviewHistory: cap<HealthResult<HealthOutputs['readDuplicateReviewHistory']>>()({
+    description: '分页读取实际分组的复核和撤销历史',
+    params: [['input', healthInputs.readDuplicateReviewHistory]]
+  }),
+  previewDuplicateReview: cap<HealthResult<HealthOutputs['previewDuplicateReview']>>()({
+    description: '预览明确选择的单元分组或人工复核与撤销',
+    params: [['input', healthInputs.previewDuplicateReview]]
+  }),
+  confirmDuplicateReview: cap<HealthResult<HealthOutputs['confirmDuplicateReview']>>()({
+    description: '确认追加已预览的相同或近似分组治理记录',
+    params: [['input', healthInputs.confirmDuplicateReview]]
+  }),
+  collectKnowledgeGaps: cap<HealthResult<HealthOutputs['collectKnowledgeGaps']>>()({
+    description: '从明确选择的获准保留检索记录采集待补候选且不检索或调用模型',
+    params: [['input', healthInputs.collectKnowledgeGaps]]
+  }),
+  readKnowledgeGaps: cap<HealthResult<HealthOutputs['readKnowledgeGaps']>>()({
+    description: '分页读取待补候选及当前仍可读取的实际依据且不自动采集',
+    params: [['input', healthInputs.readKnowledgeGaps]]
+  }),
+  readManualDrafts: cap<HealthResult<HealthOutputs['readManualDrafts']>>()({
+    description: '重新核验并读取当前库本人的完整保留草稿',
+    params: [['input', healthInputs.readManualDrafts]]
+  }),
+  saveManualDrafts: cap<HealthResult<HealthOutputs['saveManualDrafts']>>()({
+    description: '原子替换当前库本人获准独立保留的完整人工草稿',
+    params: [['input', healthInputs.saveManualDrafts]]
+  }),
+  readTraceRetentionPolicy: cap<HealthResult<HealthOutputs['readTraceRetentionPolicy']>>()({
+    description: '只读当前库实际诊断留存策略及策略版本',
+    params: [['input', healthInputs.readTraceRetentionPolicy]]
+  }),
+  setTraceRetentionPolicy: cap<HealthResult<HealthOutputs['setTraceRetentionPolicy']>>()({
+    description: '明确确认后原子更新实际诊断留存策略并执行其已有清理规则',
+    params: [['input', healthInputs.setTraceRetentionPolicy]]
+  }),
+  loadParsingWorkspace: cap<HealthResult<HealthOutputs['loadParsingWorkspace']>>()({
+    description: '发现本来源的真实修订与本人草稿',
+    params: [['input', healthInputs.loadParsingWorkspace]]
+  }),
+  prepareOverrideRebase: cap<HealthResult<HealthOutputs['prepareOverrideRebase']>>()({
+    description: '核对重解析继承并建立目标草稿',
+    params: [['input', healthInputs.prepareOverrideRebase]]
+  }),
+  cancelOverrideRebase: cap<HealthResult<HealthOutputs['cancelOverrideRebase']>>()({
+    description: '取消确切重解析计划并保留原草稿',
+    params: [['input', healthInputs.cancelOverrideRebase]]
+  }),
+  overrideConflicts: cap<HealthResult<HealthOutputs['overrideConflicts']>>()({
+    description: '读取人工约束映射冲突',
+    params: [['input', healthInputs.overrideConflicts]]
+  }),
+  resolveOverrideConflict: cap<HealthResult<HealthOutputs['resolveOverrideConflict']>>()({
+    description: '保存人工约束冲突决定',
+    params: [['input', healthInputs.resolveOverrideConflict]]
+  }),
+  listRuns: cap<HealthResult<HealthOutputs['listRuns']>>()({
+    description: '分页读取真实检索运行',
+    params: [['input', healthInputs.listRuns]]
+  }),
+  runDetail: cap<HealthResult<HealthOutputs['runDetail']>>()({
+    description: '只读回放已记录运行',
+    params: [['input', healthInputs.runDetail]]
+  }),
+  previewWork: cap<HealthResult<HealthOutputs['previewWork']>>()({
+    description: '预览任务范围、能力与成本',
+    params: [['input', healthInputs.previewWork]]
+  }),
+  confirmWork: cap<HealthResult<HealthOutputs['confirmWork']>>()({
+    description: '确认预览并幂等创建任务',
+    params: [['input', healthInputs.confirmWork]]
+  }),
+  workStatus: cap<HealthResult<HealthOutputs['workStatus']>>()({
+    description: '读取当前授权下重执行任务的最小状态和新运行身份',
+    params: [['input', healthInputs.workStatus]]
+  }),
+  submitFeedback: cap<HealthResult<HealthOutputs['submitFeedback']>>()({
+    description: '登记回答反馈',
+    params: [['input', healthInputs.submitFeedback]]
+  }),
+  answerEvidence: cap<HealthResult<HealthOutputs['answerEvidence']>>()({
+    description: '读取回答历史证据账本',
+    params: [['input', healthInputs.answerEvidence]]
+  }),
+  feedbackEvaluationDraft: cap<HealthResult<HealthOutputs['feedbackEvaluationDraft']>>()({
+    description: '读取回答反馈的待确认评测草稿',
+    params: [['input', healthInputs.feedbackEvaluationDraft]]
+  }),
+  saveFeedbackEvaluationDraft: cap<HealthResult<HealthOutputs['saveFeedbackEvaluationDraft']>>()({
+    description: '将回答反馈保存为待确认评测草稿版本',
+    params: [['input', healthInputs.saveFeedbackEvaluationDraft]]
+  }),
+  listDatasets: cap<HealthResult<HealthOutputs['listDatasets']>>()({
+    description: '分页读取评测题集',
+    params: [['input', healthInputs.listDatasets]]
+  }),
+  datasetDetail: cap<HealthResult<HealthOutputs['datasetDetail']>>()({
+    description: '读取指定题集版本',
+    params: [['input', healthInputs.datasetDetail]]
+  }),
+  saveDataset: cap<HealthResult<HealthOutputs['saveDataset']>>()({
+    description: '保存评测题集草稿',
+    params: [['input', healthInputs.saveDataset]]
+  }),
+  importDataset: cap<HealthResult<HealthOutputs['importDataset']>>()({
+    description: '从原生文件选择导入题集预览',
+    params: [['input', healthInputs.importDataset]]
+  }),
+  confirmDataset: cap<HealthResult<HealthOutputs['confirmDataset']>>()({
+    description: '明确人工确认当前题集标注',
+    params: [['input', healthInputs.confirmDataset]]
+  }),
+  freezeDataset: cap<HealthResult<HealthOutputs['freezeDataset']>>()({
+    description: '冻结人工确认的题集版本',
+    params: [['input', healthInputs.freezeDataset]]
+  }),
+  cloneDataset: cap<HealthResult<HealthOutputs['cloneDataset']>>()({
+    description: '从已有题集版本克隆新草稿',
+    params: [['input', healthInputs.cloneDataset]]
+  }),
+  evaluationDetail: cap<HealthResult<HealthOutputs['evaluationDetail']>>()({
+    description: '读取冻结评测矩阵与分页结果',
+    params: [['input', healthInputs.evaluationDetail]]
+  }),
+  readEvaluationBreakdown: cap<HealthResult<HealthOutputs['readEvaluationBreakdown']>>()({
+    description: '分页读取采用完整冻结分母的场景与格式矩阵',
+    params: [['input', healthInputs.readEvaluationBreakdown]]
+  }),
+  readEvaluationCost: cap<HealthResult<HealthOutputs['readEvaluationCost']>>()({
+    description: '分别读取整个评测计划的实际费用与预留上界',
+    params: [['input', healthInputs.readEvaluationCost]]
+  }),
+  listEvaluationDefinitions: cap<HealthResult<HealthOutputs['listEvaluationDefinitions']>>()({
+    description: '分页读取本库不可变评测评委配置',
+    params: [['input', healthInputs.listEvaluationDefinitions]]
+  }),
+  configureEvaluationDefinition: cap<HealthResult<HealthOutputs['configureEvaluationDefinition']>>()({
+    description: '保存明确评委目标与独立预算的新配置版本',
+    params: [['input', healthInputs.configureEvaluationDefinition]]
+  }),
+  previewConfiguredEvaluation: cap<HealthResult<HealthOutputs['previewConfiguredEvaluation']>>()({
+    description: '按实际索引元数据预览已保存配置的评测计划与预算',
+    params: [['input', healthInputs.previewConfiguredEvaluation]]
+  }),
+  previewRetrievalEvaluation: cap<HealthResult<HealthOutputs['previewRetrievalEvaluation']>>()({
+    description: '从实际索引与原件金标预览确定性检索召回评测',
+    params: [['input', healthInputs.previewRetrievalEvaluation]]
+  }),
+  createJudgeStudy: cap<HealthResult<HealthOutputs['createJudgeStudy']>>()({
+    description: '冻结独立校准与未调参保留集分组',
+    params: [['input', healthInputs.createJudgeStudy]]
+  }),
+  listJudgeStudies: cap<HealthResult<HealthOutputs['listJudgeStudies']>>()({
+    description: '分页读取当前库的评委校准分组记录',
+    params: [['input', healthInputs.listJudgeStudies]]
+  }),
+  readJudgeStudy: cap<HealthResult<HealthOutputs['readJudgeStudy']>>()({
+    description: '读取原独立校准记录与人工核验状态',
+    params: [['input', healthInputs.readJudgeStudy]]
+  }),
+  prepareJudgeHumanReview: cap<HealthResult<HealthOutputs['prepareJudgeHumanReview']>>()({
+    description: '读取已保存回答和独立原件的受保护盲评材料',
+    params: [['input', healthInputs.prepareJudgeHumanReview]]
+  }),
+  submitJudgeHumanReview: cap<HealthResult<HealthOutputs['submitJudgeHumanReview']>>()({
+    description: '保存明确确认的独立人工核验版本',
+    params: [['input', healthInputs.submitJudgeHumanReview]]
+  }),
+  listJudgeHumanReviews: cap<HealthResult<HealthOutputs['listJudgeHumanReviews']>>()({
+    description: '分页读取本人独立人审历史与受限版本墓碑',
+    params: [['input', healthInputs.listJudgeHumanReviews]]
+  }),
+  reviewAttribution: cap<HealthResult<HealthOutputs['reviewAttribution']>>()({
+    description: '保存独立人工失败归因',
+    params: [['input', healthInputs.reviewAttribution]]
+  }),
+  saveGatePolicy: cap<HealthResult<HealthOutputs['saveGatePolicy']>>()({
+    description: '创建质量门禁策略版本',
+    params: [['input', healthInputs.saveGatePolicy]]
+  }),
+  gate: cap<HealthResult<HealthOutputs['gate']>>()({ description: '检查候选质量门禁', params: [['input', healthInputs.gate]] }),
+  gateContext: cap<HealthResult<HealthOutputs['gateContext']>>()({
+    description: '读取获准候选、本人评测和冻结门禁策略',
+    params: [['input', healthInputs.gateContext]]
+  }),
+  lineage: cap<HealthResult<HealthOutputs['lineage']>>()({ description: '读取授权知识谱系', params: [['input', healthInputs.lineage]] }),
+  history: cap<HealthResult<HealthOutputs['history']>>()({
+    description: '读取不可变修正与发布历史',
+    params: [['input', healthInputs.history]]
+  }),
+  governanceDetail: cap<HealthResult<HealthOutputs['governanceDetail']>>()({
+    description: '读取已授权的精确索引、发布或引用目标记录',
+    params: [['input', healthInputs.governanceDetail]]
+  }),
+  previewGovernance: cap<HealthResult<HealthOutputs['previewGovernance']>>()({
+    description: '预览治理动作影响',
+    params: [['input', healthInputs.previewGovernance]]
+  }),
+  confirmGovernance: cap<HealthResult<HealthOutputs['confirmGovernance']>>()({
+    description: '确认治理动作',
+    params: [['input', healthInputs.confirmGovernance]]
+  })
+} as const
 
 export const capabilities = {
+  knowledgeHealth: knowledgeHealthCapabilities,
   mistakes: {
     create: cap<M.MistakeIngestion>()({ description: '录入手动错题', params: [['input', M.MistakeCreateSchema]] }),
     fromInbox: cap<M.MistakeIngestion>()({ description: '从收件箱原件加入错题本', params: [id()] }),
@@ -472,7 +910,8 @@ export const capabilities = {
     info: cap<AppInfo>()({ description: '应用版本与数据目录信息', params: none }),
     openDataDir: cap<void>()({ description: '在系统文件管理器中打开数据目录', params: none }),
     changeDataDir: cap<boolean>()({ description: '把当前知识库迁移到新的空文件夹并重启', params: none }),
-    flushDone: cap<void>()({ description: '渲染进程完成保存后回复主进程', params: none })
+    flushDone: cap<void>()({ description: '渲染进程完成保存后回复主进程', params: none }),
+    sessionEndDone: cap<void>()({ description: '确认当前主窗口的会话结束决定', params: [['receipt', SessionEndReceiptSchema]] })
   },
   vaults: {
     list: cap<Vault[]>()({ description: '列出所有知识库', params: none }),
@@ -636,7 +1075,7 @@ export const capabilities = {
       description: '资料的章节目录（识别出的标题）',
       params: [id()]
     }),
-    indexStatus: cap<{ segments: number; indexable: number; embedded: number; semantic: boolean }>()({
+    indexStatus: cap<SourceIndexStatus>()({
       description: '资料的检索准备情况：正文数、可索引数和当前模型完成数；附件限所属对话',
       params: [id(), ['conversationId', S.Id.nullable().optional()]]
     }),
@@ -812,7 +1251,7 @@ export const capabilities = {
       description: '根据掌握得好的知识与方向推荐选题（花费 AI 费用）',
       params: [id('id')]
     }),
-    gather: cap<Work>()({
+    gather: cap<WorkGatherResult>()({
       description: '按选题从知识库收集素材（只含允许给 AI 的内容）',
       params: [id('id'), ['query', z.string().max(500).optional()]]
     }),
@@ -884,6 +1323,10 @@ export const capabilities = {
     pathPhases: cap<SchedulePreview>()({ description: '把主进程持有的学习路径转为仅追加阶段的排期预览', params: [id()] }),
     remedy: cap<string[]>()({
       description: '为允许 AI 的错题找讲解与练习，写入不占每日名额的精选',
+      params: [['mistakeId', z.string().min(1)]]
+    }),
+    remedyWithStatus: cap<RemedyResult>()({
+      description: '为错题找讲解与练习，并返回检索状态',
       params: [['mistakeId', z.string().min(1)]]
     }),
     podcast: cap<PodcastState>()({ description: '读取当日学习播客讲稿与状态，素材隐私变化时旧稿失效', params: none }),
@@ -1015,7 +1458,8 @@ export const capabilities = {
       params: [
         ['title', z.string().min(1).max(300)],
         ['dueAt', z.number().int().nullable()],
-        ['goalId', S.Id.nullable().optional()]
+        ['goalId', S.Id.nullable().optional()],
+        ['sourceMessageId', S.Id.optional()]
       ]
     }),
     update: cap<ActionItem>()({ description: '修改行动项（完成 / 放弃 / 改期）', params: [id(), ['patch', S.ActionUpdateSchema]] }),
@@ -1228,8 +1672,24 @@ export const capabilities = {
     }),
     start: cap<void>()({ description: '识别资料中的扫描页、表格（后台任务）', params: [id('sourceId')] })
   },
+  documentComponents: {
+    status: cap<DocumentComponentResult<DocumentComponentStatus>>()({ description: '读取本机文档解析组件的实际校验状态', params: none }),
+    install: cap<DocumentComponentResult<{ jobId: string | null }>>()({
+      description: '由用户在本机选择已准备的固定文档组件并排队校验安装',
+      params: [['engine', DocumentComponentEngineSchema]]
+    }),
+    cancel: cap<DocumentComponentResult<void>>()({
+      description: '取消当前窗口显式发起的文档组件安装',
+      params: [['jobId', DocumentComponentJobIdSchema]]
+    })
+  },
   localCompute: {
     status: cap<LocalComputeStatus>()({ description: '本地模型的实际计算设备、加速包与下载状态', params: none }),
+    rerankerStatus: cap<LocalRerankerStatus>()({ description: '本机重排模型的设置和运行状态', params: none }),
+    changeReranker: cap<LocalRerankerStatus>()({
+      description: '在本机设置中启用、重试或停用重排模型',
+      params: [['action', LocalRerankerActionSchema]]
+    }),
     redetect: cap<void>()({ description: '重新检测计算设备，保留用户偏好并等待当前任务后重启', params: none }),
     retryCuda: cap<void>()({ description: '重试下载 CUDA 加速运行时', params: none }),
     removeCuda: cap<void>()({ description: '删除 CUDA 加速包并改用可用回退运行时', params: none })
@@ -1243,19 +1703,18 @@ export const capabilities = {
     queryFor: cap<string>()({
       description: '仅供评测：构造与线上相同的追问检索文字',
       params: [
-        ['text', z.string().max(2000)],
+        ['text', z.string().max(20000)],
         ['prev', z.string().max(20000).nullable()]
       ]
     }),
     search: cap<SearchHit[]>()({
       description: '在知识库（笔记与资料）中检索与问题相关的片段，结果带时间与状态',
-      params: [
-        ['query', z.string().min(1).max(2000)],
-        ['scope', S.ChatScopeSchema],
-        ['limit', z.number().int().min(1).max(30).optional()],
-        ['filters', RecordingFiltersSchema.optional()]
-      ],
+      params: knowledgeSearchParams,
       ai: { effect: 'read' }
+    }),
+    searchWithStatus: cap<KnowledgeSearchResult>()({
+      description: '检索知识库并在部分资料未检索时返回提示',
+      params: knowledgeSearchParams
     })
   },
   stats: {

@@ -1,6 +1,14 @@
 import { expect, it } from 'vitest'
 import { resolveCaps, type ModelCapsOverride } from '@shared/ai'
-import { contextLimitFromError, withContextWindowRetry } from '../modelContext'
+import { contextGenerationBudget, contextLimitFromError, withContextWindowRetry } from '../modelContext'
+
+it('T049 rejects an input already beyond the verified window instead of setting output to one token', () => {
+  expect(() => contextGenerationBudget(4096, 5000, { maxOutputTokens: 8192 })).toThrow('BUDGET_CANNOT_FIT')
+})
+
+it.each([0, NaN, Infinity])('T049 cannot verify a missing or invalid context capacity %s', (context) => {
+  expect(() => contextGenerationBudget(context, 2000, { maxOutputTokens: 8192 })).toThrow('BUDGET_UNVERIFIABLE')
+})
 
 it.each([
   ['deepseek-flash', 'deepseek', 1000000, 'builtin'],

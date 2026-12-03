@@ -1,4 +1,6 @@
 import { voiceText } from './voiceMessages'
+import type { EvidenceDependencyGraph } from '@shared/ragCore'
+import { sealPersonNoteEvidence } from './personNoteEvidence'
 import { and, desc, eq, isNull } from 'drizzle-orm'
 import { z } from 'zod'
 import { BrowserWindow, dialog } from 'electron'
@@ -8,6 +10,13 @@ import { people, recordingSpeakers, voiceprints, sourceSegments, sources, record
 import { newId } from '../lib/ids'
 import { randomUUID } from 'crypto'
 import { getProfileDb, profileDb } from '../db/profile'
+import { personReferenceChoice } from './peopleReferences'
+export {
+  personReferenceChoice,
+  listPersonReferenceChoices,
+  capturePersonReference,
+  readPersonReferenceAvailability
+} from './peopleReferences'
 import { emit } from '../events'
 import { requestIndex } from './ai/indexer'
 import { hashText } from '../lib/derive'
@@ -39,11 +48,12 @@ export function listPeople(): Person[] {
     .all()
     .map((p) => ({ id: p.id, name: p.name, isMe: p.isMe, note: p.note, voiceprints: prints.filter((v) => v.personId === p.id).length }))
 }
-export function savePerson(input: z.infer<typeof PersonInput>, id?: string): Person {
+export function savePerson(input: z.infer<typeof PersonInput>, id?: string, evidenceDependencies?: EvidenceDependencyGraph): Person {
   input = PersonInput.parse(input)
   const db = getProfileDb(),
     now = Date.now(),
-    personId = id ?? newId()
+    personId = id ?? newId(),
+    previous = id ? db.select().from(people).where(eq(people.id, id)).get()?.note : undefined
   if (id && !listPeople().some((p) => p.id === id)) throw new Error(voiceText('missingPerson'))
   db.transaction((tx) => {
     if (input.isMe) tx.update(people).set({ isMe: false, updatedAt: now }).where(eq(people.isMe, true)).run()
@@ -51,6 +61,7 @@ export function savePerson(input: z.infer<typeof PersonInput>, id?: string): Per
       .values({ id: personId, ...input, createdAt: now, updatedAt: now })
       .onConflictDoUpdate({ target: people.id, set: { ...input, updatedAt: now } })
       .run()
+    sealPersonNoteEvidence(personId, input.note, previous, evidenceDependencies)
   })
   if (id) reconcilePeopleReferences()
   emit('people:changed', undefined)
@@ -242,7 +253,7 @@ export function confirmSpeaker(input: z.infer<typeof SpeakerChoice>): void {
   const db = getDb(),
     source = db.select().from(sources).where(eq(sources.id, input.sourceId)).get()
   if (!source || source.deletedAt) throw new Error(voiceText('missingSource'))
-  const person = input.personId ? listPeople().find((p) => p.id === input.personId) : null
+  const person = input.personId ? personReferenceChoice(input.personId) : null
   if (input.personId && !person) throw new Error(voiceText('missingPerson'))
   const existing = getProfileDb()
     .select()

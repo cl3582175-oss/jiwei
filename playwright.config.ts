@@ -1,10 +1,11 @@
 import { defineConfig } from '@playwright/test'
+import base from './playwright.base'
+import { ragJourneyProjects } from './playwright.rag-journeys.config'
 
 export default defineConfig({
-  testDir: './e2e',
-  testIgnore: ['**/fixtures/*.test.ts'],
-  globalSetup: './e2e/setup/cleanTemp.ts',
-  timeout: 30_000,
-  workers: 1,
-  reporter: 'list'
+  ...base,
+  projects: [
+    { name: 'application', testIgnore: ['**/fixtures/*.test.ts', '**/rag-*.spec.ts', '**/knowledge-health-*.spec.ts'] },
+    ...ragJourneyProjects
+  ]
 })

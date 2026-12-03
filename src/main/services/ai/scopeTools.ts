@@ -6,7 +6,11 @@ import { getDb } from '../../db'
 import { sources } from '../../db/schema'
 import type { ToolMeta } from '../agent/wrap'
 import { describeDigest, sourceOutline, sourceSize, startDigest, type DigestInput } from '../digest'
-import { digestWaiting } from '../recognize'
+import type { DigestHandoff } from '../digestHandoff'
+import { type RequestReadSession } from './requestReadSession'
+import { digestView } from '../digestRead'
+import { evidenceCoverageForModel } from './evidenceReader'
+import { createStructuredReadStart } from './structuredRead'
 import { webOriginEvidence, type WebOrigin } from '@shared/retrieval'
 
 // 范围（v0.7.6）：用户没说清楚要整理哪部分时先问；整份资料交给后台分批整理，而不是读开头几页就当作全书。
@@ -26,11 +30,28 @@ function readable(id: string, zh: boolean, conversationId: string | null = null)
 
 export function buildScopeTools(
   zh: boolean,
-  chat: { providerId: string; model: string; conversationId?: string; sourceIds?: string[] }
+  chat: {
+    providerId: string
+    model: string
+    conversationId?: string
+    sourceIds?: string[]
+    readSession?: RequestReadSession
+    onDigestScheduled?: (receipt: DigestHandoff, toolCallId: string) => void
+    onDigestPreparing?: () => void
+  }
 ): { tools: ToolSet; meta: Record<string, ToolMeta> } {
-  const permitted = (id: string) => {
+  const permitted = (id: string, allowUnread = false) => {
     if (chat.sourceIds && !chat.sourceIds.includes(id)) throw new Error('Source is outside the selected scope')
-    return readable(id, zh, chat.conversationId ?? null)
+    if (!chat.readSession) throw new Error('DIGEST_READ_SESSION_REQUIRED')
+    if (!chat.readSession.domainRoots.some((root) => root.entityType === 'source' && root.entityId === id))
+      throw new Error('ROOT_OUTSIDE_REQUEST_SCOPE')
+    const selected =
+      allowUnread &&
+      !chat.readSession.bindings.some((binding) => binding.rootRef.entityType === 'source' && binding.rootRef.entityId === id)
+        ? null
+        : digestView({ sourceId: id }, chat.readSession)
+    const current = readable(id, zh, chat.conversationId ?? null)
+    return { ...current, title: selected?.title ?? current.title }
   }
   const digestInput = (i: Record<string, unknown>): DigestInput => ({
     sourceId: String(i.sourceId ?? ''),
@@ -58,20 +79,38 @@ export function buildScopeTools(
     }),
     source_outline: tool({
       description: zh
-        ? '查看资料的规模（段数、页数）与章节目录（带页码）。整理资料前先用它判断范围、给用户列出可选的章节。'
-        : 'Get a source’s size (segments, pages) and chapter list with pages, to decide scope or list chapters for the user.',
+        ? '只查看资料规模与已识别目录，不代表已读正文。返回绑定本轮版本的readStart及章节from位置；调用source_read时复制readStart，按章节from替换其from。from是从0开始的文字单元位置，不是字符偏移或页码。'
+        : 'Inspect source size and declared headings without reading their bodies. Copy readStart to source_read, replacing from with a heading’s from when needed. from is a zero-based selected text unit index, not a character offset or page number.',
       inputSchema: z.object({ sourceId: z.string().max(64) }),
       execute: async ({ sourceId }) => {
-        const src = permitted(sourceId)
-        const size = sourceSize(sourceId)
-        const outline = sourceOutline(sourceId)
+        const src = permitted(sourceId, true)
+        const size = sourceSize(sourceId, chat.readSession!)
+        const outline = size.segments === null ? [] : sourceOutline(sourceId, chat.readSession!)
         return [
+          JSON.stringify({
+            basis: 'available_selected_text',
+            readingState: 'metadata_only',
+            size,
+            readStart:
+              size.segments === null
+                ? null
+                : {
+                    sourceId,
+                    ...createStructuredReadStart(chat.readSession!, {
+                      vaultId: chat.readSession!.vaultId,
+                      entityType: 'source',
+                      entityId: sourceId
+                    })
+                  },
+            coverage: size.segments === null ? null : evidenceCoverageForModel(digestView({ sourceId }, chat.readSession!))
+          }),
           ...(src.webOrigin ? [webOriginEvidence(src.webOrigin, zh)] : []),
           zh
-            ? `《${src.title}》共 ${size.segments} 段、约 ${Math.round(size.chars / 1000)} 千字${size.pages ? `、${size.pages} 页` : ''}。一次对话最多能读几十段；超过约 40 段的范围请用 source_digest 交给后台分批整理。`
-            : `"${src.title}": ${size.segments} segments, ~${Math.round(size.chars / 1000)}k chars${size.pages ? `, ${size.pages} pages` : ''}. Use source_digest for ranges beyond ~40 segments.`,
+            ? `《${src.title}》本轮所选输入：${size.segments === null ? '文字单元数量未知' : `${size.segments} 个文字单元`}、已知可用约 ${Math.round(size.availableChars / 1000)} 千字符${size.chars === null ? '，总字符数未知' : ''}${size.pages ? `、最大已知页码 ${size.pages}` : ''}。范围明确的阅读/总结使用 source_read 按原生范围或 next 继续读取；用户要求后台整理并保存为笔记提案时使用 source_digest，按原政策确认费用。`
+            : `"${src.title}": ${size.segments === null ? 'unknown unit count' : `${size.segments} selected text units`}, ~${Math.round(size.availableChars / 1000)}k available characters${size.chars === null ? '; total characters unknown' : ''}${size.pages ? `; highest known page ${size.pages}` : ''}. For a specified reading/summary scope, continue with source_read native ranges or next. Use source_digest for a requested background note proposal with cost confirmation.`,
           outline.length
-            ? (zh ? '章节：\n' : 'Chapters:\n') + outline.map((o) => `- ${o.title}${o.page ? ` · p.${o.page}` : ''}`).join('\n')
+            ? (zh ? '章节（from为文字单元位置，合并readStart读取）：\n' : 'Chapters (from is a unit index; merge with readStart):\n') +
+              outline.map((o) => `- ${o.title} · from=${o.readFrom}${o.page ? ` · p.${o.page}` : ''}`).join('\n')
             : zh
               ? '没有识别出章节标题。'
               : 'No chapter headings detected.'
@@ -80,8 +119,8 @@ export function buildScopeTools(
     }),
     source_digest: tool({
       description: zh
-        ? '把整份资料或一个页码范围在后台分批读完，整理成思维导图 / 总结 / 康奈尔提纲，作为提案放进笔记（noteId 不填则新建一篇）。范围较大（超过约 40 段）时必须用它，不要只读开头几段就当作全书。会先请用户确认预计费用。'
-        : 'Read a whole source or page range in the background and turn it into a mind map / summary / Cornell outline proposal in a note (new note if noteId is empty). Required for large ranges. The user confirms the estimated cost first.',
+        ? '用户要求后台整理并保存到笔记时，把整份资料或页码范围分批读完，整理成思维导图 / 总结 / 康奈尔提纲提案（noteId 不填则新建一篇）。先请用户确认预计费用；未读内容必须如实说明。'
+        : 'Read a whole source or page range in the background and create a mind map / summary / Cornell outline proposal in a note (new note if noteId is empty) when the user requests that saved output. The user confirms estimated cost first.',
       inputSchema: z.object({
         sourceId: z.string().max(64),
         task: z.enum(['mindmap', 'summary', 'outline']),
@@ -89,37 +128,27 @@ export function buildScopeTools(
         toPage: z.number().int().min(1).optional(),
         noteId: z.string().max(64).optional()
       }),
-      execute: async (input) => {
+      execute: async (input, options) => {
         permitted(input.sourceId)
         const request = digestInput(input)
-        const { noteId } = startDigest(request)
-        const waiting = digestWaiting(request)
-        if (waiting) {
-          const status =
-            waiting.reason === 'parsing'
-              ? zh
-                ? '等待资料解析完成'
-                : 'Waiting for the source to finish parsing'
-              : zh
-                ? `等待识别完成 · ${waiting.done}/${waiting.total} 页`
-                : `Waiting for recognition · ${waiting.done}/${waiting.total} pages`
-          return zh
-            ? `${status}（笔记 ID：${noteId}）。准备好后会自动整理，完成后作为提案放进笔记。用一句话告诉用户当前的等待状态，可以在“后台任务”里看进度。`
-            : `${status} (note ${noteId}). The digest will start automatically when ready and arrive as a proposal. Tell the user the waiting status in one sentence.`
-        }
-        return zh
-          ? `已在后台开始整理（笔记 ID：${noteId}）。完成后会作为提案出现在这篇笔记里，界面会提示用户。用一句话告诉用户：已开始，可以在“后台任务”里看进度。`
-          : `Started in the background (note ${noteId}). It will arrive as a proposal; tell the user in one sentence.`
+        const { handoff } = chat.onDigestPreparing
+          ? startDigest(request, chat.readSession!, chat.onDigestPreparing)
+          : startDigest(request, chat.readSession!)
+        chat.onDigestScheduled?.(handoff, options.toolCallId)
+        return handoff.message(zh)
       }
     })
   }
   const meta: Record<string, ToolMeta> = {
     [ASK_USER]: { level: 'read' },
-    source_outline: { level: 'read' },
+    source_outline: { level: 'read', untrusted: true, preserveDataResult: true },
     source_digest: {
       level: 'write',
       confirm: true,
-      describe: (i) => describeDigest(digestInput(i), zh),
+      describe: (i) => {
+        permitted(String(i.sourceId ?? ''))
+        return describeDigest(digestInput(i), zh, chat.readSession!)
+      },
       check: (i) => {
         try {
           permitted(String(i.sourceId ?? ''))

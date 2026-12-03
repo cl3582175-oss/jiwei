@@ -33,6 +33,29 @@ test('完整备份不包含翻译缓存，当前库缓存仍可继续使用', as
     { path: join(env.userData, 'data/jiwei.db'), marker }
   )
   const snapshot = await env.page.evaluate(() => window.jiwei.backups.create())
+  // A fresh normally registered vault need not have had a lazy content identity.
+  // Snapshot creation establishes that identity through the native owner; registry
+  // authorization and content origin remain separate, without fixture seeding.
+  const identity = await env.app.evaluate(
+    ({ app }, paths) => {
+      const load = process.getBuiltinModule('module').createRequire(app.getAppPath() + '/package.json')
+      const Database = load('better-sqlite3')
+      return paths.map((path) => {
+        const db = new Database(path, { readonly: true })
+        try {
+          return db.prepare("SELECT value FROM meta WHERE key='vault_id'").get()?.value ?? null
+        } finally {
+          db.close()
+        }
+      })
+    },
+    [join(env.userData, 'data/jiwei.db'), join(env.userData, 'data/backups', snapshot.name, 'jiwei.db')]
+  )
+  expect(identity[0]).toBeTruthy()
+  expect(identity[1]).toBe(identity[0])
+  const registered = (await env.page.evaluate(() => window.jiwei.vaults.list())).find((vault) => vault.active)!
+  expect(registered.id).not.toBe(identity[0])
+  expect((await env.page.evaluate((name) => window.jiwei.backups.preview(name), snapshot.name))?.manifest.includeProfile).toBe(true)
   const bytes = readFileSync(join(env.userData, 'data/backups', snapshot.name, 'jiwei.db'))
   expect(bytes.includes(Buffer.from(marker)), '归档中的数据库不得保留被清除的缓存文本').toBe(false)
   const counts = await env.app.evaluate(

@@ -334,27 +334,29 @@ export function PrepChecklist({ autoStart = true }: { autoStart?: boolean }) {
     { id: 'brain', state: ready ? 'ok' : 'idle', note: ready ? t('modelSetup.prep.brainOk') : t('modelSetup.prep.brainTodo') },
     !emb
       ? { id: 'search', state: 'busy', note: '' }
-      : emb.mode === 'cloud'
-        ? { id: 'search', state: emb.state === 'ready' ? 'ok' : 'idle', note: t('modelSetup.prep.cloud') }
-        : emb.state === 'ready'
-          ? { id: 'search', state: 'ok', note: t('modelSetup.prep.ready') }
-          : emb.state === 'downloading'
-            ? { id: 'search', state: 'busy', note: t('modelSetup.prep.downloading', { pct: pct(emb.progress) }) + speed(emb.speed) }
-            : emb.state === 'starting'
-              ? { id: 'search', state: 'busy', note: t('modelSetup.prep.starting') }
-              : emb.state === 'error'
-                ? {
-                    id: 'search',
-                    state: 'error',
-                    note: t('modelSetup.prep.failed'),
-                    action: () => void api.embedding.installLocal().catch(() => {})
-                  }
-                : {
-                    id: 'search',
-                    state: 'idle',
-                    note: t('modelSetup.prep.size', { size: emb.size ? formatBytes(emb.size) : '…' }),
-                    action: () => void api.embedding.installLocal().catch(() => {})
-                  },
+      : emb.mode === 'off'
+        ? { id: 'search', state: 'off', note: t('ai.emb.off') }
+        : emb.mode === 'cloud'
+          ? { id: 'search', state: emb.state === 'ready' ? 'ok' : 'idle', note: t('modelSetup.prep.cloud') }
+          : emb.state === 'ready'
+            ? { id: 'search', state: 'ok', note: t('modelSetup.prep.ready') }
+            : emb.state === 'downloading'
+              ? { id: 'search', state: 'busy', note: t('modelSetup.prep.downloading', { pct: pct(emb.progress) }) + speed(emb.speed) }
+              : emb.state === 'starting'
+                ? { id: 'search', state: 'busy', note: t('modelSetup.prep.starting') }
+                : emb.state === 'error'
+                  ? {
+                      id: 'search',
+                      state: 'error',
+                      note: t('modelSetup.prep.failed'),
+                      action: () => void api.embedding.installLocal().catch(() => {})
+                    }
+                  : {
+                      id: 'search',
+                      state: 'idle',
+                      note: t('modelSetup.prep.size', { size: emb.size ? formatBytes(emb.size) : '…' }),
+                      action: () => void api.embedding.installLocal().catch(() => {})
+                    },
     ocrMode !== 'local'
       ? { id: 'ocr', state: ocrMode === 'off' ? 'off' : 'ok', note: t(ocrMode === 'off' ? 'modelSetup.prep.off' : 'modelSetup.prep.cloud') }
       : !ocr

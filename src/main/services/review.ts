@@ -12,10 +12,18 @@ import type { AnswerCheck, CardFilter, CardListItem, DocNode, ReviewCard, Review
 import { deviceId } from './device'
 import { getSettings } from './settings'
 import { loadDoc, stateToContent, stateToJSON } from './docs'
-import { conceptsIn, recordConcept } from './learner'
+import { conceptsIn, recordConcept, conceptEvidenceGraph } from './learner'
 import { getMemorySettings } from './memory'
 import { quickModel, structured } from './ai/structured'
 import { practice, check as checkMistakeAnswer, variantFor, useVariant } from './mistakesVariants'
+import { currentRepresentationVault } from './ai/requestReader'
+import { captureRootMetadataDependencies, mergeEvidenceDependencies } from './ai/evidenceDependencies'
+import type { EvidenceDependencyGraph } from '@shared/ragCore'
+import { canUseNote } from './notePrivacy'
+import { createPlanInputScope } from './plan/inputs'
+import { captureMistakeVariantEvidence } from './mistakeVariantEvidence'
+import { asExternalData } from './agent/wrap'
+import type { ContextPacket } from '@shared/context'
 
 // 复习（v0.4.0）：康奈尔笔记中有线索的每一行自动成为一张卡片——问题是线索，答案是同一行的笔记栏。
 // 调度用 ts-fsrs（FSRS 官方实现）；卡片跟着行走（行删除则卡片软删除，恢复则恢复，进度保留）。
@@ -75,7 +83,7 @@ const startOfDay = (t = Date.now()): number => {
 /* ————————————————— 卡片同步 ————————————————— */
 
 /** 笔记内容或设置变化后调用：线索行 ↔ 卡片 */
-export function syncCards(noteId: string): void {
+export function syncCards(noteId: string, afterCommit?: (effect: () => void) => void): void {
   const db = getDb()
   const note = db
     .select({ kind: notes.kind, deletedAt: notes.deletedAt, reviewExcluded: notes.reviewExcluded })
@@ -102,9 +110,17 @@ export function syncCards(noteId: string): void {
       .from(blocks)
       .where(and(eq(blocks.noteId, noteId), eq(blocks.section, 'cue'), isNull(blocks.deletedAt), isNotNull(blocks.rowId)))
       .all()
-    for (const c of cues) if (c.rowId && liveRows.has(c.rowId) && !invalidMistakes.has(c.rowId) && c.text.trim().length >= 2) want.add(c.rowId)
+    for (const c of cues)
+      if (c.rowId && liveRows.has(c.rowId) && !invalidMistakes.has(c.rowId) && c.text.trim().length >= 2) want.add(c.rowId)
   }
-  const fields = { id: cards.id, noteId: cards.noteId, blockId: cards.blockId, deletedAt: cards.deletedAt, kind: cards.kind, mistakeId: cards.mistakeId }
+  const fields = {
+    id: cards.id,
+    noteId: cards.noteId,
+    blockId: cards.blockId,
+    deletedAt: cards.deletedAt,
+    kind: cards.kind,
+    mistakeId: cards.mistakeId
+  }
   const existing = db.select(fields).from(cards).where(eq(cards.noteId, noteId)).all()
   const have = new Map(existing.map((c) => [c.blockId, c]))
   const kept = new Set<string>()
@@ -113,8 +129,10 @@ export function syncCards(noteId: string): void {
     for (const rowId of want) {
       const mistakeId = mistakeIds.get(rowId) ?? null
       // 同一道错题改学科或替换行时沿用卡片身份和FSRS，仍由此唯一派生路径写入。
-      const c = have.get(rowId) ?? (mistakeId ? tx.select(fields).from(cards).where(eq(cards.mistakeId, mistakeId)).orderBy(asc(cards.createdAt)).get() : undefined)
-      const kind = mistakeId ? 'mistake' as const : 'cornell' as const
+      const c =
+        have.get(rowId) ??
+        (mistakeId ? tx.select(fields).from(cards).where(eq(cards.mistakeId, mistakeId)).orderBy(asc(cards.createdAt)).get() : undefined)
+      const kind = mistakeId ? ('mistake' as const) : ('cornell' as const)
       if (!c) {
         tx.insert(cards)
           .values({ id: newId(), noteId, blockId: rowId, kind, mistakeId, due: now, createdAt: now, updatedAt: now, updatedBy: deviceId() })
@@ -135,7 +153,11 @@ export function syncCards(noteId: string): void {
         changed = true
       }
   })
-  if (changed) emit('review:changed', {})
+  if (changed) {
+    const notify = () => emit('review:changed', {})
+    if (afterCommit) afterCommit(notify)
+    else notify()
+  }
 }
 
 /** 启动时补齐（例如从 v0.3 升级：已有的线索第一次成为卡片） */
@@ -151,29 +173,42 @@ export function syncAllCards(): void {
 /* ————————————————— 队列 ————————————————— */
 
 /** 可复习的卡片：未删除、未暂停、笔记未删除且未设为不复习 */
-const activeWhere = () =>
-  and(isNull(cards.deletedAt), eq(cards.suspended, false), isNull(notes.deletedAt), eq(notes.reviewExcluded, false))
+const activeWhere = () => and(isNull(cards.deletedAt), eq(cards.suspended, false), isNull(notes.deletedAt), eq(notes.reviewExcluded, false))
 
-function newIntroducedToday(): number {
+/** Main-only admitted projection. Local queue/UI callers retain the full view. */
+export type ReviewInputScope = { cardIds: ReadonlySet<string>; now: number }
+function selectedCards(input?: ReviewInputScope, logs = false) {
+  if (!input) return undefined
+  const ids = JSON.stringify([...input.cardIds])
+  return logs
+    ? sql`${reviewLogs.cardId} IN (SELECT value FROM json_each(${ids}))`
+    : sql`${cards.id} IN (SELECT value FROM json_each(${ids}))`
+}
+function newIntroducedToday(now = Date.now(), input?: ReviewInputScope): number {
   return (
     getDb()
       .select({ n: sql<number>`count(*)` })
       .from(reviewLogs)
-      .where(and(eq(reviewLogs.state, State.New), gte(reviewLogs.reviewedAt, startOfDay())))
+      .where(and(eq(reviewLogs.state, State.New), gte(reviewLogs.reviewedAt, startOfDay(now)), selectedCards(input, true)))
       .get()?.n ?? 0
   )
 }
 
-function counts(now = Date.now()) {
+function counts(now = Date.now(), input?: ReviewInputScope) {
   const db = getDb()
   const endOfDay = startOfDay(now) + DAY
-  const base = db.select({ n: sql<number>`count(*)` }).from(cards).innerJoin(notes, eq(notes.id, cards.noteId))
-  const n = (where: ReturnType<typeof and>): number => base.where(and(activeWhere(), where)).get()?.n ?? 0
+  const base = db
+    .select({ n: sql<number>`count(*)` })
+    .from(cards)
+    .innerJoin(notes, eq(notes.id, cards.noteId))
+  const n = (where: ReturnType<typeof and>): number => base.where(and(activeWhere(), where, selectedCards(input))).get()?.n ?? 0
   const learningNow = n(and(inArray(cards.state, [State.Learning, State.Relearning]), lte(cards.due, now + LEARN_AHEAD)))
   const reviewDue = n(and(eq(cards.state, State.Review), lte(cards.due, endOfDay)))
   const newCards = n(eq(cards.state, State.New))
-  const quota = Math.max(0, getSettings().review.newPerDay - newIntroducedToday())
-  const laterToday = n(and(inArray(cards.state, [State.Learning, State.Relearning]), sql`${cards.due} > ${now + LEARN_AHEAD}`, lte(cards.due, endOfDay)))
+  const quota = Math.max(0, getSettings().review.newPerDay - newIntroducedToday(now, input))
+  const laterToday = n(
+    and(inArray(cards.state, [State.Learning, State.Relearning]), sql`${cards.due} > ${now + LEARN_AHEAD}`, lte(cards.due, endOfDay))
+  )
   const tomorrow = n(and(sql`${cards.due} > ${endOfDay}`, lte(cards.due, endOfDay + DAY), sql`${cards.state} != ${State.New}`))
   return { learningNow, reviewDue, newCards, newToday: Math.min(quota, newCards), laterToday, tomorrow }
 }
@@ -197,7 +232,12 @@ function cardRows(where: ReturnType<typeof and>, order: ReturnType<typeof asc>[]
 export function nextCard(exclude: string[] = []): ReviewCard | null {
   const now = Date.now()
   const endOfDay = startOfDay(now) + DAY
-  const notIn = exclude.length ? sql`${cards.id} NOT IN (${sql.join(exclude.map((e) => sql`${e}`), sql`, `)})` : sql`1 = 1`
+  const notIn = exclude.length
+    ? sql`${cards.id} NOT IN (${sql.join(
+        exclude.map((e) => sql`${e}`),
+        sql`, `
+      )})`
+    : sql`1 = 1`
   const learning = and(inArray(cards.state, [State.Learning, State.Relearning]), notIn)
   const pick =
     cardRows(and(learning, lte(cards.due, now)), [asc(cards.due)], 1)[0] ??
@@ -205,7 +245,9 @@ export function nextCard(exclude: string[] = []): ReviewCard | null {
     (counts(now).newToday > 0 ? cardRows(and(eq(cards.state, State.New), notIn), [asc(cards.createdAt)], 1)[0] : undefined) ??
     cardRows(and(learning, lte(cards.due, now + LEARN_AHEAD)), [asc(cards.due)], 1)[0] ??
     // 只剩刚复习过的学习中卡片：也可以再来一次
-    (exclude.length ? cardRows(and(inArray(cards.state, [State.Learning, State.Relearning]), lte(cards.due, now + LEARN_AHEAD)), [asc(cards.due)], 1)[0] : undefined)
+    (exclude.length
+      ? cardRows(and(inArray(cards.state, [State.Learning, State.Relearning]), lte(cards.due, now + LEARN_AHEAD)), [asc(cards.due)], 1)[0]
+      : undefined)
   return pick ? toReviewCard(pick) : null
 }
 
@@ -229,6 +271,66 @@ function rowContent(noteId: string, rowId: string): { question: string; answer: 
     .filter((s) => s.trim())
     .join('\n\n')
   return { question: nodesToMarkdown(cue).trim(), answer }
+}
+
+/** Main-owned selected card view. No conversation/project grant can promote a
+ * private note or a generated mistake variant into this global learning input. */
+export function captureReviewInput(id: string, variantId?: string | null) {
+  const db = getDb(),
+    core = createPlanInputScope(),
+    row = db.select().from(cards).where(eq(cards.id, id)).get()
+  if (!row || row.deletedAt !== null || !core.card(row)) return null
+  const note = db.select().from(notes).where(eq(notes.id, row.noteId)).get()
+  if (!note || note.deletedAt !== null) return null
+  let selectedVariant: string | null = null,
+    content: { question: string; answer: string } | null
+  if (row.kind === 'mistake') {
+    if (!row.mistakeId) return null
+    selectedVariant = variantId === undefined ? practice(row.mistakeId).variantId : variantId
+    const variant = selectedVariant ? captureMistakeVariantEvidence(row.mistakeId, selectedVariant) : null
+    if (selectedVariant && !core.include('review-variant:' + selectedVariant, variant)) return null
+    const read = () => variantFor(row.mistakeId!, selectedVariant)
+    core.watch('review-mistake-view:' + id, read)
+    const value = read()
+    content = { question: value.question, answer: [value.answer, value.solution].filter(Boolean).join('\n\n') }
+  } else {
+    if (variantId) return null
+    const read = () => rowContent(row.noteId, row.blockId)
+    core.watch('review-cornell-row:' + id, read)
+    content = read()
+  }
+  if (!content) return null
+  return core.finish({ cardId: row.id, noteId: row.noteId, noteTitle: note.title, kind: row.kind, variantId: selectedVariant, ...content })
+}
+
+/** Renderer supplies only a locator and whether it has revealed the answer.
+ * Unknown/private cards stay local; no renderer-authored body is trusted. */
+export function captureReviewPage(
+  owner: Extract<NonNullable<NonNullable<ContextPacket['page']>['owner']>, { type: 'review' }>,
+  zh: boolean
+) {
+  const opened = currentRepresentationVault(),
+    core = createPlanInputScope()
+  let input: ReturnType<typeof captureReviewInput> = null
+  try {
+    input = captureReviewInput(owner.cardId, owner.variantId)
+  } catch {
+    /* unavailable card/variant */
+  }
+  if (input) core.include('review-page:' + owner.cardId, input)
+  else core.omit()
+  const value = input
+    ? `${zh ? '复习卡片来自' : 'Review card from'} «${input.value.noteTitle}»\n${input.value.question}${owner.revealed && input.value.answer ? '\n---\n' + input.value.answer : ''}`
+    : zh
+      ? '当前复习卡片的来源或权限不可用，内容已从 AI 输入省略；本地卡片仍保留。'
+      : 'The current review card has unavailable provenance or access; its content was omitted from AI input. The local card is retained.'
+  const captured = core.finish(value)
+  return {
+    ...captured,
+    opened,
+    title: zh ? '复习' : 'Review',
+    value: asExternalData('review-card', value, { maxChars: 4000, overflow: 'truncate' })
+  }
 }
 
 function toReviewCard(c: CardRow): ReviewCard {
@@ -280,9 +382,11 @@ export function rate(id: string, rating: ReviewRating, durationMs?: number, vari
   const db = getDb()
   const c = db.select().from(cards).where(eq(cards.id, id)).get()
   if (!c) throw new Error('Card not found')
-  const selectedVariant = c.kind === 'mistake' && c.mistakeId ? (variantId === undefined ? practice(c.mistakeId).variantId : variantId) : null
+  const selectedVariant =
+    c.kind === 'mistake' && c.mistakeId ? (variantId === undefined ? practice(c.mistakeId).variantId : variantId) : null
   if (c.mistakeId && selectedVariant) variantFor(c.mistakeId, selectedVariant)
   const now = new Date()
+  const logId = newId()
   const { card, log } = scheduler().next(toFsrs(c), now, rating as Grade)
   db.transaction((tx) => {
     tx.update(cards)
@@ -291,7 +395,7 @@ export function rate(id: string, rating: ReviewRating, durationMs?: number, vari
       .run()
     tx.insert(reviewLogs)
       .values({
-        id: newId(),
+        id: logId,
         cardId: id,
         rating: log.rating,
         state: log.state,
@@ -308,8 +412,43 @@ export function rate(id: string, rating: ReviewRating, durationMs?: number, vari
   })
   // 学习者模型：问题中出现的已知概念
   if (rating !== 2 && getMemorySettings().autoLearn) {
-    const q = rowContent(c.noteId, c.blockId)?.question ?? ''
-    for (const k of conceptsIn(q, 3)) recordConcept(k.name, rating === 1 ? 'confused' : 'understood', {}, { silent: true })
+    let q = rowContent(c.noteId, c.blockId)?.question ?? '',
+      vaultId: string | undefined,
+      owner: EvidenceDependencyGraph | null = null
+    try {
+      const opened = currentRepresentationVault(),
+        captured = opened.connection.transaction(() => {
+          const question = rowContent(c.noteId, c.blockId)?.question ?? '',
+            graph =
+              c.kind === 'cornell'
+                ? captureRootMetadataDependencies(
+                    opened,
+                    logId,
+                    { vaultId: opened.vaultId, entityType: 'note', entityId: c.noteId },
+                    {
+                      view: 'review_card_grade',
+                      cardId: c.id,
+                      rowId: c.blockId,
+                      question,
+                      rating,
+                      reviewedAt: now.getTime(),
+                      reviewLogId: logId
+                    }
+                  )
+                : null
+          return { question, graph }
+        })()
+      q = captured.question
+      owner = captured.graph
+      vaultId = opened.vaultId
+    } catch {
+      // A local grade remains valid when its source provenance is unavailable.
+      // The unknown event supplies no context to subsequent AI requests.
+    }
+    for (const k of conceptsIn(q, 3)) {
+      const evidence = { vaultId, evidenceDependencies: mergeEvidenceDependencies(logId, [owner, conceptEvidenceGraph(k.id)]) }
+      recordConcept(k.name, rating === 1 ? 'confused' : 'understood', evidence, { silent: true })
+    }
   }
   // 活动记录：一张卡片的作答时长（最长按 5 分钟计，离开不算）；错题卡记为练习
   recordEvent(c.kind === 'mistake' ? 'practice' : 'review', {
@@ -324,7 +463,13 @@ export function rate(id: string, rating: ReviewRating, durationMs?: number, vari
 /** 撤销这张卡片最近一次评分（恢复到评分前的调度状态） */
 export function undoRating(id: string): ReviewCard | null {
   const db = getDb()
-  const last = db.select().from(reviewLogs).where(eq(reviewLogs.cardId, id)).orderBy(sql`${reviewLogs.reviewedAt} DESC`).limit(1).get()
+  const last = db
+    .select()
+    .from(reviewLogs)
+    .where(eq(reviewLogs.cardId, id))
+    .orderBy(sql`${reviewLogs.reviewedAt} DESC`)
+    .limit(1)
+    .get()
   const c = db.select().from(cards).where(eq(cards.id, id)).get()
   if (!last || !c) return c ? toReviewCard(c) : null
   const prevLog = db
@@ -365,16 +510,16 @@ export function suspendCard(id: string, suspended: boolean): void {
 
 /* ————————————————— 统计 ————————————————— */
 
-export function reviewStats(): ReviewStats {
+export function reviewStats(input?: ReviewInputScope): ReviewStats {
   const db = getDb()
-  const now = Date.now()
-  const k = counts(now)
+  const now = input?.now ?? Date.now()
+  const k = counts(now, input)
   const today = startOfDay(now)
   const reviewedToday =
     db
       .select({ n: sql<number>`count(*)` })
       .from(reviewLogs)
-      .where(gte(reviewLogs.reviewedAt, today))
+      .where(and(gte(reviewLogs.reviewedAt, today), selectedCards(input, true)))
       .get()?.n ?? 0
   // 连续天数：从今天（今天还没复习则从昨天）往前数
   const days = new Set(
@@ -382,7 +527,7 @@ export function reviewStats(): ReviewStats {
       db
         .select({ at: reviewLogs.reviewedAt })
         .from(reviewLogs)
-        .where(gte(reviewLogs.reviewedAt, today - 400 * DAY))
+        .where(and(gte(reviewLogs.reviewedAt, today - 400 * DAY), selectedCards(input, true)))
         .all() as { at: number }[]
     ).map((r) => startOfDay(r.at))
   )
@@ -391,20 +536,20 @@ export function reviewStats(): ReviewStats {
   const recent = db
     .select({ rating: reviewLogs.rating })
     .from(reviewLogs)
-    .where(and(eq(reviewLogs.state, State.Review), gte(reviewLogs.reviewedAt, now - 30 * DAY)))
+    .where(and(eq(reviewLogs.state, State.Review), gte(reviewLogs.reviewedAt, now - 30 * DAY), selectedCards(input, true)))
     .all()
   const total =
     db
       .select({ n: sql<number>`count(*)` })
       .from(cards)
       .innerJoin(notes, eq(notes.id, cards.noteId))
-      .where(activeWhere())
+      .where(and(activeWhere(), selectedCards(input)))
       .get()?.n ?? 0
   const suspended =
     db
       .select({ n: sql<number>`count(*)` })
       .from(cards)
-      .where(and(isNull(cards.deletedAt), eq(cards.suspended, true)))
+      .where(and(isNull(cards.deletedAt), eq(cards.suspended, true), selectedCards(input)))
       .get()?.n ?? 0
   return {
     due: k.learningNow + k.reviewDue + k.newToday,
@@ -432,15 +577,19 @@ const CheckSchema = z.object({
 export async function checkAnswer(id: string, answer: string, variantId?: string | null): Promise<AnswerCheck> {
   const c = getDb().select().from(cards).where(eq(cards.id, id)).get()
   if (!c) throw new Error('Card not found')
-  if (c.kind === 'mistake' && c.mistakeId) return checkMistakeAnswer(c.mistakeId, variantId === undefined ? practice(c.mistakeId).variantId : variantId, answer)
-  const note = getDb().select({ aiExcluded: notes.aiExcluded }).from(notes).where(eq(notes.id, c.noteId)).get()
+  if (c.kind === 'mistake' && c.mistakeId)
+    return checkMistakeAnswer(c.mistakeId, variantId === undefined ? practice(c.mistakeId).variantId : variantId, answer)
   const zh = getSettings().language.startsWith('zh')
-  if (note?.aiExcluded) throw new Error(zh ? '这篇笔记设为“不发送给 AI”' : 'This note is excluded from AI')
+  const input = captureReviewInput(id, variantId)
+  if (!input) throw new Error('REVIEW_INPUT_UNAVAILABLE')
   const s = getSettings()
   if (!s.ai.chat.providerId || !s.ai.chat.model) throw new Error(zh ? '还没有设置 AI 模型' : 'No AI model configured')
-  const content = rowContent(c.noteId, c.blockId)
-  if (!content) throw new Error('Card content not found')
-  const out = await structured({ purpose: 'review',
+  const data = JSON.stringify({ question: input.value.question, answerInNote: input.value.answer, userAnswer: answer }).replace(
+    /[<>&]/g,
+    (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')
+  )
+  const out = await structured({
+    purpose: 'review',
     providerId: s.ai.chat.providerId,
     model: quickModel(s.ai.chat.providerId, s.ai.chat.model),
     system: zh
@@ -454,27 +603,58 @@ export async function checkAnswer(id: string, answer: string, variantId?: string
 - missing: important points the user left out; wrong: mistakes. Leave empty if none.
 - suggested: 1 barely recalled; 2 partial or with clear errors; 3 all key points; 4 complete and effortless.
 - verdict: one or two sentences, like a patient teacher; start with what was right.`,
-    prompt: `${zh ? '问题' : 'Question'}：${content.question}\n\n${zh ? '笔记中的答案' : 'Answer in the note'}：\n${content.answer.slice(0, 4000)}\n\n${zh ? '用户的回答' : "User's answer"}：\n${answer.slice(0, 3000)}`,
-    schema: CheckSchema
+    prompt: asExternalData('review-answer', data, { maxChars: data.length, overflow: 'reject' }),
+    schema: CheckSchema,
+    guard: input.assertCurrent
   })
+  input.assertCurrent()
   return { ...out, suggested: out.suggested as ReviewRating }
 }
 
 /** 今天到期的复习问题（不含答案），供外部应用通过 MCP 读取；“不给 AI”的笔记不包含（v0.7） */
-export function dueQuestions(limit = 20): { noteId: string; noteTitle: string; question: string; due: number }[] {
-  const endOfDay = startOfDay(Date.now()) + DAY
+export function dueQuestions(limit = 20, input?: ReviewInputScope): { noteId: string; noteTitle: string; question: string; due: number }[] {
+  const endOfDay = startOfDay(input?.now ?? Date.now()) + DAY
   return getDb()
     .select({ c: cards, title: notes.title })
     .from(cards)
     .innerJoin(notes, eq(notes.id, cards.noteId))
     .where(
-      and(activeWhere(), eq(cards.kind, 'cornell'), eq(notes.aiExcluded, false), lte(cards.due, endOfDay), sql`${cards.state} != ${State.New}`)
+      and(
+        activeWhere(),
+        eq(cards.kind, 'cornell'),
+        eq(notes.aiExcluded, false),
+        lte(cards.due, endOfDay),
+        sql`${cards.state} != ${State.New}`,
+        selectedCards(input)
+      )
     )
     .orderBy(asc(cards.due))
-    .limit(limit)
     .all()
+    .filter((r) => canUseNote(r.c.noteId, null))
     .map((r) => ({ noteId: r.c.noteId, noteTitle: r.title, question: rowContent(r.c.noteId, r.c.blockId)?.question ?? '', due: r.c.due }))
     .filter((q) => q.question)
+    .slice(0, limit)
+}
+
+/** Same projection used by the local Today page and admitted AI statistics. */
+export function dueMistakeCount(input?: ReviewInputScope): number {
+  return (
+    getDb()
+      .select({ n: sql<number>`count(*)` })
+      .from(cards)
+      .innerJoin(notes, eq(notes.id, cards.noteId))
+      .where(
+        and(
+          eq(cards.kind, 'mistake'),
+          isNull(cards.deletedAt),
+          isNull(notes.deletedAt),
+          eq(cards.suspended, false),
+          lte(cards.due, input?.now ?? Date.now()),
+          selectedCards(input)
+        )
+      )
+      .get()?.n ?? 0
+  )
 }
 
 /* ————————————————— 卡片库（v0.7.6） ————————————————— */
@@ -534,7 +714,10 @@ export function todayCards(): (CardListItem & { bucket: 'learning' | 'due' | 'ne
   const now = Date.now()
   const endOfDay = startOfDay(now) + DAY
   const active = eq(cards.suspended, false)
-  const learning = cardItems([active, inArray(cards.state, [State.Learning, State.Relearning])!, lte(cards.due, now + LEARN_AHEAD)], [sql`${cards.due} ASC`])
+  const learning = cardItems(
+    [active, inArray(cards.state, [State.Learning, State.Relearning])!, lte(cards.due, now + LEARN_AHEAD)],
+    [sql`${cards.due} ASC`]
+  )
   const due = cardItems([active, eq(cards.state, State.Review), lte(cards.due, endOfDay)], [sql`${cards.due} ASC`])
   const quota = counts(now).newToday
   const fresh = quota > 0 ? cardItems([active, eq(cards.state, State.New)], [sql`${cards.createdAt} ASC`], quota) : []

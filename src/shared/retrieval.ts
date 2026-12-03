@@ -74,6 +74,9 @@ export const RetrievalSettingsSchema = z.object({
   preferEn: z.enum(WEB_BACKENDS).nullable(),
   academic: z.boolean(),
   cautious: z.boolean(),
+  detailedTraces: z.boolean(),
+  modelQueryRewrite: z.boolean(),
+  modelAnswerSupport: z.boolean(),
   dailyLimit: z.number().int().min(10).max(5000),
   trustedSites: z.array(z.string().max(200)).max(200),
   lowTrustSites: z.array(z.string().max(200)).max(200)
@@ -88,6 +91,9 @@ export const RETRIEVAL_DEFAULTS: RetrievalSettings = {
   preferEn: null,
   academic: true,
   cautious: false,
+  detailedTraces: false,
+  modelQueryRewrite: false,
+  modelAnswerSupport: false,
   dailyLimit: 300,
   trustedSites: [],
   lowTrustSites: []

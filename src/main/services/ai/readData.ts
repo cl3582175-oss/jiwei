@@ -1,13 +1,16 @@
 import { fsrs, generatorParameters, State } from 'ts-fsrs'
 import { cardSolid } from '../../lib/mastery'
-import { requireMistakeCloud } from '../mistakesPrivacy'
+import { captureMistakeEvidence, type MistakeEvidenceScope } from '../mistakesPrivacy'
 import { getSettings } from '../settings'
 import { z } from 'zod'
 import { MistakeSubjectSchema } from '@shared/mistakes'
 import { and, desc, eq, gte, inArray, isNull, lt, sql, type SQL } from 'drizzle-orm'
 import { getDb } from '../../db'
-import { actions, cards, links, mistakes, notes, reviews, sources } from '../../db/schema'
+import { readAuthorizedActionInputs, type ActionEvidenceScope } from '../actionEvidence'
+import { cards, links, mistakes, notes, sources } from '../../db/schema'
 import type { ChatScope } from '@shared/schemas'
+import { assertOwnedReadSession, type RequestReadSession } from './requestReadSession'
+import { readEvidenceText } from './evidenceReader'
 
 // 半开区间让相邻日/周无重复；时间戳由调用方按用户时区构造，不解析标题日期。
 export const ReadDateRange = z
@@ -32,7 +35,6 @@ export const ActionListInput = z.object({
   includeMetadata: z.boolean().optional(),
   ...ReadPage
 })
-const escaped = (q: string) => `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`
 export function page<T>(items: T[], limit: number, offset: number) {
   return { items: items.slice(0, limit), hasMore: items.length > limit, nextOffset: items.length > limit ? offset + limit : null }
 }
@@ -64,141 +66,111 @@ export function noteMetadata(id: string, scope: ChatScope) {
     .get()
   return { ...row, url: `jiwei://note/${id}`, sourceReferences: noteReferences(id, scope) }
 }
-export function findNotes(input: z.infer<typeof NoteFindInput>, scope: ChatScope) {
+function selectedIds(reader: RequestReadSession, scope: ChatScope, kind: 'note' | 'source'): string[] {
+  assertOwnedReadSession(reader)
+  if (scope.type === 'none') return []
+  const narrowing = scope.type === 'items' ? new Set(kind === 'note' ? scope.notes : scope.sources) : null
+  return reader.bindings
+    .filter((binding) => binding.rootRef.entityType === kind && (!narrowing || narrowing.has(binding.rootRef.entityId)))
+    .map((binding) => binding.rootRef.entityId)
+}
+function selectedText(reader: RequestReadSession, kind: 'note' | 'source', id: string): string {
+  const view = readEvidenceText(reader, { vaultId: reader.vaultId, entityType: kind, entityId: id })
+  return [
+    ...view.units.flatMap((unit) => (unit.text === null ? [] : [unit.text])),
+    ...(view.nativeNote?.recognizedTexts.map((item) => item.text) ?? [])
+  ].join('\n')
+}
+export function findNotes(input: z.infer<typeof NoteFindInput>, scope: ChatScope, reader: RequestReadSession) {
   const { query, dateRange, dateField, offset = 0 } = input
   const limit = Math.min(input.limit ?? 10, input.includeExcerpt ? 4 : 50)
-  const conds: SQL[] = [isNull(notes.deletedAt), eq(notes.aiExcluded, false)]
-  if (scope.type === 'none' || (scope.type === 'items' && !scope.notes.length)) return page([], limit, offset)
-  if (scope.type === 'items') conds.push(inArray(notes.id, scope.notes))
+  const ids = selectedIds(reader, scope, 'note')
+  const conds: SQL[] = [isNull(notes.deletedAt), sql`${notes.id} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`]
   if (dateRange) conds.push(gte(notes[dateField], dateRange.startAt), lt(notes[dateField], dateRange.endAt))
-  if (query) conds.push(sql`(${notes.title} LIKE ${escaped(query)} ESCAPE '\\' OR ${notes.plainText} LIKE ${escaped(query)} ESCAPE '\\')`)
+  // Dates/titles are live metadata. Body matching and excerpts always use the chosen
+  // revision/native snapshot, and membership/body predicates precede pagination.
   const rows = getDb()
-    .select()
+    .select({ id: notes.id, title: notes.title })
     .from(notes)
     .where(and(...conds))
     .orderBy(desc(notes[dateField]), notes.id)
-    .limit(limit + 1)
-    .offset(offset)
     .all()
-  return page(
-    rows.map((n) => ({
+  const selected = []
+  let skipped = 0
+  for (const n of rows) {
+    const body = query || input.includeExcerpt ? selectedText(reader, 'note', n.id) : ''
+    if (query && !n.title.toLowerCase().includes(query.toLowerCase()) && !body.toLowerCase().includes(query.toLowerCase())) continue
+    if (skipped++ < offset) continue
+    selected.push({
       id: n.id,
       title: n.title,
       ...(input.includeMetadata ? noteMetadata(n.id, scope) : {}),
-      ...(input.includeExcerpt
-        ? { excerpt: n.plainText.slice(0, 3000), excerptTruncated: n.plainText.length > 3000, totalCharacters: n.plainText.length }
-        : {})
-    })),
-    limit,
-    offset
-  )
+      ...(input.includeExcerpt ? { excerpt: body.slice(0, 3000), excerptTruncated: body.length > 3000, totalCharacters: body.length } : {})
+    })
+    if (selected.length > limit) break
+  }
+  reader.assertCurrent()
+  return page(selected, limit, offset)
 }
-export function importedSources(range: z.infer<typeof ReadDateRange>, scope: ChatScope, query?: string, limit = 20, offset = 0) {
-  const conds: SQL[] = [
-    isNull(sources.deletedAt),
-    eq(sources.aiExcluded, false),
-    gte(sources.createdAt, range.startAt),
-    lt(sources.createdAt, range.endAt)
-  ]
-  if (scope.type === 'none' || (scope.type === 'items' && !scope.sources.length)) return page([], limit, offset)
-  if (scope.type === 'items') conds.push(inArray(sources.id, scope.sources))
-  if (query?.trim())
-    conds.push(
-      sql`(${sources.title} LIKE ${escaped(query.trim())} ESCAPE '\\' OR EXISTS (SELECT 1 FROM source_segments g WHERE g.source_id = ${sources.id} AND g.text LIKE ${escaped(query.trim())} ESCAPE '\\'))`
-    )
-  return page(
-    getDb()
-      .select({
-        sourceId: sources.id,
-        title: sources.title,
-        kind: sources.kind,
-        url: sources.url,
-        author: sources.author,
-        createdAt: sources.createdAt,
-        accessedAt: sources.accessedAt,
-        publishedAt: sources.publishedAt
-      })
-      .from(sources)
-      .where(and(...conds))
-      .orderBy(desc(sources.createdAt), sources.id)
-      .limit(limit + 1)
-      .offset(offset)
-      .all(),
-    limit,
-    offset
-  )
-}
-export function readActions(input: z.infer<typeof ActionListInput>) {
-  const { status, dateRange, dateField, goalId, limit = 50, offset = 0 } = input
-  const conds: SQL[] = [isNull(actions.deletedAt)]
-  if (status !== 'all') conds.push(eq(actions.status, status))
-  if (goalId) conds.push(eq(actions.goalId, goalId))
-  if (dateRange) conds.push(gte(actions[dateField], dateRange.startAt), lt(actions[dateField], dateRange.endAt))
-  // 来源录音一旦被排除或删除，行动项原话也不能借 metadata 泄露给模型。
-  conds.push(
-    sql`(${actions.origin} IS NULL OR EXISTS (SELECT 1 FROM sources s WHERE s.id = json_extract(${actions.origin}, '$.sourceId') AND s.ai_excluded = 0 AND s.deleted_at IS NULL))`
-  )
-  conds.push(
-    sql`(${actions.reviewId} IS NULL OR EXISTS (SELECT 1 FROM reviews r JOIN notes n ON n.id = r.note_id WHERE r.id = ${actions.reviewId} AND r.deleted_at IS NULL AND n.deleted_at IS NULL AND n.ai_excluded = 0))`
-  )
-  conds.push(
-    sql`NOT EXISTS (SELECT 1 FROM links l LEFT JOIN notes n ON n.id = l.to_id WHERE l.from_type = 'action' AND l.from_id = ${actions.id} AND l.to_type = 'note' AND l.deleted_at IS NULL AND (n.id IS NULL OR n.deleted_at IS NOT NULL OR n.ai_excluded = 1))`
-  )
+export function importedSources(
+  range: z.infer<typeof ReadDateRange>,
+  scope: ChatScope,
+  reader: RequestReadSession,
+  query?: string,
+  limit = 20,
+  offset = 0
+) {
+  const ids = selectedIds(reader, scope, 'source')
   const rows = getDb()
-    .select()
-    .from(actions)
-    .where(and(...conds))
-    .orderBy(sql`${actions.dueAt} IS NULL`, actions.dueAt, desc(actions.createdAt), actions.id)
-    .limit(limit + 1)
-    .offset(offset)
+    .select({
+      sourceId: sources.id,
+      title: sources.title,
+      kind: sources.kind,
+      url: sources.url,
+      author: sources.author,
+      createdAt: sources.createdAt,
+      accessedAt: sources.accessedAt,
+      publishedAt: sources.publishedAt
+    })
+    .from(sources)
+    .where(
+      and(
+        isNull(sources.deletedAt),
+        sql`${sources.id} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`,
+        gte(sources.createdAt, range.startAt),
+        lt(sources.createdAt, range.endAt)
+      )
+    )
+    .orderBy(desc(sources.createdAt), sources.id)
     .all()
-  return page(
-    rows.map((a) => ({
-      id: a.id,
-      title: a.title,
-      status: a.status,
-      dueAt: a.dueAt,
-      doneAt: a.doneAt,
-      createdAt: a.createdAt,
-      updatedAt: a.updatedAt,
-      goalId: a.goalId,
-      phaseId: a.phaseId,
-      reviewId: a.reviewId,
-      ownerName: a.ownerName,
-      ownerPersonId: a.ownerPersonId,
-      origin: a.origin ? JSON.parse(a.origin) : null,
-      noteLinks: [
-        ...new Set(
-          [
-            ...getDb()
-              .select({ noteId: notes.id })
-              .from(links)
-              .innerJoin(notes, eq(notes.id, links.toId))
-              .where(
-                and(
-                  eq(links.fromType, 'action'),
-                  eq(links.fromId, a.id),
-                  eq(links.toType, 'note'),
-                  isNull(links.deletedAt),
-                  isNull(notes.deletedAt),
-                  eq(notes.aiExcluded, false)
-                )
-              )
-              .limit(20)
-              .all(),
-            ...getDb()
-              .select({ noteId: notes.id })
-              .from(reviews)
-              .innerJoin(notes, eq(notes.id, reviews.noteId))
-              .where(and(eq(reviews.id, a.reviewId ?? ''), isNull(reviews.deletedAt), isNull(notes.deletedAt), eq(notes.aiExcluded, false)))
-              .all()
-          ].map((n) => `jiwei://note/${n.noteId}`)
-        )
-      ]
-    })),
-    limit,
-    offset
-  )
+  const selected = [],
+    text = query?.trim().toLowerCase()
+  let skipped = 0
+  for (const row of rows) {
+    if (text && !row.title.toLowerCase().includes(text) && !selectedText(reader, 'source', row.sourceId).toLowerCase().includes(text))
+      continue
+    if (skipped++ < offset) continue
+    selected.push(row)
+    if (selected.length > limit) break
+  }
+  reader.assertCurrent()
+  return page(selected, limit, offset)
+}
+export function readActions(input: z.infer<typeof ActionListInput>, scope: ActionEvidenceScope = {}) {
+  const result = readAuthorizedActionInputs(input, scope)
+  return {
+    items: result.inputs.map((captured) => {
+      const a = captured.row
+      return {
+        ...captured.value,
+        updatedAt: a.updatedAt,
+        noteLinks: captured.noteIds.slice(0, 20).map((id) => `jiwei://note/${id}`)
+      }
+    }),
+    hasMore: result.hasMore,
+    nextOffset: result.nextOffset,
+    omittedInputs: result.omittedInputs
+  }
 }
 
 export const MistakeListInput = z.object({
@@ -213,7 +185,7 @@ export const MistakeListInput = z.object({
   limit: z.number().int().min(1).max(40).optional(),
   offset: ReadPage.offset
 })
-export function readMistakes(input: z.infer<typeof MistakeListInput>) {
+export function readMistakes(input: z.infer<typeof MistakeListInput>, scope: MistakeEvidenceScope = {}) {
   const { subject, concept, days, dateRange, mastery, questionLimit, offset = 0 } = input
   // 长题每页收紧，避免统一工具包装器从 JSON 中间截断。继续页仍能读取其余记录。
   const limit = Math.min(input.limit ?? 20, Math.max(1, Math.floor(14000 / (questionLimit + 1000))))
@@ -239,11 +211,13 @@ export function readMistakes(input: z.infer<typeof MistakeListInput>) {
   }
   const all = candidates()
   const result = []
+  let omittedInputs = false
   let skipped = 0
   for (const m of all) {
-    try {
-      requireMistakeCloud(m.id)
-    } catch {
+    const captured = captureMistakeEvidence(m.id)
+    if (!captured) {
+      omittedInputs = true
+      scope.onOmission?.()
       continue
     }
     const state = mistakeMastery(m)
@@ -265,9 +239,10 @@ export function readMistakes(input: z.infer<typeof MistakeListInput>) {
       correctAnswer: m.correctAnswer.slice(0, 300),
       mastery: state
     })
+    if (result.length <= limit) scope.onEvidence?.(captured)
     if (result.length > limit) break
   }
-  return page(result, limit, offset)
+  return { ...page(result, limit, offset), omittedInputs }
 }
 function mistakeMastery(m: typeof mistakes.$inferSelect) {
   const c = getDb()

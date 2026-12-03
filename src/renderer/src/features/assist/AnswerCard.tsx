@@ -199,7 +199,9 @@ export function AnswerCard() {
                   {(['explain', 'clarify', 'translate'] as const).map((a) => (
                     <button
                       key={a}
-                      onClick={() => void askInline(a, card.anchor, card.rect, undefined, card.image)}
+                      onClick={() =>
+                        void askInline(a, card.anchor, card.rect, undefined, card.image, card.extra, undefined, card.browserCaptureId)
+                      }
                       className="inline-flex h-7 items-center gap-1.5 rounded-full border border-border bg-surface px-3 text-xs text-fg hover:border-accent hover:text-accent [&_svg]:size-3.5 [&_svg]:text-accent"
                     >
                       {ICON[a]}
@@ -214,7 +216,16 @@ export function AnswerCard() {
                   card.action === 'remap' ? t('embeds.aiEditPh') : card.action === 'revise' ? t('assist.revisePh') : t('assist.askPh')
                 }
                 onSend={(text) =>
-                  void askInline(isRevise(card.action) ? card.action : 'ask', card.anchor, card.rect, text, card.image, card.extra)
+                  void askInline(
+                    isRevise(card.action) ? card.action : 'ask',
+                    card.anchor,
+                    card.rect,
+                    text,
+                    card.image,
+                    card.extra,
+                    undefined,
+                    card.browserCaptureId
+                  )
                 }
               />
             </div>
@@ -244,7 +255,8 @@ export function AnswerCard() {
                 onClick={() =>
                   answer &&
                   void saveToNote({
-                    conversationId: card.conversationId ?? undefined,
+                    conversationId: answer.conversationId,
+                    messageId: answer.id,
                     cue: cueFor(card.action, card.question, quote),
                     answer: answer.content,
                     anchor: card.anchor,

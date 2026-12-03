@@ -246,7 +246,6 @@ function PanelBody({ pinned, page }: { pinned: boolean; page: string }) {
         providerId: choice.providerId,
         model: choice.model,
         effort,
-        scope: { type: 'all' },
         // 既有会话由模式菜单立即更新；发送不写回旧渲染值，避免待回包的切换被撤销。
         ...(conversationId ? {} : { web }),
         kind: 'workspace',

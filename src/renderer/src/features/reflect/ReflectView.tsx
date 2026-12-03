@@ -287,6 +287,7 @@ function HarvestDialog({ reflectionId, h, onClose }: { reflectionId: string; h: 
     try {
       const today = new Date(new Date().setHours(0, 0, 0, 0)).getTime()
       await api.reflection.commit(reflectionId, {
+        harvestId: h.harvestId,
         insights: ins.filter((x) => x.on && x.statement.trim()).map(({ statement, confidence, evidence }) => ({ statement: statement.trim(), confidence, evidence })),
         revisions: revs.filter((x) => x.on).map(({ insightId, statement, confidence, reason }) => ({ insightId, statement, confidence, reason })),
         actions: acts

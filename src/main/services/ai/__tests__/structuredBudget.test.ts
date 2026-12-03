@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { MockLanguageModelV4 } from 'ai/test'
+import { APICallError } from '@ai-sdk/provider'
 import { args, f, stream, success, usage } from './structuredFixture'
 import { structured } from '../structured'
 import log from 'electron-log/main'
@@ -8,6 +9,66 @@ import log from 'electron-log/main'
 function answering() {
   return new MockLanguageModelV4({ doStream: async () => ({ stream: stream(success) }) })
 }
+
+it('T049 rejects an oversized request before transport or structured JSON fallback', async () => {
+  f.context = 8192
+  f.model = answering()
+  await expect(structured({ ...args(), prompt: '汉'.repeat(5000), schema: z.object({ ok: z.boolean() }) })).rejects.toThrow(
+    'BUDGET_CANNOT_FIT'
+  )
+  expect(f.model.doStreamCalls).toHaveLength(0)
+})
+
+it('T049 does not pay to repeat a length-limited request when the verified window cannot increase output', async () => {
+  const { createModelRequest } = await import('../request')
+  f.context = 8192
+  f.model = new MockLanguageModelV4({
+    doStream: async () => ({
+      stream: stream([{ type: 'finish', finishReason: { unified: 'length', raw: 'length' }, usage: usage(3900, 3890) }])
+    })
+  })
+  const request = createModelRequest(args())
+  await expect(request.generate('text')).rejects.toMatchObject({ name: 'ModelOutputTruncated' })
+  expect(f.model.doStreamCalls).toHaveLength(1)
+  expect(f.model.doStreamCalls[0].maxOutputTokens).toBeGreaterThanOrEqual(1024)
+  expect(request.state.plans).toHaveLength(1)
+})
+
+it('T049 each physical SDK retry is checked and receives a distinct attempt plan', async () => {
+  const { createModelRequest } = await import('../request')
+  let calls = 0
+  f.model = new MockLanguageModelV4({
+    doStream: async () => {
+      if (++calls === 1)
+        throw new APICallError({
+          message: 'temporarily unavailable',
+          url: 'https://controlled.invalid',
+          requestBodyValues: {},
+          statusCode: 503
+        })
+      return { stream: stream(success) }
+    }
+  })
+  const request = createModelRequest(args())
+  await request.generate('text')
+  expect(calls).toBe(2)
+  expect(request.state.plans.map((record) => record.plan.attempt)).toEqual([0, 1])
+  expect(new Set(request.state.plans.map((record) => record.inputHash)).size).toBe(1)
+})
+
+it('T049 later JSON systems and unknown image protocols are checked independently before sending', async () => {
+  const { createModelRequest } = await import('../request')
+  f.context = 16384
+  f.model = answering()
+  const request = createModelRequest(args())
+  await request.generate('text')
+  await expect(request.generate('json', { system: 'schema'.repeat(5000) })).rejects.toThrow('BUDGET_CANNOT_FIT')
+  expect(f.model.doStreamCalls).toHaveLength(1)
+  const image = createModelRequest({ ...args(), images: [{ data: new Uint8Array(20), mediaType: 'image/tiff' }] })
+  expect(() => image.preview()).toThrow('BUDGET_UNVERIFIABLE')
+  await expect(image.generate('text')).rejects.toThrow('BUDGET_UNVERIFIABLE')
+  expect(f.model.doStreamCalls).toHaveLength(1)
+})
 
 it('纯文本请求复用同一自适应额度策略，length后翻倍而不包JSON', async () => {
   const { createModelRequest } = await import('../request')

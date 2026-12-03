@@ -1,5 +1,5 @@
 import { test, expect, type ElectronApplication, type Page, type Locator } from '@playwright/test'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Effort } from '../src/shared/ai'
@@ -8,19 +8,22 @@ import { navTo } from './fixtures/nav'
 
 interface WireState {
   calls: { url: string; body: Record<string, unknown> }[]
+  counts: Record<string, unknown>[]
+  holdCount?: boolean
   unexpected: string[]
   hold: boolean
   releases: (() => void)[]
   original: unknown
   restoreStorage?: () => void
 }
-let app: ElectronApplication, page: Page, providerId: string
+let app: ElectronApplication, page: Page, providerId: string, directory: string
 const models = ['gpt-6.1-terra', 'gpt-6-astra', 'gpt-5', 'gpt-5-pro', 'gpt-4o', 'unconfirmed-model']
 test.setTimeout(90000)
 
 test.beforeEach(async () => {
+  directory = mkdtempSync(join(tmpdir(), 'jiwei-model-compat-'))
   app = await isolatedElectron.launch({
-    args: ['.', '--use-mock-keychain', '--user-data-dir=' + mkdtempSync(join(tmpdir(), 'jiwei-model-compat-'))],
+    args: ['.', '--use-mock-keychain', '--user-data-dir=' + directory],
     env: {
       ...process.env,
       JIWEI_LANG: 'zh-CN',
@@ -30,7 +33,7 @@ test.beforeEach(async () => {
     }
   })
   await app.evaluate(({ net, safeStorage }) => {
-    const state: WireState = { calls: [], unexpected: [], hold: false, releases: [], original: net.fetch }
+    const state: WireState = { calls: [], counts: [], unexpected: [], hold: false, releases: [], original: net.fetch }
     ;(globalThis as unknown as { modelCompatibility: WireState }).modelCompatibility = state
     // Headless Linux runners have no OS keyring. This test-only peer accepts only
     // the synthetic key below; production credential handling is never changed.
@@ -57,6 +60,23 @@ test.beforeEach(async () => {
     }
     net.fetch = async (input, init) => {
       const url = String(input)
+      if (url === 'https://api.openai.com/v1/responses/input_tokens') {
+        state.counts.push(JSON.parse(String(init?.body)))
+        if (state.holdCount)
+          await new Promise<void>((resolve, reject) => {
+            init?.signal?.throwIfAborted()
+            const aborted = () => reject(init?.signal?.reason)
+            init?.signal?.addEventListener('abort', aborted, { once: true })
+            state.releases.push(() => {
+              init?.signal?.removeEventListener('abort', aborted)
+              resolve()
+            })
+          })
+        // A controlled protocol peer, not tokenizer calibration or quality evidence.
+        return new Response(JSON.stringify({ object: 'response.input_tokens', input_tokens: 512 }), {
+          headers: { 'content-type': 'application/json' }
+        })
+      }
       if (!['https://api.openai.com/v1/responses', 'https://api.openai.com/v1/chat/completions'].includes(url)) {
         state.unexpected.push(url)
         throw new Error('Unexpected external request in isolated compatibility test')
@@ -153,6 +173,23 @@ test.beforeEach(async () => {
 test.afterEach(async () => {
   if (!app) return
   try {
+    if (test.info().status !== test.info().expectedStatus) {
+      const state = await page.evaluate(async () => {
+        const rows = []
+        for (const conversation of await window.jiwei.chat.conversations())
+          for (const message of await window.jiwei.chat.messages(conversation.id))
+            rows.push({
+              id: message.id,
+              role: message.role,
+              model: message.model,
+              effort: message.effort,
+              status: message.status,
+              error: message.error
+            })
+        return rows
+      })
+      await test.info().attach('compatibility-message-state', { body: JSON.stringify(state, null, 2), contentType: 'application/json' })
+    }
     const unexpected = await app.evaluate(({ net }) => {
       const state = (globalThis as unknown as { modelCompatibility: WireState }).modelCompatibility
       for (const release of state.releases.splice(0)) release()
@@ -163,6 +200,7 @@ test.afterEach(async () => {
     expect(unexpected).toEqual([])
   } finally {
     await app.close()
+    rmSync(directory, { recursive: true, force: true })
   }
 })
 const group = (root: Page | Locator = page) => root.getByRole('radiogroup', { name: /思考强度|Thinking effort/ })
@@ -201,6 +239,31 @@ async function wire() {
 async function lastAssistant(conversationId: string) {
   return (await page.evaluate((id) => window.jiwei.chat.messages(id), conversationId)).filter((m) => m.role === 'assistant').at(-1)!
 }
+
+test('cancelling while the input count is pending prevents the generation request', async () => {
+  await app.evaluate(() => {
+    ;(globalThis as unknown as { modelCompatibility: WireState }).modelCompatibility.holdCount = true
+  })
+  const turn = await page.evaluate(
+    (providerId) =>
+      window.jiwei.chat.send({
+        conversationId: null,
+        providerId,
+        model: 'gpt-6.1-terra',
+        effort: 'high',
+        text: '公开取消验证',
+        scope: { type: 'none' },
+        web: 'off'
+      }),
+    providerId
+  )
+  await expect
+    .poll(() => app.evaluate(() => (globalThis as unknown as { modelCompatibility: WireState }).modelCompatibility.counts.length))
+    .toBe(1)
+  await page.evaluate((id) => window.jiwei.chat.stop(id), turn.assistantMessageId)
+  await expect.poll(async () => (await lastAssistant(turn.conversation.id)).status).toBe('stopped')
+  expect(await wire()).toEqual([])
+})
 
 test('all four effort pickers follow the model, including default states and narrow panels', async () => {
   await navTo(page, /积微助手/)
@@ -418,4 +481,57 @@ test('inline clarification keeps new preferences while explanation asks for the 
     expect((await lastAssistant(thread.id)).effort).toBe(saved)
     await card.getByRole('button', { name: '关闭', exact: true }).click()
   }
+})
+
+test('recording privacy revoked during an input count prevents the subtitle generation send', async () => {
+  const id = await app.evaluate(({ app }) => {
+    const fs = process.getBuiltinModule('fs'),
+      path = process.getBuiltinModule('path')
+    const Sqlite = process.getBuiltinModule('module').createRequire(path.join(app.getAppPath(), 'package.json'))(
+      'better-sqlite3'
+    ) as typeof import('better-sqlite3')
+    const config = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'jiwei-config.json'), 'utf8'))
+    const db = new Sqlite(path.join(config.dataDir, 'jiwei.db'))
+    const id = process.getBuiltinModule('crypto').randomUUID()
+    try {
+      db.prepare(
+        `INSERT INTO recordings(id,scene,status,tracks,started_at,preview,created_at,updated_at,updated_by)
+        VALUES(?, 'unspecified', 'paused', '[]', 1, ?, 1, 1, 'controlled')`
+      ).run(id, JSON.stringify([{ start: 0, end: 50, text: '公开的合成录音字幕。' }]))
+    } finally {
+      db.close()
+    }
+    ;(globalThis as unknown as { modelCompatibility: WireState }).modelCompatibility.holdCount = true
+    return id
+  })
+  const pending = page.evaluate(async (id) => {
+    try {
+      await window.jiwei.recording.summarize(id)
+      return { ok: true }
+    } catch {
+      return { ok: false }
+    }
+  }, id)
+  await expect
+    .poll(() => app.evaluate(() => (globalThis as unknown as { modelCompatibility: WireState }).modelCompatibility.counts.length))
+    .toBe(1)
+  await app.evaluate(({ app }, id) => {
+    const fs = process.getBuiltinModule('fs'),
+      path = process.getBuiltinModule('path')
+    const Sqlite = process.getBuiltinModule('module').createRequire(path.join(app.getAppPath(), 'package.json'))(
+      'better-sqlite3'
+    ) as typeof import('better-sqlite3')
+    const config = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'jiwei-config.json'), 'utf8'))
+    const db = new Sqlite(path.join(config.dataDir, 'jiwei.db'))
+    try {
+      db.prepare('UPDATE recordings SET local_only=1 WHERE id=?').run(id)
+    } finally {
+      db.close()
+    }
+    const state = (globalThis as unknown as { modelCompatibility: WireState }).modelCompatibility
+    state.holdCount = false
+    for (const release of state.releases.splice(0)) release()
+  }, id)
+  expect(await pending).toEqual({ ok: false })
+  expect(await wire()).toEqual([])
 })

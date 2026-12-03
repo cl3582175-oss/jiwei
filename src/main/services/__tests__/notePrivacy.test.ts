@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { f, source } from './digestFixture'
+import { f, source, attestParserOriginal } from './digestFixture'
 import { createNote, getNote, updateNote } from '../notes'
 import { protectNoteAttachments, protectProposalAttachments } from '../attachmentDerived'
 import { createProposal } from '../proposals'
@@ -127,7 +127,26 @@ it('AI列表继续使用生效排除，不能把附件开关的false当成公开
   f.sql!.prepare('UPDATE notes SET title=? WHERE id=?').run('PRIVATE-DERIVED-MARKER', id)
   expect(getNote(id)).toMatchObject({ aiExcluded: false, attachmentOnly: true })
   const { findNotes, NoteFindInput } = await import('../ai/readData')
-  expect(findNotes(NoteFindInput.parse({ query: 'PRIVATE-DERIVED-MARKER' }), { type: 'all' }).items).toEqual([])
+  await attestParserOriginal()
+  const { createRequestReadSession } = await import('../ai/requestReadSession')
+  const reader = createRequestReadSession(
+    { connection: f.sql!, vaultId: 'fixture' },
+    {
+      requestedHardScope: null,
+      conversationId: null,
+      purpose: 'semantic_judgment',
+      sink: { type: 'local' },
+      queryEmbeddingSink: null,
+      constraints: [],
+      currentSupplements: [{ vaultId: 'fixture', entityType: 'note', entityId: id }]
+    }
+  )
+  try {
+    expect(findNotes(NoteFindInput.parse({ query: 'PRIVATE-DERIVED-MARKER' }), { type: 'all' }, reader).items).toEqual([])
+    expect(reader.bindings).toEqual([])
+  } finally {
+    reader.release()
+  }
 })
 
 it('归档过的附件被彻底删除后，派生笔记保持公开；附件管理里删除已归档附件则重新上锁', async () => {

@@ -123,7 +123,7 @@ export function Onboarding() {
                     {aiReady && (
                       <>
                         <h3 className="mt-6 mb-3 text-sm font-medium text-fg">{t('modelSetup.prep.title')}</h3>
-                        <PrepChecklist />
+                        <PrepChecklist autoStart={false} />
                       </>
                     )}
                   </div>

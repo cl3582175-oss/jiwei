@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Cpu, Download, Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import type { ComputeMode, ComputeServiceStatus } from '@shared/localCompute'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/primitives'
 import { useSettings, useUpdateSettings } from '@/lib/queries'
 import { api, formatBytes } from '@/lib/utils'
 
@@ -34,6 +35,74 @@ function ServiceRow({ status }: { status: ComputeServiceStatus }) {
         <span className="break-words text-xs text-fg">{label}</span>
       </div>
       {status.reason && status.state !== 'error' ? <p className="break-words text-2xs text-subtle">{status.reason.slice(-400)}</p> : null}
+    </div>
+  )
+}
+
+const rerankerKey = ['local-compute', 'reranker'] as const
+
+function RerankerSettings() {
+  const { t } = useTranslation()
+  const qc = useQueryClient()
+  const [digest, setDigest] = useState('')
+  const { data, isError } = useQuery({
+    queryKey: rerankerKey,
+    queryFn: () => api.localCompute.rerankerStatus(),
+    refetchInterval: (query) => (query.state.data?.configured ? 3000 : false)
+  })
+  const change = useMutation({
+    mutationFn: api.localCompute.changeReranker,
+    onSuccess: (status) => {
+      qc.setQueryData(rerankerKey, status)
+      if (status.state === 'ready') setDigest('')
+    },
+    onError: () => toast.error(t('localCompute.reranker.saveFailed'))
+  })
+  const sha256 = digest.trim()
+  const showChoice = data?.state === 'off' || (data?.state === 'unavailable' && data.problem !== 'cpu')
+  return (
+    <div className="space-y-2 border-t border-border pt-3" data-testid="local-reranker-settings">
+      <h5 className="text-xs font-medium text-fg">{t('localCompute.reranker.title')}</h5>
+      <p role="status" className="text-xs text-muted">
+        {data?.state === 'unavailable'
+          ? t(`localCompute.reranker.problem.${data.problem}`)
+          : t(`localCompute.reranker.state.${data?.state ?? (isError ? 'readFailed' : 'loading')}`)}
+      </p>
+      {showChoice ? (
+        <div className="space-y-2">
+          <label htmlFor="reranker-calibration-sha" className="block text-xs text-muted">
+            {t('localCompute.reranker.digest')}
+          </label>
+          <Input
+            id="reranker-calibration-sha"
+            value={digest}
+            onChange={(event) => setDigest(event.target.value)}
+            disabled={change.isPending}
+            autoComplete="off"
+            spellCheck={false}
+            maxLength={64}
+          />
+          <Button
+            size="sm"
+            disabled={change.isPending || !/^[a-fA-F0-9]{64}$/.test(sha256)}
+            onClick={() => change.mutate({ kind: 'choose', sha256 })}
+          >
+            {t('localCompute.reranker.choose')}
+          </Button>
+        </div>
+      ) : null}
+      {data?.configured ? (
+        <div className="flex flex-wrap gap-2">
+          {showChoice ? (
+            <Button size="sm" variant="ghost" disabled={change.isPending} onClick={() => change.mutate({ kind: 'retry' })}>
+              {t('localCompute.reranker.retry')}
+            </Button>
+          ) : null}
+          <Button size="sm" variant="ghost" disabled={change.isPending} onClick={() => change.mutate({ kind: 'disable' })}>
+            {t('localCompute.reranker.disable')}
+          </Button>
+        </div>
+      ) : null}
     </div>
   )
 }
@@ -178,6 +247,7 @@ export function LocalComputeSettings() {
             </div>
           </div>
         ) : null}
+        <RerankerSettings />
       </div>
     </section>
   )

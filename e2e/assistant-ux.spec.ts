@@ -695,8 +695,9 @@ test('P5 private project sources reach only live project conversations, with pro
     await expect(basis).toContainText('项目来源')
     await expect(basis).not.toContainText('知识库')
     const derived = await page.evaluate(
-      ({ conversationId, answer }) => window.jiwei.chat.saveAnswer({ conversationId, noteId: null, cue: '项目摘要', answer }),
-      { conversationId: own.conversation.id, answer: ownAnswer.content }
+      ({ conversationId, messageId, answer }) =>
+        window.jiwei.chat.saveAnswer({ conversationId, messageId, noteId: null, cue: '项目摘要', answer }),
+      { conversationId: own.conversation.id, messageId: ownAnswer.id, answer: ownAnswer.content }
     )
     expect(await page.evaluate((id) => window.jiwei.notes.get(id), derived.noteId)).toMatchObject({
       aiExcluded: false,

@@ -11,16 +11,53 @@ const cells = (line: string): string[] => {
 const divider = (line: string): boolean => cells(line).every((c) => /^:?-{3,}:?$/.test(c))
 
 /** 识别文字、Markdown 与 Word 纯文本的逐行结构；不执行或保留任意 HTML。 */
-export function structuredTextBlocks(text: string): DocBlock[] {
+export type StructuredDocumentBlock = DocBlock & {
+  listItems?: { text: string; indent: number }[]
+  /** Literal prose boundaries in the newline-normalized input's UTF-16 space. */
+  sourceRange?: { start: number; end: number }
+}
+export function structuredTextBlocks(text: string, options?: { documentStructure: true }): StructuredDocumentBlock[] {
   const lines = text.replace(/\r\n?/g, '\n').split('\n')
-  const out: DocBlock[] = []
-  let pending: string[] = []
+  const lineStarts = [0]
+  for (const line of lines) lineStarts.push(lineStarts.at(-1)! + line.length + 1)
+  const out: StructuredDocumentBlock[] = []
+  let pending: string[] = [],
+    pendingStart = 0,
+    pendingEnd = 0
   const flush = (): void => {
-    if (pending.length) out.push({ type: 'paragraph', text: pending.join('\n') })
+    if (pending.length)
+      out.push({
+        type: 'paragraph',
+        text: pending.join('\n'),
+        ...(options?.documentStructure
+          ? { sourceRange: { start: lineStarts[pendingStart], end: lineStarts[pendingEnd] + lines[pendingEnd].length } }
+          : {})
+      })
     pending = []
   }
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim()
+    if (options?.documentStructure && /^\s*(?:[-*+]|\d+[.)])\s+/.test(lines[i])) {
+      flush()
+      const items: { text: string; indent: number }[] = []
+      while (i < lines.length) {
+        const marker = lines[i].match(/^(\s*)(?:[-*+]|\d+[.)])\s+/)
+        if (marker) {
+          items.push({ text: lines[i], indent: marker[1].replace(/\t/g, '    ').length })
+          i++
+          continue
+        }
+        if (items.length && lines[i].trim() && /^\s+/.test(lines[i])) {
+          items[items.length - 1].text += '\n' + lines[i]
+          i++
+          continue
+        }
+        break
+      }
+      i--
+      out.push({ type: 'paragraph', text: items.map((item) => item.text).join('\n'), listItems: items })
+      continue
+    }
     if (/^```/.test(line)) {
       flush()
       const code = [lines[i]]
@@ -81,7 +118,11 @@ export function structuredTextBlocks(text: string): DocBlock[] {
     if (!line || level) {
       flush()
       if (level) out.push({ type: 'heading', level, text: md?.[2] ?? line })
-    } else pending.push(line)
+    } else {
+      if (!pending.length) pendingStart = i
+      pendingEnd = i
+      pending.push(options?.documentStructure ? lines[i] : line)
+    }
   }
   flush()
   return out

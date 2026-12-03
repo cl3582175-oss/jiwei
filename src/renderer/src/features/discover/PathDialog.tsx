@@ -57,6 +57,7 @@ export function PathDialog({ goal, close }: { goal: Goal; close: () => void }) {
             </Button>
           ) : (
             <div className="mt-5 space-y-3">
+              {path.searchNotice && <p role="status" className="text-xs text-muted">{path.searchNotice}</p>}
               {path.steps.map((s, i) => (
                 <article key={i} className="rounded-xl border border-border p-3">
                   <h3 className="break-words text-sm font-medium">

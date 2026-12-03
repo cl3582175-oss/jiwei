@@ -1,9 +1,19 @@
 import type { ElectronApplication } from '@playwright/test'
-import { constants, cpSync, createReadStream, existsSync, mkdirSync } from 'node:fs'
+import { constants, cpSync, createReadStream, existsSync, mkdirSync, statSync } from 'node:fs'
 import { copyFile, lstat, mkdir, mkdtemp, rm, stat } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
+import { llamaRuntimePath, modelSourceAppData } from './externalResourcePaths'
+
+export function pinnedLocalEmbeddingFixture(env: NodeJS.ProcessEnv = process.env, runtimePath = llamaRuntimePath(process.cwd(), env)) {
+  const model = resolve(modelSourceAppData(env), 'jiwei-models', 'embeddinggemma-2-Q8_0.gguf'),
+    runtime = resolve(runtimePath)
+  return statSync(model, { throwIfNoEntry: false })?.isFile() &&
+    statSync(join(runtime, 'llama-server'), { throwIfNoEntry: false })?.isFile()
+    ? { model, runtime }
+    : null
+}
 
 interface InstallArtifact {
   file: string
@@ -50,7 +60,7 @@ export async function prepareEmbeddingInstallCache(source: string, artifacts = i
 }
 
 /** 复用只读模型文件，测试的 PID、下载与运行时状态均写入临时 user-data-dir。 */
-export async function isolateEmbeddingCache(application: ElectronApplication): Promise<void> {
+export async function isolateEmbeddingCache(application: ElectronApplication, sourceAppData?: string): Promise<void> {
   const paths = await application.evaluate(({ app }) => ({
     // 整组受控验证可在启动前隔离appData；只从原目录复制两项允许的模型缓存，不复制PID或用户库。
     source: process.env.JIWEI_TEST_MODEL_CACHE_ROOT ?? app.getPath('appData'),
@@ -60,8 +70,15 @@ export async function isolateEmbeddingCache(application: ElectronApplication): P
   const target = join(isolated, 'jiwei-models')
   mkdirSync(target, { recursive: true })
   for (const name of ['embeddinggemma-2-Q8_0.gguf', 'llama-b11491']) {
-    const source = join(paths.source, 'jiwei-models', name)
-    if (existsSync(source)) cpSync(source, join(target, name), { recursive: true })
+    const source = join(sourceAppData ?? paths.source, 'jiwei-models', name)
+    if (existsSync(source))
+      cpSync(source, join(target, name), {
+        recursive: true,
+        mode: constants.COPYFILE_FICLONE,
+        // Shared runtime leases describe other processes. Copy only the
+        // reusable executable/model bytes into this independent app owner.
+        filter: (file) => !/^\.lease-\d+$/.test(basename(file))
+      })
   }
   await application.evaluate(({ app }, isolated) => app.setPath('appData', isolated), isolated)
 }

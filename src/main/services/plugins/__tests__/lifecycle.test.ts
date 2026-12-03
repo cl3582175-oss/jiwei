@@ -15,6 +15,7 @@ const env = vi.hoisted(() => ({
   root: '',
   installGate: undefined as (() => Promise<void>) | undefined,
   db: null as DB | null,
+  connection: null as Database.Database | null,
   failAudit: false,
   journalFault: '' as '' | 'write' | 'publish',
   transport: {} as Record<string, unknown>,
@@ -55,7 +56,7 @@ vi.mock('electron', () => ({
   },
   BrowserWindow: { getAllWindows: () => [] }
 }))
-vi.mock('../../../db', () => ({ getDb: () => env.db, getSqlite: () => null }))
+vi.mock('../../../db', () => ({ getDb: () => env.db, getSqlite: () => env.connection }))
 vi.mock('../../settings', () => ({
   getSettings: () => ({ language: 'en', ai: { disabledSkills: [] }, browser: { aiBlockedSites: [] } }),
   setSettings: vi.fn()
@@ -73,7 +74,12 @@ vi.mock('../../agent/wrap', async (original) => {
   return { ...actual }
 })
 // 真实任务删除入口保留，隔离与本任务无关的 scheduler/AI/账号初始化。
-vi.mock('../../tasks/scheduler', () => ({ clearTriggerState: vi.fn(), initializeTrigger: vi.fn() }))
+vi.mock('../../tasks/scheduler', () => ({
+  clearTriggerState: vi.fn(),
+  initializeTrigger: vi.fn(),
+  prepareTrigger: vi.fn(),
+  writeTriggerState: vi.fn()
+}))
 vi.mock('../../ai/structured', () => ({ structured: vi.fn(), quickModel: vi.fn() }))
 vi.mock('../../mail/accounts', () => ({ accountRow: vi.fn() }))
 vi.mock('../../mcp/shellPath', () => ({ loginPath: async () => '/fixture/bin' }))
@@ -224,6 +230,7 @@ beforeEach(async () => {
   source = join(root, 'source')
   await mkdir(env.root)
   db = new Database(join(env.root, 'test.db'))
+  env.connection = db
   db.loadExtension(getLoadablePath())
   env.db = drizzle(db, { schema })
   migrate(env.db, { migrationsFolder: join(process.cwd(), 'resources/migrations') })
@@ -237,6 +244,7 @@ afterEach(async () => {
   await initializePlugins()
   db.close()
   env.db = null
+  env.connection = null
   await rm(root, { recursive: true, force: true })
   vi.useRealTimers()
 })
@@ -633,6 +641,13 @@ describe('plugin MCP connection boundary', () => {
     expect((await saveServer({ ...serverInput(server), enabled: true })).enabled).toBe(true)
     const secure = listServers().find((r) => r.name === 'secure')!
     await expect(saveServer({ ...serverInput(secure), enabled: true })).rejects.toThrow('Required')
+    await connectServer(server.id)
+    // Restored legacy configuration may still have an enabled row whose
+    // required plugin value is missing. It cannot invalidate an independent
+    // current catalog or grant its own invalid metadata to that catalog.
+    env.db!.update(schema.mcpServers).set({ enabled: true }).where(eq(schema.mcpServers.id, secure.id)).run()
+    const catalog = await assistantMcpTools(false)
+    expect(Object.values(catalog.meta).map((meta) => meta.server)).toEqual(['public'])
   })
   it('blocks configuration after sensitive removal, and hides resolved secrets in failures', async () => {
     const info = await install({ token: 'synthetic-secret-123' }),
@@ -664,20 +679,18 @@ describe('plugin MCP connection boundary', () => {
       const execute = Object.values(guarded)[0].execute!
       const error = await Promise.resolve(execute({}, { toolCallId: 'fixture', messages: [], context: {} })).catch((e: unknown) => e)
       expect(error).toBeInstanceOf(Error)
-      expect((error as Error).message).toContain('Plugin tool call failed')
+      expect((error as Error).message).toBe('TOOL_EXECUTION_FAILED')
       expect((error as Error).cause).toBeUndefined()
       expect(String(error)).not.toContain('synthetic-secret-123')
       expect(warn).toHaveBeenCalled()
       expect(JSON.stringify(warn.mock.calls)).not.toContain('synthetic-secret-123')
-      expect(env.audits).toContainEqual(
-        expect.objectContaining({ status: 'error', detail: expect.stringContaining('Plugin tool call failed') })
-      )
+      expect(env.audits).toContainEqual(expect.objectContaining({ status: 'error', detail: 'TOOL_EXECUTION_FAILED' }))
       expect(JSON.stringify(env.audits)).not.toContain('synthetic-secret-123')
     } finally {
       warn.mockRestore()
     }
   })
-  it.each(['rejection', 'isError'])('preserves ordinary MCP tool %s details', async (kind) => {
+  it.each(['rejection', 'isError'])('redacts ordinary MCP tool %s details at the model, logger and audit boundary', async (kind) => {
     const server = await saveServer({ name: 'ordinary', transport: 'stdio', command: 'fixture-never-executed', enabled: true })
     await connectServer(server.id)
     const original = new Error('ordinary failure details')
@@ -692,8 +705,14 @@ describe('plugin MCP connection boundary', () => {
       const error = await Promise.resolve(
         Object.values(guarded)[0].execute!({}, { toolCallId: 'fixture', messages: [], context: {} })
       ).catch((e: unknown) => e)
-      expect((error as Error).message).toBe(original.message)
-      if (kind === 'rejection') expect(error).toBe(original)
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toBe('TOOL_EXECUTION_FAILED')
+      expect((error as Error).cause).toBeUndefined()
+      expect(error).not.toBe(original)
+      expect(warn).toHaveBeenCalled()
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(original.message)
+      expect(env.audits).toContainEqual(expect.objectContaining({ status: 'error', detail: 'TOOL_EXECUTION_FAILED' }))
+      expect(JSON.stringify(env.audits)).not.toContain(original.message)
     } finally {
       warn.mockRestore()
     }

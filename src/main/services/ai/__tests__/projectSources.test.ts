@@ -17,6 +17,7 @@ const f = vi.hoisted(() => ({
   settings: { language: 'zh-CN', ai: { embedding: { mode: 'local' } } }
 }))
 vi.mock('../../../db', () => ({
+  onDatabaseClosing: () => () => {},
   getDb: () => f.db,
   getSqlite: () => f.sql,
   dataDir: () => f.directory,
@@ -208,6 +209,32 @@ it('project deletion revokes a live reader attachment rather than leaving its at
   expect(canReadSource(file.itemId, 'ordinary')).toBe(false)
   expect(sourceReaderProject(file.itemId)).toBeNull()
 })
+
+it.each(['srt', 'vtt'])(
+  'retries a failed library %s producer through its owning project without granting other projects access',
+  async (ext) => {
+    const a = project('Subtitle owner'),
+      b = project('Other project')
+    f.sql!.prepare('INSERT INTO assets(id,ext,size,created_at) VALUES(?,?,10,1)').run('subtitle-asset', ext)
+    f.sql!.prepare(
+      `INSERT INTO sources(id,title,kind,asset_id,space,ai_excluded,accessed_at,created_at,updated_at)
+    VALUES('subtitle','Subtitle','file','subtitle-asset','library',0,1,1,1)`
+    ).run()
+    await projects.addProjectSources(a.id, { origin: 'library', notes: [], sources: ['subtitle'] })
+    f.sql!.prepare(
+      `INSERT INTO jobs(id,kind,payload,status,run_after,created_at,updated_at)
+    VALUES('subtitle-build','ingest.project','{"type":"source","id":"subtitle"}','failed',1,1,1)`
+    ).run()
+    expect(projectReadinessMany(a.id, ['subtitle']).subtitle).toEqual({ state: 'unreadable', reason: 'failed', action: null })
+    expect(() => projects.reprocessProjectSource(b.id, 'subtitle')).toThrow()
+    expect(f.sql!.prepare("SELECT status FROM jobs WHERE id='subtitle-build'").get()).toEqual({ status: 'failed' })
+    projects.reprocessProjectSource(a.id, 'subtitle')
+    expect(f.sql!.prepare("SELECT status FROM jobs WHERE id='subtitle-build'").get()).toEqual({ status: 'queued' })
+    expect(f.sql!.prepare("SELECT count(*) n FROM jobs WHERE kind='source.segment'").get()).toEqual({ n: 0 })
+    f.sql!.prepare("UPDATE sources SET ai_excluded=1 WHERE id='subtitle'").run()
+    expect(() => projects.reprocessProjectSource(a.id, 'subtitle')).toThrow()
+  }
+)
 
 it('promotes an already queued automatic upgrade when the project explicitly reprocesses its source', async () => {
   const a = project('A')

@@ -1,6 +1,9 @@
+import type { SourceRef, HealthScope, HealthLocationPrefs } from '@shared/knowledgeHealth'
+import { healthLocation, healthSessionDraftField, type AnswerTarget, type HealthSettingsTarget } from '../features/knowledgeHealth/location'
 import { create } from 'zustand'
 import { canonicalUrl } from '@shared/browserUrl'
 import type { NoteSort, WorkspaceContext } from '@shared/types'
+import type { ContextPacket } from '@shared/context'
 import { toast } from 'sonner'
 import { resolveSourceHighlight, type Highlight } from '../lib/sourceHighlight'
 import { selectorFromParams, selectorLocator } from '@shared/sourceTarget'
@@ -111,6 +114,10 @@ const emptyContext: WorkspaceContext = {
 
 interface AppState extends Location {
   sourceReturn: SourceReturn | null
+  healthReturn: { vaultId: string; ref: SourceRef; location: HealthLocationPrefs } | null
+  openHealthObject: (ref: SourceRef, scope: HealthScope) => Promise<boolean>
+  returnToHealth: () => Promise<boolean>
+  returnToAnswer: (target: { vaultId: string; messageId: string; conversationId: string }) => Promise<boolean>
   taskFocusId: string | null
   goalId: string | null
   /** 参谋页当前打开的决策（v0.9） */
@@ -193,8 +200,8 @@ interface AppState extends Location {
   openChatProject: (id: string) => void
   startProjectConversation: (id: string) => void
   /** 在积微助手页自动发送的一句话（来自「今日」输入框、晨报回复） */
-  assistantDraft: { text: string; context?: string } | null
-  askAssistant: (text: string, context?: string) => void
+  assistantDraft: { text: string; context?: NonNullable<ContextPacket['page']> } | null
+  askAssistant: (text: string, context?: NonNullable<ContextPacket['page']>) => void
   takeAssistantDraft: () => AppState['assistantDraft']
   /** 角色起步卡的预填：目标页面打开时取走，只填不发 */
   starterIntent: StarterIntent | null
@@ -217,7 +224,7 @@ interface AppState extends Location {
   /** 打开设置时定位的标签页 */
   settingsPluginId?: string | null
   settingsTab: string | null
-  openSettings: (tab?: string) => Promise<boolean>
+  openSettings: (tab?: string | HealthSettingsTarget) => Promise<boolean>
   /** 模型配置引导对话框（未配置 AI 时从横幅、功能入口打开） */
   modelSetupOpen: boolean
   openModelSetup: () => Promise<boolean>
@@ -238,9 +245,11 @@ const same = (a: Location, b: Location): boolean =>
 let sourceOpenRequest = 0
 
 export const useApp = create<AppState>((set, get) => {
+  settingsTransition.register('knowledge-health.location', healthLocation)
+  settingsTransition.register('knowledge-health.session-drafts', healthSessionDraftField)
   let highlightRequest = 0
   const leaveSettings = (key: string, commit: () => void): Promise<boolean> => {
-    if (!get().settingsOpen) {
+    if (!get().settingsOpen && !settingsTransition.getSnapshot().pending) {
       commit()
       return Promise.resolve(true)
     }
@@ -283,6 +292,7 @@ export const useApp = create<AppState>((set, get) => {
     noteId: null,
     sourceId: null,
     sourceReturn: null,
+    healthReturn: null,
     history: [{ view: 'today', noteId: null, sourceId: null }],
     historyIndex: 0,
 
@@ -336,10 +346,73 @@ export const useApp = create<AppState>((set, get) => {
       if (get().browserOpen) set({ browserNote: noteId })
       get().navigate({ view: 'notes', noteId })
     },
+    openHealthObject: (ref, scope) => {
+      if (scope.type !== 'current' || ref.entityType === 'native' || ref.vaultId !== healthLocation.getSnapshot().vaultId)
+        return Promise.resolve(false)
+      return settingsTransition.request(`health-source:${JSON.stringify(ref)}`, async (current) => {
+        const generation = healthLocation.getSnapshot().generation
+        const assertAuthority = () => {
+          const state = healthLocation.getSnapshot()
+          if (state.vaultId !== ref.vaultId || state.generation !== generation) throw new Error('PERMISSION_CHANGED')
+        }
+        const active = (await window.jiwei.vaults.list()).find((vault) => vault.active)
+        if (!current()) return
+        if (active?.id !== ref.vaultId) throw new Error('WRONG_VAULT')
+        const result = await window.jiwei.knowledgeHealth.sourceDetail({ ref })
+        if (!current()) return
+        if (!result.ok) throw new Error(result.error.code)
+        const after = (await window.jiwei.vaults.list()).find((vault) => vault.active)
+        if (!current()) return
+        if (after?.id !== ref.vaultId) throw new Error('WRONG_VAULT')
+        assertAuthority()
+        const location = structuredClone(healthLocation.getSnapshot().prefs)
+        set({ settingsOpen: false, healthReturn: { vaultId: ref.vaultId, ref, location } })
+        if (ref.entityType === 'note') {
+          get().navigate({ view: 'notes', noteId: ref.entityId, sourceId: null, sourceReturn: null, browserOpen: false })
+        } else get().openSource(ref.entityId)
+      })
+    },
+    returnToHealth: async () => {
+      const target = get().healthReturn
+      if (!target) return false
+      const active = (await window.jiwei.vaults.list()).find((vault) => vault.active)
+      if (active?.id !== target.vaultId) {
+        set({ healthReturn: null })
+        return false
+      }
+      const returned = await get().openSettings({ tab: 'knowledge-health', location: target.location })
+      if (returned) set({ healthReturn: null })
+      return returned
+    },
+    returnToAnswer: (target) =>
+      settingsTransition.request(`answer-return:${JSON.stringify(target)}`, async (current) => {
+        const authorityGeneration = healthLocation.getSnapshot().authorityGeneration
+        const active = (await window.jiwei.vaults.list()).find((vault) => vault.active)
+        if (!current()) return
+        if (active?.id !== target.vaultId) throw new Error('WRONG_VAULT')
+        const reply = await window.jiwei.knowledgeHealth.answerEvidence({ vaultId: target.vaultId, messageId: target.messageId })
+        if (!current()) return
+        if (!reply.ok || reply.data.messageId !== target.messageId || reply.data.conversationId !== target.conversationId)
+          throw new Error('ANSWER_OWNER_UNAVAILABLE')
+        const after = (await window.jiwei.vaults.list()).find((vault) => vault.active)
+        if (!current()) return
+        if (
+          after?.id !== target.vaultId ||
+          healthLocation.getSnapshot().vaultId !== target.vaultId ||
+          healthLocation.getSnapshot().authorityGeneration !== authorityGeneration
+        )
+          throw new Error('PERMISSION_CHANGED')
+        set({ settingsOpen: false })
+        get().openConversation(target.conversationId, target.messageId)
+      }),
     sourceConversationId: null,
     sourceProjectId: null,
     sourceReaderPending: false,
     openSource: (sourceId, sourceConversationId = null) => {
+      if (!sourceId && get().healthReturn?.ref.entityType === 'source' && get().healthReturn?.ref.entityId === get().sourceId) {
+        void get().returnToHealth()
+        return
+      }
       set({ sourceConversationId })
       const s = get()
       if (!sourceId) {
@@ -504,15 +577,114 @@ export const useApp = create<AppState>((set, get) => {
     settingsOpen: false,
     setSettingsOpen: (settingsOpen) => {
       if (!settingsOpen) return leaveSettings('close', () => {})
-      set({ settingsOpen })
-      return Promise.resolve(true)
+      return get().openSettings()
     },
     settingsTab: null,
-    openSettings: (tab) => {
-      const commit = (): void => set({ settingsOpen: true, settingsTab: tab ?? get().settingsTab, modelSetupOpen: false })
-      if (get().settingsOpen && tab && tab !== get().settingsTab) return settingsTransition.request(`tab:${tab}`, commit)
-      commit()
-      return Promise.resolve(true)
+    openSettings: (target) => {
+      const tab = typeof target === 'object' ? target.tab : (target ?? get().settingsTab)
+      const location = typeof target === 'object' ? target.location : undefined
+      const answerTarget = typeof target === 'object' ? target.answerTarget : undefined
+      if (tab !== 'knowledge-health' && !get().settingsOpen && settingsTransition.isClean()) {
+        // Keep the legacy menu selection and Dialog mount in one event turn.
+        // Health hydration and any pending/failed/dirty owner still use the barrier.
+        set({ settingsOpen: true, settingsTab: tab, modelSetupOpen: false })
+        return Promise.resolve(true)
+      }
+      let hydrated = false
+      const commit = async (current: () => boolean): Promise<void> => {
+        let answerVault: string | undefined,
+          activeVault: string | undefined,
+          resolvedAnswer: AnswerTarget | undefined,
+          answerScope: HealthScope | undefined,
+          requestedLocation = location
+        if (answerTarget) {
+          const readOwner = healthLocation.captureReadOwner(),
+            owner = readOwner.snapshot,
+            registry = await window.jiwei.vaults.list(),
+            active = registry.filter((vault) => vault.active)
+          if (!current()) return
+          if (active.length !== 1 || (!answerTarget.vaultId && !answerTarget.conversationId)) throw new Error('VAULT_UNAVAILABLE')
+          activeVault = active[0].id
+          answerVault = answerTarget.vaultId ?? activeVault
+          if (!registry.some((vault) => vault.id === answerVault)) throw new Error('VAULT_UNAVAILABLE')
+          const reply = await window.jiwei.knowledgeHealth.answerEvidence({ vaultId: answerVault, messageId: answerTarget.messageId })
+          if (!current()) return
+          if (!readOwner.isCurrent()) throw new Error('PERMISSION_CHANGED')
+          if (
+            !reply.ok ||
+            reply.data.messageId !== answerTarget.messageId ||
+            !reply.data.conversationId ||
+            (answerTarget.conversationId && reply.data.conversationId !== answerTarget.conversationId) ||
+            reply.data.state === 'restricted' ||
+            reply.data.answer === null
+          )
+            throw new Error('ANSWER_OWNER_UNAVAILABLE')
+          resolvedAnswer = {
+            vaultId: answerVault,
+            messageId: reply.data.messageId,
+            conversationId: reply.data.conversationId,
+            citationNo: answerTarget.citationNo
+          }
+          answerScope =
+            owner.session.scope.type === 'all-accessible'
+              ? owner.session.scope
+              : answerVault === activeVault
+                ? { type: 'current' }
+                : { type: 'vault', vaultId: answerVault }
+          if ((answerVault !== activeVault || answerScope.type === 'all-accessible') && location?.restore?.type === 'message') {
+            const { restore: _restore, ...localPreferences } = location
+            requestedLocation = localPreferences
+          }
+        }
+        if (tab === 'knowledge-health' && !hydrated) {
+          const receipt = await healthLocation.hydrate(requestedLocation, current)
+          if (!current()) return
+          if (resolvedAnswer && !receipt?.isCurrent()) throw new Error('PERMISSION_CHANGED')
+          hydrated = true
+        }
+        // Explicit targets are preferences too. Retry/discard must not reapply the
+        // target after a failed save; hydration above is one-shot for this intent.
+        if (tab === 'knowledge-health' && current()) {
+          const owner = healthLocation.captureReadOwner()
+          await healthLocation.flush()
+          if (resolvedAnswer && current()) {
+            // The initial read rejects a bad destination before preferences
+            // change. Recheck after hydration/saving so a late owner denial
+            // cannot install the old navigation metadata into a new session.
+            const reply = await window.jiwei.knowledgeHealth.answerEvidence({
+              vaultId: resolvedAnswer.vaultId,
+              messageId: resolvedAnswer.messageId
+            })
+            if (!current()) return
+            if (
+              !reply.ok ||
+              reply.data.messageId !== resolvedAnswer.messageId ||
+              reply.data.conversationId !== resolvedAnswer.conversationId ||
+              reply.data.state === 'restricted' ||
+              reply.data.answer === null
+            )
+              throw new Error('ANSWER_OWNER_UNAVAILABLE')
+            const registry = await window.jiwei.vaults.list(),
+              after = registry.filter((vault) => vault.active),
+              state = healthLocation.getSnapshot()
+            if (!current()) return
+            if (
+              after.length !== 1 ||
+              after[0].id !== activeVault ||
+              state.vaultId !== activeVault ||
+              !registry.some((vault) => vault.id === answerVault) ||
+              !owner.isCurrent()
+            )
+              throw new Error('PERMISSION_CHANGED')
+            healthLocation.updateSession({ scope: answerScope!, answerTarget: resolvedAnswer })
+          }
+          // The original caller may have returned false on a failed save. Retire
+          // this exact return intent here so retry/discard also removes its banner.
+          if (current() && location && get().healthReturn?.location === location) set({ healthReturn: null })
+        }
+        if (current()) set({ settingsOpen: true, settingsTab: tab, modelSetupOpen: false })
+      }
+      return settingsTransition.request(`tab:${tab}:${JSON.stringify([location ?? null, answerTarget ?? null])}`, commit)
     },
     modelSetupOpen: false,
     openModelSetup: () => leaveSettings('model-setup', () => set({ modelSetupOpen: true })),

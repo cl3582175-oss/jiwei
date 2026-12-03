@@ -1,3 +1,6 @@
+import { healthLocation } from './features/knowledgeHealth/location'
+import { subscribeKnowledgeCache } from './lib/knowledgeCache'
+import { installSessionEndHandler } from './lib/sessionEnd'
 import { useReadinessEvents } from './features/library/useReadiness'
 import { AdvisorView } from './features/advisor/AdvisorView'
 import { WorksView } from './features/works/WorksView'
@@ -50,6 +53,21 @@ import { WebSnapshotDialog } from './features/retrieval/WebSnapshotDialog'
 /** 主进程派生数据更新后刷新列表与当前笔记 */
 function useMainEvents(): void {
   const qc = useQueryClient()
+  useEffect(
+    () =>
+      installSessionEndHandler(window.jiweiEvents, window.jiwei.app, () => {
+        if (!useApp.getState().settingsOpen) useApp.setState({ settingsOpen: true, settingsTab: 'knowledge-health' })
+      }),
+    []
+  )
+  useEffect(
+    () =>
+      subscribeKnowledgeCache(qc, window.jiweiEvents, {
+        onInvalidated: healthLocation.invalidateSession,
+        onHealthChange: healthLocation.resetPages
+      }),
+    [qc]
+  )
   useEffect(
     () =>
       window.jiweiEvents.on('mistakes:open', () => {

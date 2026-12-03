@@ -1,3 +1,5 @@
+import { knowledgeHealthOperations } from './services/knowledgeHealth/operations'
+import { logHealthFailure } from './services/knowledgeHealth/diagnosticLog'
 import * as chatProjects from './services/ai/projects'
 import * as attachments from './services/attachments'
 import * as projectReader from './services/projectReader'
@@ -85,14 +87,19 @@ import { sourceUpgradeStatus } from './services/sourceUpgrade'
 import * as jobs from './services/jobs'
 import * as vaults from './services/vaults'
 import { getProfile, setProfileName } from './services/device'
-import { requestRendererFlush, resolveFlush } from './lifecycle'
+import { requestRendererFlush, resolveFlush, resolveRendererSessionEnd } from './lifecycle'
 import * as providers from './services/ai/providers'
 import * as chat from './services/ai/chat'
 import * as embedding from './services/ai/embedding'
 import * as localCompute from './services/ai/localCompute'
-import { clearIndex, indexStats, requestIndex, sourceIndexStatus } from './services/ai/indexer'
+import { changeReranker, initRerankerSettings, rerankerSettingsStatus } from './services/ai/localRerankerSettings'
+import { cancelDocumentComponentInstall, documentComponentStatus, installDocumentComponent } from './services/parsers/documentComponents'
+import { indexStats, requestIndex, sourceIndexStatus } from './services/ai/indexer'
+import { reindexEmbedding } from './services/ai/activeManifestRebuildRequest'
 import { retrievalQuery } from './services/ai/followUp'
-import { retrieve } from './services/ai/retrieve'
+import { searchKnowledge } from './services/ai/knowledgeSearch'
+import { currentRepresentationVault } from './services/ai/requestReader'
+import { configureInstalledIngest } from './services/ai/ingestIndex'
 import * as memory from './services/memory'
 import * as learner from './services/learner'
 import * as memoryLearn from './services/memoryLearn'
@@ -101,7 +108,8 @@ import * as feynman from './services/feynman'
 import * as reflection from './services/reflection'
 import * as progress from './services/progress'
 import * as connections from './services/connections'
-import { digestNow, sourceOutline } from './services/digest'
+import { digestNow } from './services/digest'
+import { nativeSourceOutline } from './services/segments'
 import { knowledgeGraph } from './services/graph'
 import * as asr from './services/asr'
 import * as recognize from './services/recognize'
@@ -152,7 +160,12 @@ type Handlers = {
 
 const pluginRoleOwners = new Set<number>()
 const pluginAcquisitionOwners = new Set<number>()
+const knowledgeHealthHandlers = Object.fromEntries(
+  Object.entries(knowledgeHealthOperations).map(([name, run]) => [name, ({ win }: Ctx, input: never) => run(input, win)])
+) as Handlers['knowledgeHealth']
+
 const handlers: Handlers = {
+  knowledgeHealth: knowledgeHealthHandlers,
   mistakes: {
     create: (_, input) => mistakeEntries.createManual(input),
     fromInbox: (_, id) => mistakeEntries.fromInbox(id),
@@ -311,7 +324,8 @@ const handlers: Handlers = {
     info: () => appSvc.appInfo(),
     openDataDir: () => appSvc.openDataDir(),
     changeDataDir: ({ win }) => appSvc.changeDataDir(win),
-    flushDone: ({ win }) => resolveFlush(win)
+    flushDone: ({ win }) => resolveFlush(win),
+    sessionEndDone: ({ win }, receipt) => resolveRendererSessionEnd(win, receipt)
   },
   vaults: {
     list: () => vaults.listVaults(),
@@ -439,7 +453,7 @@ const handlers: Handlers = {
     get: (_, id) => sources.getSource(id),
     indexStatus: (_, id, conversationId) => sourceIndexStatus(id, conversationId),
     notes: (_, id) => connections.notesForSource(id),
-    outline: (_, id) => sourceOutline(id),
+    outline: (_, id) => nativeSourceOutline(id),
     importDialog: ({ win }, categoryId) => sources.importDialog(win, categoryId),
     importPaths: (_, paths, categoryId) => sources.importPaths(paths, categoryId),
     addUrl: (_, url, title, categoryId) => sources.addUrl(url, title, categoryId),
@@ -561,6 +575,7 @@ const handlers: Handlers = {
     path: (_, goalId) => discoverPath.path(goalId),
     pathPhases: (_, id) => discoverPath.pathPhases(id),
     remedy: (_, id) => discoverPath.remedy(id),
+    remedyWithStatus: (_, id) => discoverPath.remedyWithStatus(id),
     podcast: () => discoverPodcast.podcast(),
     podcastGenerate: () => discoverPodcast.generatePodcast(),
     ttsProviders: () => discoverTts.ttsProviders(),
@@ -644,7 +659,10 @@ const handlers: Handlers = {
   },
   actions: {
     list: (_, status) => reflection.listActions(status),
-    create: (_, title, dueAt, goalId) => reflection.createAction(title, dueAt, goalId ?? null),
+    create: (_, title, dueAt, goalId, sourceMessageId) =>
+      sourceMessageId
+        ? reflection.createDerivedAction(sourceMessageId, title, dueAt, goalId ?? null)
+        : reflection.createAction(title, dueAt, goalId ?? null, { inputOrigin: 'user' }),
     update: (_, id, patch) => reflection.updateAction(id, patch),
     remove: (_, id) => reflection.removeAction(id)
   },
@@ -788,8 +806,15 @@ const handlers: Handlers = {
     source: (_, id) => recognize.sourceRecognition(id),
     start: (_, id) => recognize.startRecognition(id)
   },
+  documentComponents: {
+    status: ({ win }) => documentComponentStatus(win),
+    install: ({ win }, engine) => installDocumentComponent(win, engine),
+    cancel: ({ win }, jobId) => cancelDocumentComponentInstall(win, jobId)
+  },
   localCompute: {
     status: () => localCompute.status(),
+    rerankerStatus: () => rerankerSettingsStatus(),
+    changeReranker: ({ win }, action) => changeReranker(win, action),
     redetect: async () => {
       await localCompute.redetect()
       await embedding.refreshStatus(true)
@@ -804,17 +829,15 @@ const handlers: Handlers = {
     },
     installLocal: async () => {
       await embedding.installLocal()
-      requestIndex()
+      await configureInstalledIngest(currentRepresentationVault())
+      await requestIndex()
     },
-    reindex: async () => {
-      clearIndex()
-      await embedding.refreshStatus(true)
-      requestIndex()
-    }
+    reindex: () => reindexEmbedding()
   },
   knowledge: {
     queryFor: (_, text, prev) => retrievalQuery(text, prev),
-    search: (_, query, scope, limit, filters) => retrieve(query, scope, limit, filters)
+    search: async (_, ...args) => (await searchKnowledge(...args)).hits,
+    searchWithStatus: (_, ...args) => searchKnowledge(...args)
   },
   stats: {
     heatmap: (_, days) => stats.heatmap(days)
@@ -860,6 +883,7 @@ const handlers: Handlers = {
     audit: (_, q) => auditLog.listAudit(q),
     auditCallers: () => auditLog.auditCallers(),
     exportAudit: async ({ win }) => {
+      const prepared = auditLog.prepareAuditExport()
       const opts = {
         defaultPath: join(app.getPath('documents'), `jiwei-audit-${new Date().toISOString().slice(0, 10)}.json`),
         filters: [{ name: 'JSON', extensions: ['json'] }]
@@ -869,8 +893,7 @@ const handlers: Handlers = {
         ? join(testDir, basename(opts.defaultPath))
         : (win ? await dialog.showSaveDialog(win, opts) : await dialog.showSaveDialog(opts)).filePath
       if (!file) return null
-      await writeFile(file, JSON.stringify(auditLog.listAudit({ limit: 100000 }), null, 2))
-      return file
+      return prepared.write(file)
     },
     clearAudit: () => auditLog.clearAudit()
   },
@@ -1020,6 +1043,7 @@ const handlers: Handlers = {
 
 export function registerIpc(): void {
   app.once('will-quit', localCompute.initLocalCompute())
+  app.once('will-quit', initRerankerSettings())
   for (const [ns, name, def] of eachCapability()) {
     const fn = (handlers as unknown as Record<string, Record<string, (ctx: Ctx, ...a: unknown[]) => unknown>>)[ns][name]
     if (!fn) throw new Error(`Capability ${ns}.${name} has no handler`)
@@ -1029,14 +1053,34 @@ export function registerIpc(): void {
       if (['updates', 'importer'].includes(ns) && (e.sender !== getMainWindow()?.webContents || e.senderFrame !== e.sender.mainFrame))
         throw new Error('Forbidden')
       if (
-        ['recording', 'people', 'voiceprint', 'lenses', 'series', 'plugins', 'ui', 'localCompute'].includes(ns) &&
+        [
+          'recording',
+          'people',
+          'voiceprint',
+          'lenses',
+          'series',
+          'plugins',
+          'ui',
+          'localCompute',
+          'documentComponents',
+          'knowledgeHealth'
+        ].includes(ns) &&
         (e.sender !== getMainWindow()?.webContents || e.senderFrame !== e.sender.mainFrame)
       )
         throw new Error('Forbidden')
+      let parsed = false
       try {
+        if (ns === 'documentComponents' && raw.length !== def.params.length) return { ok: false, reasonCode: 'COMPONENT_INVALID_INPUT' }
         const args = parseArgs(def, raw)
+        parsed = true
         return await fn({ win: BrowserWindow.fromWebContents(e.sender) }, ...args)
       } catch (err) {
+        if (ns === 'documentComponents') return { ok: false, reasonCode: parsed ? 'COMPONENT_INSTALL_FAILED' : 'COMPONENT_INVALID_INPUT' }
+        if (ns === 'knowledgeHealth') {
+          const code = parsed ? 'INTERNAL' : 'INVALID_INPUT'
+          if (parsed) logHealthFailure(name, code, err)
+          return { ok: false, error: { code, message: code, retryable: parsed } }
+        }
         log.error(`[ipc] ${ns}:${name} failed`, err)
         if (err instanceof VoiceValidationError) throw new Error(voiceErrorText(err), { cause: err })
         throw err

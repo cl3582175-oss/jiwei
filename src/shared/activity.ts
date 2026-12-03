@@ -11,7 +11,11 @@ export const ActivitySpanSchema = z.object({
   kind: ActivityKindSchema,
   refType: ActivityRefSchema.nullable(),
   refId: z.string().min(1).max(100).nullable(),
-  durationMs: z.number().int().min(1000).max(15 * 60_000)
+  durationMs: z
+    .number()
+    .int()
+    .min(1000)
+    .max(15 * 60_000)
 })
 export type ActivitySpan = z.infer<typeof ActivitySpanSchema>
 export const ActivityBatchSchema = z.array(ActivitySpanSchema).max(50)
@@ -42,7 +46,15 @@ export interface TodaySummary {
   inbox: { pending: number }
   proposals: { pending: number; notes: { noteId: string; title: string; count: number }[] }
   actions: { id: string; title: string; dueAt: number | null; overdue: boolean }[]
-  goals: { id: string; title: string; color?: string | null; mastered: number; cards: number; daysLeft: number | null; openActions: number }[]
+  goals: {
+    id: string
+    title: string
+    color?: string | null
+    mastered: number
+    cards: number
+    daysLeft: number | null
+    openActions: number
+  }[]
   reflection: { dailyEnabled: boolean; dailyDone: boolean; time: string; weeklyDue: boolean }
   inboxTriageTime: string | null
   recentNotes: { id: string; title: string; editedAt: number }[]
@@ -51,6 +63,8 @@ export interface TodaySummary {
 }
 
 export interface TodayBriefing {
+  /** Main-owned cache identity; legacy summaries have no reusable input receipt. */
+  id?: string
   date: string
   text: string
   /** 由模型生成；false 表示按模板生成（没有设置模型或调用失败） */
@@ -58,4 +72,7 @@ export interface TodayBriefing {
   generatedAt: number
   /** 生成时的要点指纹，要点变化后重新生成 */
   fingerprint?: string
+  /** Some inputs are unavailable; the AI projection covers admitted records. */
+  omittedInputs?: boolean
+  fallbackReason?: 'no_model' | 'unavailable'
 }

@@ -2,6 +2,10 @@ import { compressImage } from '../lib/imageResize'
 import { and, eq, isNull } from 'drizzle-orm'
 import { nativeImage } from 'electron'
 import { readFile } from 'fs/promises'
+import { dirname, join } from 'node:path'
+import { assertKnowledgeConnection } from '../db/knowledgeConnection'
+import { storedAssetPath } from './assetPaths'
+import { verifyAsset } from './knowledgeHealth/sourceInput'
 import { getDb } from '../db'
 import { assets, assetTexts, jobs, noteAssetBlocks, notes } from '../db/schema'
 import { assetPath } from './assets'
@@ -13,6 +17,9 @@ import { loadDoc, stateToJSON } from './docs'
 import { deriveDoc } from '../lib/derive'
 import { imageAssetId, imagesIn } from '../lib/noteImageText'
 import type { RegionRecognition } from '@shared/types'
+import { payloadHash } from '../db/derivedPayloads'
+import type { RequestReadSession } from './ai/requestReadSession'
+import { readEvidenceText } from './ai/evidenceReader'
 
 export const imageRecognizedText = (assetId: string): string | null =>
   getDb().select().from(assetTexts).where(eq(assetTexts.assetId, assetId)).get()?.text ?? null
@@ -49,17 +56,33 @@ export async function ensureNoteImageText(noteId: string, imageId: string, waitM
   ]).finally(() => clearTimeout(timer))
 }
 
-/** 工具先校验 scope；这里校验当前正文的图片归属与隐私，并仅读取内容寻址素材。 */
-export async function noteImageData(noteId: string, imageId: string): Promise<{ data: string; mediaType: string }> {
-  const node = currentNoteImage(noteId, imageId)
+/** Read an image selected by the owned native snapshot, never a new current-note
+ * image substituted after an await. Content-addressed asset bytes are verified. */
+export async function noteImageData(
+  reader: RequestReadSession,
+  noteId: string,
+  imageId: string
+): Promise<{ data: string; mediaType: string }> {
+  const view = readEvidenceText(reader, { vaultId: reader.vaultId, entityType: 'note', entityId: noteId })
+  if (!view.nativeNote) throw new Error('SELECTED_IMAGE_REPRESENTATION_UNAVAILABLE')
+  const node = imagesIn(view.nativeNote.doc).find((image) => image.attrs?.id === imageId)
   const assetId = node && imageAssetId(node)
-  const asset = assetId ? getDb().select().from(assets).where(eq(assets.id, assetId)).get() : null
+  const asset = assetId
+    ? (reader.connection.prepare('SELECT id,ext,mime FROM assets WHERE id=?').get(assetId) as
+        { id: string; ext: string; mime: string | null } | undefined)
+    : null
   if (!asset || !/^[a-z0-9]{1,10}$/.test(asset.ext) || !asset.mime?.startsWith('image/'))
     throw new Error('Note image not found or access revoked')
-  const path = assetPath(asset.id, asset.ext)
+  const proof = await verifyAsset(reader, asset.id).catch((error) => {
+    if (error instanceof Error && error.message === 'SOURCE_INTEGRITY') throw new Error('NOTE_IMAGE_HASH_MISMATCH')
+    throw error
+  })
+  reader.assertCurrent()
+  const path = storedAssetPath(join(dirname(assertKnowledgeConnection(reader.connection)), 'assets'), asset.id, asset.ext)
   const bytes = await readFile(path)
-  const current = currentNoteImage(noteId, imageId)
-  if (!current || imageAssetId(current) !== assetId) throw new Error('Note image access revoked')
+  proof.assertCurrent()
+  reader.assertCurrent()
+  if (payloadHash(bytes) !== asset.id) throw new Error('NOTE_IMAGE_HASH_MISMATCH')
   if (bytes.byteLength <= 4 * 1024 * 1024) return { data: bytes.toString('base64'), mediaType: asset.mime }
   return { data: compressImage(bytes).toString('base64'), mediaType: 'image/jpeg' }
 }

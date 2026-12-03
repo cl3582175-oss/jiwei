@@ -2,6 +2,8 @@ import { expect, it } from 'vitest'
 import { f, settle, source, start } from './digestFixture'
 import { vi } from 'vitest'
 
+// Keep all 36 real SQLite maps and both transient failures; allow the same
+// aggregate-worker headroom as the task-level retry case below.
 it('36批中第20批暂时失败，任务续跑不重读前19批', async () => {
   const ids = await source(false, 36)
   let failures = 2
@@ -16,8 +18,10 @@ it('36批中第20批暂时失败，任务续跑不重读前19批', async () => {
       f.calls.filter((p) => p.includes(`[${id}]`)),
       id
     ).toHaveLength(1)
-})
+}, 15_000)
 
+// Real SQLite scope/payload checks across 36 maps plus both retry levels need
+// headroom under the full-suite worker load; the workload and assertions stay fixed.
 it('失败步骤耗尽局部重试后，任务级重试仍复用前19批', async () => {
   const ids = await source(false, 36)
   let failures = 4
@@ -33,7 +37,7 @@ it('失败步骤耗尽局部重试后，任务级重试仍复用前19批', async
       id
     ).toHaveLength(1)
   expect(f.sql!.prepare('SELECT attempts FROM jobs WHERE id=?').get(jobId)).toEqual({ attempts: 2 })
-})
+}, 15_000)
 
 it('汇总后数据库暂不可写，手动重试只保存已有结果', async () => {
   await source(false, 2)
@@ -42,7 +46,10 @@ it('汇总后数据库暂不可写，手动重试只保存已有结果', async (
   expect((await settle(jobId)).status).toBe('failed')
   const calls = f.calls.length
   expect(calls).toBe(3)
-  expect((f.sql!.prepare('SELECT count(*) AS n FROM job_steps WHERE job_id=?').get(jobId) as { n: number }).n).toBe(3)
+  expect((f.sql!.prepare('SELECT count(*) AS n FROM job_steps WHERE job_id=?').get(jobId) as { n: number }).n).toBe(4)
+  const steps = f.sql!.prepare('SELECT output FROM job_steps WHERE job_id=?').all(jobId) as { output: string }[]
+  expect(steps.every((s) => !s.output.includes('核心要点') && !s.output.includes('insert_row'))).toBe(true)
+  expect(steps.filter((s) => JSON.parse(s.output).payloadId)).toHaveLength(3)
   f.sql!.exec('DROP TRIGGER controlled_save_block')
   ;(await import('../jobs')).retryJob(jobId)
   expect((await settle(jobId)).status).toBe('done')
@@ -66,7 +73,7 @@ it('提案落库后任务完成状态写入失败，重试不会重复提案或�
   expect(f.calls).toHaveLength(calls)
 })
 
-it('片段内容变化只使本批与汇总缓存失效', async () => {
+it('片段内容变化使固定处理输入过期，不混用旧缓存与新正文', async () => {
   const ids = await source(false, 2)
   f.sql!.exec("CREATE TRIGGER controlled_save_block BEFORE INSERT ON proposals BEGIN SELECT RAISE(ABORT,'database is busy'); END")
   const { jobId } = await start()
@@ -74,10 +81,13 @@ it('片段内容变化只使本批与汇总缓存失效', async () => {
   f.sql!.prepare('UPDATE source_segments SET text=? WHERE id=?').run('changed ' + 'a'.repeat(6000), ids[1])
   f.sql!.exec('DROP TRIGGER controlled_save_block')
   ;(await import('../jobs')).retryJob(jobId)
-  expect((await settle(jobId)).status).toBe('done')
+  const outcome = await settle(jobId)
+  expect(outcome.status).toBe('failed')
+  expect(outcome.error).toBe('DIGEST_INPUT_CHANGED')
   expect(f.calls.filter((p) => p.includes(`[${ids[0]}]`))).toHaveLength(1)
-  expect(f.calls.filter((p) => p.includes(`[${ids[1]}]`))).toHaveLength(2)
-  expect(f.calls).toHaveLength(5)
+  expect(f.calls.filter((p) => p.includes(`[${ids[1]}]`))).toHaveLength(1)
+  expect(f.calls).toHaveLength(3)
+  expect(f.sql!.prepare('SELECT count(*) n FROM proposals').get()).toEqual({ n: 0 })
 })
 
 it('步骤内临时错误按30/60/120秒退避，永久错误立即失败', async () => {

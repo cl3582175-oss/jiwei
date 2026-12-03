@@ -7,12 +7,17 @@ import { newId } from '../../lib/ids'
 import { getSettings } from '../settings'
 import { urlKey } from '../retrieval/backends/normalize'
 import { assertPageReadable, getPage } from '../retrieval/reader'
-import { PagePolicyError } from '../retrieval/pagePolicy'
+import { assertReadableUrl, PagePolicyError } from '../retrieval/pagePolicy'
 import { allocate, scoreKb, scoreWeb, type WebCandidate } from '../retrieval/scoring'
 import { buildPreQuery } from '../retrieval/webGate'
 import { filterCloudHits } from './recordingPrivacy'
 import { stepLabel, type AgentSession } from './tools'
 import { passageHit, readForSession, searchForSession, snippetHit } from './webTools'
+import { assertCapturedWebInput, bindWebInputHit, captureWebInput, scoreWebInputHit } from './webInputEvidence'
+import { captureWebInputDependencies, historyEvidenceDependenciesReadable, messageEvidenceDependencies } from './evidenceDependencies'
+import { chatStorage } from './chatStorage'
+import { assertOwnedReadSession } from './requestReadSession'
+import { getSqlite } from '../../db'
 
 interface PreSearchOptions {
   kbHits: SearchHit[]
@@ -166,7 +171,7 @@ export async function runPreSearchForTurn(session: AgentSession, options: PreSea
         read = readResults.get(result)
       if (read?.selected.length) {
         for (const passage of read.selected)
-          entries.push(candidateEntry({ ...passageHit(read.read, passage), meta: snippet.meta }, result.backend, read.assertReadable))
+          entries.push(candidateEntry(passageHit(read.read, passage, snippet.meta), result.backend, read.assertReadable))
       } else entries.push(candidateEntry(snippet, result.backend))
     }
     // 云端评分前先检查隐私；评分可能等待模型，返回消息候选前再重查一次。
@@ -207,7 +212,7 @@ export async function runPreSearchForTurn(session: AgentSession, options: PreSea
     const currentScores = scored.filter((entry) => stillReadable.has(hitByCandidate.get(entry.hit)!))
     const allocated = allocate(scoreKb(filterCloudHits(options.kbHits), session.preferSource), currentScores)
     const kbHits = filterCloudHits(allocated.kb.map((entry) => entry.hit))
-    const webHits = filterCloudHits(allocated.web.map((entry) => ({ ...hitByCandidate.get(entry.hit)!, score: entry.score })))
+    const webHits = filterCloudHits(allocated.web.map((entry) => scoreWebInputHit(hitByCandidate.get(entry.hit)!, entry.score)))
     taint(webHits)
     return { kbHits, webHits, failed: false }
   } catch {
@@ -221,7 +226,51 @@ export async function runPreSearchForTurn(session: AgentSession, options: PreSea
   }
 }
 
-export function previousWebHits(session: AgentSession, previousCitations: Citation[]): SearchHit[] {
+/** Read the actual stored message owner before attesting a retained citation.
+ * A URL, caller-supplied citation array or an old unknown graph cannot establish
+ * the ancestry of a previous answer. Local rendering remains independent. */
+function retainPreviousWebHit(session: AgentSession, hit: SearchHit, citations: Citation[], messageId?: string): SearchHit {
+  const reader = session.readSession
+  if (!reader || !messageId) return hit
+  assertOwnedReadSession(reader)
+  const storage = chatStorage(reader.connection),
+    message = storage.message(messageId),
+    graph = message ? messageEvidenceDependencies(message.context, messageId, reader.connection) : null
+  if (
+    !message ||
+    message.role !== 'assistant' ||
+    message.status !== 'done' ||
+    message.conversationId !== session.conversationId ||
+    JSON.stringify(JSON.parse(message.citations ?? '[]')) !== JSON.stringify(citations) ||
+    !graph ||
+    !historyEvidenceDependenciesReadable(message.context, session.conversationId, reader.connection)
+  )
+    throw new Error('WEB_HISTORY_INPUT_UNAVAILABLE')
+  const original = JSON.stringify(message),
+    assertCurrent = () => {
+      assertOwnedReadSession(reader)
+      if (
+        getSqlite() !== reader.connection ||
+        JSON.stringify(storage.message(messageId)) !== original ||
+        !historyEvidenceDependenciesReadable(message.context, session.conversationId, reader.connection)
+      )
+        throw new Error('WEB_HISTORY_INPUT_UNAVAILABLE')
+      if (!hit.url) throw new Error('WEB_HISTORY_INPUT_UNAVAILABLE')
+      assertReadableUrl(hit.url, reader.connection)
+      if (hit.parentId) assertPageReadable(hit.parentId)
+    },
+    value = { messageId, hit: structuredClone(hit) },
+    capture = captureWebInput(reader, value, 'retained_citation', [hit.url!], assertCurrent, [graph])
+  ;(session.contextInputs ??= []).push({
+    graph: captureWebInputDependencies(reader, newId(), capture),
+    assertCurrent: () => {
+      assertCapturedWebInput(reader, capture)
+    }
+  })
+  return bindWebInputHit(value, hit)
+}
+
+export function previousWebHits(session: AgentSession, previousCitations: Citation[], messageId?: string): SearchHit[] {
   const candidates: SearchHit[] = previousCitations
     .filter((citation) => citation.parentType === 'web' && !citation.webOrigin)
     .map(({ n: _n, snippet, ...citation }) => ({
@@ -248,7 +297,11 @@ export function previousWebHits(session: AgentSession, previousCitations: Citati
       continue
     }
     if (!hit.text.trim()) continue
-    hits.push(hit)
+    try {
+      hits.push(retainPreviousWebHit(session, hit, previousCitations, messageId))
+    } catch {
+      continue
+    }
     if (hits.length === 6) break
   }
   const current = filterCloudHits(hits)

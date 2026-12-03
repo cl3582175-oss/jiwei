@@ -29,21 +29,27 @@ vi.mock('../../services/webText', () => ({
   fetchWebText: async () => ({ text: 'new text', title: 'Page', sourceUrls: ['https://example.org/'] })
 }))
 vi.mock('../../services/mail/scheduler', () => ({ checkMailTriggers: vi.fn() }))
-vi.mock('../../db', () => ({
-  getDb: () => ({
-    select: () => ({ from: () => ({ where: () => ({ get: () => ({ value: f.state }) }) }) }),
-    insert: () => ({
-      values: (v: { value: string }) => ({
-        onConflictDoUpdate: () => ({
-          run: () => {
-            f.state = v.value
-          }
-        })
-      })
-    }),
-    update: () => ({ set: (v: unknown) => ({ where: () => ({ run: () => f.updates(v) }) }) })
-  })
+vi.mock('../../services/tasks/triggerEvidence', () => ({
+  beginTaskTriggerObservation: () => ({ assertCurrent() {}, finish: () => ({ mainObservationFixture: true }) })
 }))
+vi.mock('../../db', () => {
+  const connection = { open: true },
+    db = {
+      transaction: (fn: () => unknown) => fn(),
+      select: () => ({ from: () => ({ where: () => ({ get: () => ({ value: f.state }) }) }) }),
+      insert: () => ({
+        values: (v: { value: string }) => ({
+          onConflictDoUpdate: () => ({
+            run: () => {
+              f.state = v.value
+            }
+          })
+        })
+      }),
+      update: () => ({ set: (v: unknown) => ({ where: () => ({ run: () => f.updates(v) }) }) })
+    }
+  return { getDb: () => db, getSqlite: () => connection }
+})
 import { checkTasks } from '../../services/tasks/scheduler'
 
 beforeEach(() => {
@@ -76,7 +82,8 @@ describe('忙碌任务不能消费未接受的来源批次', () => {
     expect(JSON.parse(f.state).files).toEqual(['before.txt'])
     f.enqueue.mockReturnValue('job')
     await checkTasks(now + 60000)
-    expect(f.enqueue).toHaveBeenLastCalledWith('task', { type: 'folder', path: '/test-folder', files: ['new.txt'] })
+    expect(f.enqueue.mock.calls.at(-1)?.slice(0, 2)).toEqual(['task', { type: 'folder', path: '/test-folder', files: ['new.txt'] }])
+    expect(f.enqueue.mock.calls.at(-1)?.[3]).toEqual({ mainObservationFixture: true })
     expect(JSON.parse(f.state).files).toEqual(['before.txt', 'new.txt'])
   })
   it('网页更新与错题批次保留，不提前覆盖哈希或已消费ID', async () => {

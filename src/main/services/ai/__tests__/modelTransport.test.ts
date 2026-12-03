@@ -1,12 +1,14 @@
-import { beforeEach, expect, it, vi } from 'vitest'
-import { generateText, streamText, stepCountIs, tool } from 'ai'
+import { createHash } from 'node:crypto'
+import Database from 'better-sqlite3'
+import { afterAll, beforeEach, expect, it, vi } from 'vitest'
+import { generateText, streamText, stepCountIs, tool, type ModelMessage } from 'ai'
 import { z } from 'zod'
 import type { Effort, ProviderKind } from '@shared/ai'
 const f = vi.hoisted(() => ({
-  row: { kind: 'openai' as ProviderKind, name: 'Synthetic', baseUrl: 'http://127.0.0.1/v1', sendEffort: false },
+  row: { kind: 'openai' as ProviderKind, name: 'Synthetic', baseUrl: 'http://127.0.0.1/v1', sendEffort: false, modelCaps: '{}' },
   budget: vi.fn(),
   usage: vi.fn(),
-  fallback: vi.fn(async () => {
+  fallback: vi.fn<typeof globalThis.fetch>(async () => {
     throw new Error('Unexpected unguarded transport')
   })
 }))
@@ -17,10 +19,27 @@ vi.mock('../providers', () => ({
 }))
 vi.mock('../../agent/usage', () => ({ checkBudget: f.budget, recordUsage: f.usage }))
 vi.mock('../../agent/context', () => ({ currentRun: () => null }))
+const opened = new Database(':memory:')
+const other = new Database(':memory:')
+let currentConnection = opened
+vi.mock('../../../db', () => ({ getSqlite: () => currentConnection }))
+afterAll(() => {
+  opened.close()
+  other.close()
+})
 import { buildModel } from '../model'
+import { createContextPlanner } from '../contextPlan'
+import type { ModelPhysicalSend, PreparedModelEvidence } from '../evidenceCapture'
+import { renderEvidenceWitness } from '../evidenceWitness'
+import { ModelEvidenceAttemptSchema } from '@shared/modelDiagnostics'
 beforeEach(() => {
   vi.clearAllMocks()
-  f.row = { kind: 'openai', name: 'Synthetic', baseUrl: 'http://127.0.0.1/v1', sendEffort: false }
+  f.budget.mockReset()
+  f.fallback.mockImplementation(async () => {
+    throw new Error('Unexpected unguarded transport')
+  })
+  currentConnection = opened
+  f.row = { kind: 'openai', name: 'Synthetic', baseUrl: 'http://127.0.0.1/v1', sendEffort: false, modelCaps: '{}' }
 })
 it('passes a per-request guarded transport into the provider SDK', async () => {
   const transport = vi.fn(
@@ -124,7 +143,8 @@ it.each([
     model,
     { inputTokens: 10, outputTokens: 3, cachedInputTokens: 2, reasoningTokens: 1 },
     null,
-    expect.any(Number)
+    expect.any(Number),
+    opened
   )
 })
 
@@ -321,4 +341,276 @@ it('does not send an already aborted native request', async () => {
   ).rejects.toThrow('Controlled cancellation')
   expect(t.requests).toHaveLength(0)
   expect(f.usage).not.toHaveBeenCalled()
+})
+
+it('integration counts the exact Responses payload before generation and budgets inclusive output', async () => {
+  official()
+  f.row.modelCaps = JSON.stringify({ 'gpt-6.1-terra': { context: 8192 } })
+  const calls: { url: string; body: Record<string, unknown> }[] = []
+  const fetch: typeof globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(String(init?.body)) })
+    return jsonResponse(String(url).endsWith('/input_tokens') ? { object: 'response.input_tokens', input_tokens: 7000 } : response())
+  }
+  const built = buildModel({ providerId: 'test', model: 'gpt-6.1-terra', effort: 'high', fetch })
+  const planner = createContextPlanner(built.contextProfile!)
+  const input = {
+    system: 'Public system',
+    messages: [
+      {
+        role: 'user' as const,
+        content: [
+          { type: 'text' as const, text: 'Public counted input' },
+          { type: 'image' as const, image: new Uint8Array([1, 2, 3]), mediaType: 'image/png' }
+        ]
+      }
+    ],
+    tools: [{ name: 'lookup', description: 'Read only', parameters: { type: 'object', properties: { key: { type: 'string' } } } }],
+    built
+  }
+  const model = built.withContextPlan?.({ planner, input: () => input, guard: () => {} }) ?? built.model
+  const result = await generateText({
+    model,
+    system: input.system,
+    messages: input.messages,
+    tools: { lookup: tool({ description: 'Read only', inputSchema: z.object({ key: z.string() }) }) },
+    providerOptions: built.providerOptions,
+    maxOutputTokens: built.maxOutputTokens,
+    maxRetries: 0
+  })
+  expect(result.text).toBe('Transport result')
+  expect(calls.map((c) => c.url)).toEqual(['https://api.openai.com/v1/responses/input_tokens', 'https://api.openai.com/v1/responses'])
+  const counted = calls[0].body,
+    sent = calls[1].body
+  expect(counted.input).toEqual(sent.input)
+  expect(JSON.stringify(counted.input)).toContain('data:image/png;base64,AQID')
+  expect(counted.tools).toEqual(sent.tools)
+  expect(counted.reasoning).toEqual(sent.reasoning)
+  expect(counted).not.toHaveProperty('stream')
+  expect(sent.max_output_tokens).toBe(1192)
+  expect(planner.records).toHaveLength(1)
+  expect(planner.records[0].plan).toMatchObject({
+    capabilitySource: 'provider_count',
+    budgetState: 'verified',
+    inputTotal: { state: 'exact', tokens: 7000 },
+    tokenLedger: {
+      system: { state: 'unknown' },
+      images: { state: 'unknown' },
+      reasoning: { state: 'exact', tokens: 0 },
+      output: { state: 'exact', tokens: 1192 }
+    }
+  })
+  expect(JSON.stringify(planner.records)).not.toContain('Public counted input')
+})
+
+it.each(['revoked', 'invalid-count', 'over-capacity', 'budget-exhausted'] as const)(
+  'integration refuses generation after Responses count: %s',
+  async (failure) => {
+    official()
+    f.row.modelCaps = JSON.stringify({ 'gpt-6.1-terra': { context: 8192 } })
+    let revoked = false
+    const urls: string[] = []
+    const fetch: typeof globalThis.fetch = async (url) => {
+      urls.push(String(url))
+      if (!String(url).endsWith('/input_tokens')) return jsonResponse(response())
+      if (failure === 'revoked') revoked = true
+      if (failure === 'budget-exhausted')
+        f.budget.mockImplementation(() => {
+          throw new Error('BUDGET_EXCEEDED')
+        })
+      return jsonResponse({
+        object: 'response.input_tokens',
+        input_tokens: failure === 'invalid-count' ? null : failure === 'over-capacity' ? 9000 : 20
+      })
+    }
+    const built = buildModel({ providerId: 'test', model: 'gpt-6.1-terra', effort: 'high', fetch })
+    const planner = createContextPlanner(built.contextProfile!)
+    const input = { system: 'Public', messages: [{ role: 'user' as const, content: 'Count first' }], built }
+    const model =
+      built.withContextPlan?.({
+        planner,
+        input: () => input,
+        guard: () => {
+          if (revoked) throw new Error('SCOPE_REVOKED')
+        }
+      }) ?? built.model
+    await expect(
+      generateText({
+        model,
+        system: input.system,
+        messages: input.messages,
+        providerOptions: built.providerOptions,
+        maxOutputTokens: built.maxOutputTokens,
+        maxRetries: 0
+      })
+    ).rejects.toThrow(
+      failure === 'revoked'
+        ? 'SCOPE_REVOKED'
+        : failure === 'over-capacity'
+          ? 'BUDGET_CANNOT_FIT'
+          : failure === 'budget-exhausted'
+            ? 'BUDGET_EXCEEDED'
+            : 'BUDGET_UNVERIFIABLE'
+    )
+    expect(urls).toEqual(['https://api.openai.com/v1/responses/input_tokens'])
+  }
+)
+
+it('integration repeats the exact count on an SDK transport retry and stops a newly oversized attempt', async () => {
+  official()
+  f.row.modelCaps = JSON.stringify({ 'gpt-6.1-terra': { context: 8192 } })
+  const urls: string[] = []
+  let count = 0,
+    attempt = 0
+  const fetch: typeof globalThis.fetch = async (url) => {
+    urls.push(String(url))
+    if (String(url).endsWith('/input_tokens'))
+      return jsonResponse({ object: 'response.input_tokens', input_tokens: ++count === 1 ? 20 : 9000 })
+    return new Response(JSON.stringify({ error: { message: 'temporary unavailable', type: 'server_error' } }), {
+      status: 503,
+      headers: { 'content-type': 'application/json' }
+    })
+  }
+  const built = buildModel({ providerId: 'test', model: 'gpt-6.1-terra', effort: 'high', fetch })
+  const planner = createContextPlanner(built.contextProfile!)
+  const input = { system: 'Public', messages: [{ role: 'user' as const, content: 'Retry counted input' }], built }
+  const model = built.withContextPlan!({ planner, input: () => ({ ...input, attempt: attempt++ }), guard: () => {} })
+  await expect(
+    generateText({
+      model,
+      system: input.system,
+      messages: input.messages,
+      providerOptions: built.providerOptions,
+      maxOutputTokens: built.maxOutputTokens,
+      maxRetries: 1
+    })
+  ).rejects.toThrow('BUDGET_CANNOT_FIT')
+  expect(urls).toEqual([
+    'https://api.openai.com/v1/responses/input_tokens',
+    'https://api.openai.com/v1/responses',
+    'https://api.openai.com/v1/responses/input_tokens'
+  ])
+  expect(planner.records.map((r) => [r.plan.attempt, r.plan.budgetState])).toEqual([
+    [0, 'verified'],
+    [1, 'cannot_fit']
+  ])
+})
+
+it('integration synchronous previews refuse uncounted fit without external I/O', async () => {
+  official()
+  const { createModelRequest } = await import('../request')
+  const request = createModelRequest({ providerId: 'test', model: 'gpt-6.1-terra', system: 'Public', prompt: 'Public', guard: () => {} })
+  expect(() => request.preview()).toThrow('BUDGET_UNVERIFIABLE')
+  expect(f.fallback).not.toHaveBeenCalled()
+})
+
+it('integration requires a live source guard before a structured provider count', async () => {
+  official()
+  const { createModelRequest } = await import('../request')
+  f.fallback.mockImplementation(async () => {
+    throw new Error('No external I/O authorized')
+  })
+  const request = createModelRequest({ providerId: 'test', model: 'gpt-6.1-terra', system: 'Public', prompt: 'Public' })
+  await expect(request.generate('text')).rejects.toThrow('BUDGET_UNVERIFIABLE')
+  expect(f.fallback).not.toHaveBeenCalled()
+})
+
+it('integration binds structured counts to the original database owner across the count await', async () => {
+  official()
+  const { createModelRequest } = await import('../request')
+  const urls: string[] = []
+  f.fallback.mockImplementation(async (url: unknown) => {
+    urls.push(String(url))
+    currentConnection = other
+    return jsonResponse({ object: 'response.input_tokens', input_tokens: 20 })
+  })
+  const request = createModelRequest({ providerId: 'test', model: 'gpt-6.1-terra', system: 'Public', prompt: 'Public', guard: () => {} })
+  await expect(request.generate('text')).rejects.toThrow('MODEL_REQUEST_LIFETIME_ENDED')
+  expect(urls).toEqual(['https://api.openai.com/v1/responses/input_tokens'])
+})
+
+it('binds only the final Responses generation and its numbered tool evidence to the live plan', async () => {
+  official()
+  const evidenceId = '00000000-0000-7000-8000-000000000001',
+    scope = 'wire-message',
+    text = 'Selected native tool excerpt'
+  const hash = (value: string) => createHash('sha256').update(value).digest('hex')
+  const evidenceRef = { type: 'evidence' as const, evidenceId, contentHash: hash(text) }
+  const witness = renderEvidenceWitness(evidenceId, 1, evidenceRef.contentHash, text)
+  const evidence = [
+    {
+      key: evidenceId,
+      text,
+      versionId: 'selected-v1',
+      unitId: 'unit-1',
+      sourceSpans: [],
+      citation: { messageId: scope, n: 1, evidenceRef, witness }
+    }
+  ]
+  const messages: ModelMessage[] = [
+    { role: 'user', content: 'Read the selected excerpt' },
+    { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'read-1', toolName: 'lookup', input: {} }] },
+    {
+      role: 'tool',
+      content: [{ type: 'tool-result', toolCallId: 'read-1', toolName: 'lookup', output: { type: 'json', value: { excerpt: witness } } }]
+    }
+  ]
+  let prepared: PreparedModelEvidence | null = null
+  const calls: { url: string; body: string }[] = [],
+    sends: ModelPhysicalSend[] = []
+  const built = buildModel({
+    providerId: 'test',
+    model: 'gpt-6.1-terra',
+    effort: 'off',
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), body: String(init?.body) })
+      return jsonResponse(String(url).endsWith('/input_tokens') ? { object: 'response.input_tokens', input_tokens: 7000 } : response())
+    },
+    contextBudget: {
+      prepared: () => prepared?.record ?? null,
+      guard: () => {},
+      complete(draft, count) {
+        const record = planner.completeProviderCount(draft, count)
+        prepared = { record, evidence, citationScopeId: scope }
+        return record
+      }
+    },
+    capture: {
+      prepared: () => prepared,
+      guard: () => {},
+      beforePhysicalSend: (send) => {
+        sends.push(send)
+      }
+    }
+  })
+  const planner = createContextPlanner(built.contextProfile!)
+  prepared = {
+    record: planner.prepareForProviderCount({ system: 'Public system', messages, evidence, built }),
+    evidence,
+    citationScopeId: scope
+  }
+  await generateText({
+    model: built.model,
+    system: 'Public system',
+    messages,
+    providerOptions: built.providerOptions,
+    maxOutputTokens: built.maxOutputTokens,
+    maxRetries: 0
+  })
+  expect(calls.map((item) => item.url)).toEqual(['https://api.openai.com/v1/responses/input_tokens', 'https://api.openai.com/v1/responses'])
+  expect(sends).toHaveLength(1)
+  expect(sends[0].bodyHash).toBe(hash(calls[1].body))
+  expect(sends[0].record.providerRequestHash).toBe(hash(calls[0].body))
+  expect(built.capture!.snapshot()).toHaveLength(1)
+  const attempt = built.capture!.snapshot()[0]
+  expect(attempt).toMatchObject({
+    captureState: 'complete',
+    matchState: 'verified',
+    citationScopeId: scope,
+    citationNos: [1],
+    sendStatus: 'accepted',
+    providerInputCount: { protocol: 'openai', serializedInputHash: sends[0].bodyHash },
+    inputTotal: { state: 'exact', tokens: 7000 },
+    evidence: [{ evidenceRef, occurrences: 1 }]
+  })
+  expect(ModelEvidenceAttemptSchema.safeParse(attempt).success).toBe(true)
 })

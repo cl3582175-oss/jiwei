@@ -21,7 +21,8 @@ import {
   ListChecks,
   ArrowUpRight,
   Library,
-  Globe
+  Globe,
+  Activity
 } from 'lucide-react'
 import type { AgentStep, ChatMessage, Citation } from '@shared/types'
 import { webOriginLabel } from '@shared/retrieval'
@@ -29,15 +30,16 @@ import { useSettings } from '@/lib/queries'
 import { Button } from '@/components/ui/button'
 import { api, cn, formatDate } from '@/lib/utils'
 import { useApp } from '@/store/app'
+import { healthLocation } from '@/features/knowledgeHealth/location'
+import { SourceComparison } from '@/features/knowledgeHealth/SourceComparison'
 import { Tip } from '@/components/ui/primitives'
+import { DialogParts as D } from '@/components/ui/dialog'
 import { ApprovalCard, BudgetNotice, StepLinkButton, budgetKind } from '@/features/agent/ChatCards'
-import { useWebSnapshot } from '@/features/retrieval/store'
 import { UiFence } from '@/features/ui/UiFence'
 import { UiMessageProvider } from '@/features/ui/context'
 import { annotateUiFences, uiAnswerText, mapOutsideFences } from '@shared/ui/fences'
 import type { UiEvent } from '@shared/ui/events'
 import { MermaidFence } from './MermaidFence'
-import { locatorFields } from '@shared/context'
 import { Message, MessageContent, MessageFooter } from '@/components/ai-elements/message'
 import { Bubble, BubbleContent } from '@/components/ai-elements/bubble'
 import { Marker, MarkerContent, MarkerIcon } from '@/components/ai-elements/marker'
@@ -45,6 +47,9 @@ import { Trace, TraceContent, TraceTrigger, TraceLine } from '@/components/ai-el
 import { InlineCitation, Source } from '@/components/ai-elements/inline-citation'
 import { ContextUsage } from '@/components/ai-elements/context'
 import { ReplyAnimationBoundary } from './ReplyAnimationBoundary'
+import { citedOriginalTarget, openCitation } from './citationNavigation'
+
+export { openCitation } from './citationNavigation'
 
 const plainPlugins = { renderers: [{ language: 'mermaid', component: MermaidFence }] }
 const uiPlugins = { renderers: [...plainPlugins.renderers, { language: 'jiwei-ui', component: UiFence }] }
@@ -85,28 +90,6 @@ function useReplyAnimating(status: ChatMessage['status'], body: RefObject<HTMLDi
   return status === 'streaming' || (status === 'done' && tail)
 }
 
-/** 打开引用：知识库定位到段落 / 页码，网页打开快照或原网页。 */
-export function openCitation(c: Citation, conversationId?: string): void {
-  const s = useApp.getState()
-  if (c.parentType === 'web') {
-    if (c.snippetOnly || !c.parentId || c.parentId.startsWith('tmp-')) {
-      if (c.url) s.openBrowser(c.url)
-    } else useWebSnapshot.getState().open(c.parentId, c.locator, c.url, c.webOrigin)
-    return
-  }
-  s.setHighlight({
-    type: c.parentType === 'note' ? 'block' : 'segment',
-    id: c.ownerId,
-    ...(c.parentType === 'source'
-      ? { sourceId: c.parentId, selector: c.selector ?? { ...locatorFields(c.locator), quote: c.snippet } }
-      : {}),
-    locator: c.locator,
-    conversationId
-  })
-  if (c.parentType === 'note') s.openNote(c.parentId)
-  else s.openSource(c.parentId, conversationId)
-}
-
 function citationSite(c: Citation): string {
   if (c.site) return c.site
   try {
@@ -116,15 +99,30 @@ function citationSite(c: Citation): string {
   }
 }
 
-function CiteChip({ n, citation, conversationId }: { n: number; citation?: Citation; conversationId: string }) {
+function inspectAnswer(messageId: string, conversationId: string): void {
+  void useApp.getState().openSettings({
+    tab: 'knowledge-health',
+    location: { tab: 'evidence' },
+    answerTarget: { messageId, conversationId, citationNo: null }
+  })
+}
+
+function CiteChip({ n, citation, onOpen }: { n: number; citation?: Citation; onOpen: (citation: Citation) => void }) {
+  const { t } = useTranslation()
   if (!citation) return <sup className="text-subtle">[{n}]</sup>
   const web = citation.parentType === 'web'
   const site = web ? citationSite(citation) : ''
   return (
     <InlineCitation
-      title={web ? [site, citation.title].filter(Boolean).join(' · ') : citation.title}
+      title={
+        web
+          ? [site, citation.title].filter(Boolean).join(' · ')
+          : citation.evidence?.unitKind === 'native_annotation'
+            ? `${t('annotate.comment')} · ${citation.title}`
+            : citation.title
+      }
       preview={citation.snippet}
-      onClick={() => openCitation(citation, conversationId)}
+      onClick={() => onOpen(citation)}
       className={cn('cite-chip', web && 'cite-chip-web')}
       aria-label={`[${n}] ${citation.title}`}
       data-testid={web ? 'web-cite-chip' : undefined}
@@ -231,7 +229,7 @@ function Steps({ steps, streaming }: { steps: AgentStep[]; streaming: boolean })
   )
 }
 
-function CitationCard({ c, conversationId }: { c: Citation; conversationId: string }) {
+function CitationCard({ c, onOpen }: { c: Citation; onOpen: (citation: Citation) => void }) {
   const { t, i18n } = useTranslation()
   const web = c.parentType === 'web'
   const date = c.parentType === 'note' ? c.updatedAt : (c.learnedAt ?? c.updatedAt)
@@ -243,7 +241,7 @@ function CitationCard({ c, conversationId }: { c: Citation; conversationId: stri
         : formatDate(date, i18n.language)
   return (
     <Source
-      onClick={() => openCitation(c, conversationId)}
+      onClick={() => onOpen(c)}
       className="group flex w-full gap-3 rounded-lg px-3 py-2 text-left transition-colors hover:bg-surface-hover"
       data-testid={web ? 'web-citation-card' : undefined}
     >
@@ -263,7 +261,11 @@ function CitationCard({ c, conversationId }: { c: Citation; conversationId: stri
           <span className="min-w-0 truncate font-medium">{c.title || t('common.untitled')}</span>
           {web && <span className="min-w-0 truncate text-2xs text-subtle">{citationSite(c)}</span>}
           {!web && c.locator && (
-            <span className="shrink-0 text-2xs text-subtle">{c.locator.replace('page=', 'p.').replace('chapter=', '§')}</span>
+            <span className="shrink-0 text-2xs text-subtle">
+              {c.evidence?.unitKind === 'native_annotation'
+                ? t('annotate.comment')
+                : c.locator.replace('page=', 'p.').replace('chapter=', '§')}
+            </span>
           )}
           {web && c.snippetOnly && (
             <span className="shrink-0 rounded bg-sunken px-1 text-2xs text-subtle" data-testid="web-citation-snippet">
@@ -382,7 +384,7 @@ function Choices({ step, conversationId, active }: { step: AgentStep; conversati
 }
 
 /** 依据（v0.7.6）：默认折叠成一行，不抢回答正文的视觉；展开后列出引用的笔记与资料片段 */
-function Basis({ citations, conversationId }: { citations: Citation[]; conversationId: string }) {
+function Basis({ citations, onOpen }: { citations: Citation[]; onOpen: (citation: Citation) => void }) {
   const { t } = useTranslation()
   const [open, setOpen] = useState(false)
   const counts = new Map<string, number>()
@@ -412,7 +414,7 @@ function Basis({ citations, conversationId }: { citations: Citation[]; conversat
       <TraceContent>
         <div className="rounded-xl border border-border bg-surface/60 py-1">
           {citations.map((c) => (
-            <CitationCard key={c.n} c={c} conversationId={conversationId} />
+            <CitationCard key={c.n} c={c} onOpen={onOpen} />
           ))}
         </div>
       </TraceContent>
@@ -443,6 +445,7 @@ export function MessageItem({
   const { t, i18n } = useTranslation()
   const money = useMoney()
   const [copied, setCopied] = useState(false)
+  const [citedOriginal, setCitedOriginal] = useState<(NonNullable<ReturnType<typeof citedOriginalTarget>> & { title: string }) | null>(null)
   const bodyRef = useRef<HTMLDivElement>(null)
   const animating = useReplyAnimating(m.status, bodyRef)
   useReplySelection(bodyRef, m.role === 'assistant' && !!m.content)
@@ -455,8 +458,14 @@ export function MessageItem({
   const byN = useMemo(() => new Map(m.citations.map((c) => [c.n, c])), [m.citations])
   // 引用标记 [n] → 可点击的编号（代码块中的不处理）
   const md = useMemo(() => {
-    return annotateUiFences(mapOutsideFences(m.content, (p) => p.replace(/\[(\d{1,2})\]/g, '[$1](#cite-$1)')))
-  }, [m.content])
+    return annotateUiFences(
+      mapOutsideFences(m.content, (p) =>
+        p.replace(/[[［](\d+)[\]］]/gu, (marker, number: string) =>
+          /^\[\d{1,2}\]$/u.test(marker) || byN.has(Number(number)) ? `[${number}](#cite-${number})` : marker
+        )
+      )
+    )
+  }, [byN, m.content])
 
   if (m.role === 'user') {
     return (
@@ -474,10 +483,15 @@ export function MessageItem({
   }
 
   const streaming = m.status === 'streaming'
+  const openAnswerCitation = (citation: Citation) => {
+    const target = !plain && citedOriginalTarget(citation)
+    if (target) setCitedOriginal({ ...target, title: citation.title })
+    else openCitation(citation, m.conversationId)
+  }
   const components = {
     a: ({ href, children }: { href?: string; children?: ReactNode }) => {
       const cite = href?.match(/^#cite-(\d+)$/)
-      if (cite) return <CiteChip n={Number(cite[1])} citation={byN.get(Number(cite[1]))} conversationId={m.conversationId} />
+      if (cite) return <CiteChip n={Number(cite[1])} citation={byN.get(Number(cite[1]))} onOpen={openAnswerCitation} />
       return (
         <a href={href} target="_blank" rel="noreferrer">
           {children}
@@ -495,6 +509,29 @@ export function MessageItem({
 
   return (
     <Message className="group/msg">
+      {citedOriginal && (
+        <D.Root open onOpenChange={(open) => !open && setCitedOriginal(null)}>
+          <D.Portal>
+            <D.Overlay />
+            <D.Content
+              placement="center"
+              data-testid="chat-cited-original"
+              className="h-[min(85vh,800px)] w-[min(92vw,960px)] grid-rows-[auto_minmax(0,1fr)] overflow-hidden p-4"
+            >
+              <D.Title className="truncate">{citedOriginal.title || t('common.untitled')}</D.Title>
+              <D.Description className="sr-only">{t('chat.citedOriginal')}</D.Description>
+              <SourceComparison
+                ref={citedOriginal.ref}
+                location={citedOriginal.location}
+                initialView="original"
+                conversationId={m.conversationId}
+                onReturn={() => setCitedOriginal(null)}
+                returnLabel={t('chat.returnToAnswer')}
+              />
+            </D.Content>
+          </D.Portal>
+        </D.Root>
+      )}
       <MessageContent>
         <Bubble variant="ghost" className="w-full">
           <BubbleContent className="w-full">
@@ -559,6 +596,16 @@ export function MessageItem({
               </div>
             )}
             {m.status === 'stopped' && <p className="mt-2 text-2xs text-subtle">{t('chat.stopped')}</p>}
+            {!streaming && m.historyOmissions && (
+              <div
+                data-testid="chat-history-omission"
+                role="status"
+                className="mt-2 flex items-start gap-2 text-2xs leading-relaxed text-muted"
+              >
+                <CircleAlert aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+                <p>{t('chat.historyOmitted')}</p>
+              </div>
+            )}
 
             {!!last &&
               !streaming &&
@@ -574,7 +621,7 @@ export function MessageItem({
             )}
 
             <MessageReadiness message={m} />
-            {m.citations.length > 0 && <Basis conversationId={m.conversationId} citations={m.citations} />}
+            {m.citations.length > 0 && <Basis citations={m.citations} onOpen={openAnswerCitation} />}
             {!plain &&
               !grounded &&
               m.status === 'done' &&
@@ -618,6 +665,26 @@ export function MessageItem({
             )}
           </BubbleContent>
         </Bubble>
+        {m.role === 'assistant' && !streaming && !replyRestricted && (
+          <Button variant="ghost" size="sm" data-testid="chat-check-answer" onClick={() => inspectAnswer(m.id, m.conversationId)}>
+            <ListChecks data-icon="inline-start" />
+            {t('chat.checkAnswer')}
+          </Button>
+        )}
+        {m.role === 'assistant' && !streaming && !replyRestricted && (
+          <Button
+            variant="ghost"
+            size="sm"
+            data-testid="chat-retrieval-diagnostics"
+            onClick={async () => {
+              const opened = await useApp.getState().openSettings({ tab: 'knowledge-health', location: { tab: 'retrieval' } })
+              if (opened) healthLocation.updateSession({ traceTarget: { messageId: m.id, conversationId: m.conversationId } })
+            }}
+          >
+            <Activity data-icon="inline-start" />
+            {i18n.language.startsWith('zh') ? '检索诊断' : 'Retrieval diagnostics'}
+          </Button>
+        )}
         {((!streaming && m.content) || (streaming && !compact)) && (
           <MessageFooter className="flex-wrap gap-x-2 gap-y-1">
             {!streaming && (

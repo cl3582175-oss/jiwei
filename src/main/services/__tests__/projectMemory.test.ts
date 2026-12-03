@@ -46,6 +46,7 @@ describe('project memory boundaries', () => {
     CREATE TABLE skill_feedback (id TEXT PRIMARY KEY, skill TEXT NOT NULL, kind TEXT NOT NULL, note_id TEXT, block_ids TEXT,
       before TEXT NOT NULL, after TEXT, created_at INTEGER NOT NULL, checked_at INTEGER, consumed_at INTEGER);
     INSERT INTO memories(id,kind,key,content,origin,valid_from,created_at,updated_at) VALUES('legacy','episode','conv:same','LEGACY-GLOBAL','ai',1,1,1);
+    INSERT INTO skill_feedback(id,skill,kind,note_id,before,created_at) VALUES('old-feedback','skill','rejected','old-note','HISTORICAL-FEEDBACK',1);
     PRAGMA user_version = 2;`)
     legacy.close()
     expect((profileDb().prepare('PRAGMA table_info(memories)').all() as { name: string }[]).map((row) => row.name)).toContain('project_id')
@@ -54,17 +55,23 @@ describe('project memory boundaries', () => {
     closeProfileDb()
     expect(memory.getMemory(scoped.id)).toMatchObject({ content: 'PROJECT-PERSISTED', projectId: PROJECT_A })
     expect(memory.listMemories().map((row) => row.content)).toEqual(['LEGACY-GLOBAL'])
-    expect(profileDb().pragma('user_version', { simple: true })).toBe(3)
+    expect(profileDb().pragma('user_version', { simple: true })).toBe(4)
+    expect(profileDb().prepare('SELECT before,source_evidence FROM skill_feedback WHERE id=?').get('old-feedback')).toEqual({
+      before: 'HISTORICAL-FEEDBACK',
+      source_evidence: null
+    })
   })
 
   it('includes the global profile and only the selected scope in cards, including episodes', () => {
+    // Independent user-authored fixtures test scope; AI lineage and unknown
+    // legacy behavior are exercised with registered knowledge DBs separately.
     memory.setUserProfile({ role: 'PROFILE-MARKER', goals: 'PROFILE-GOALS' })
-    memory.saveMemory({ kind: 'fact', content: 'GLOBAL-MARKER' }, 'ai')
-    memory.saveMemory({ kind: 'fact', content: 'PROJECT-A-MARKER', projectId: PROJECT_A }, 'ai')
-    memory.saveMemory({ kind: 'fact', content: 'PROJECT-B-MARKER', projectId: PROJECT_B }, 'ai')
-    memory.saveMemory({ kind: 'episode', content: 'GLOBAL-EPISODE', key: 'global-episode' }, 'ai')
-    memory.saveMemory({ kind: 'episode', content: 'PROJECT-A-EPISODE', key: 'a-episode', projectId: PROJECT_A }, 'ai')
-    memory.saveMemory({ kind: 'episode', content: 'PROJECT-B-EPISODE', key: 'b-episode', projectId: PROJECT_B }, 'ai')
+    memory.saveMemory({ kind: 'fact', content: 'GLOBAL-MARKER' }, 'user')
+    memory.saveMemory({ kind: 'fact', content: 'PROJECT-A-MARKER', projectId: PROJECT_A }, 'user')
+    memory.saveMemory({ kind: 'fact', content: 'PROJECT-B-MARKER', projectId: PROJECT_B }, 'user')
+    memory.saveMemory({ kind: 'episode', content: 'GLOBAL-EPISODE', key: 'global-episode' }, 'user')
+    memory.saveMemory({ kind: 'episode', content: 'PROJECT-A-EPISODE', key: 'a-episode', projectId: PROJECT_A }, 'user')
+    memory.saveMemory({ kind: 'episode', content: 'PROJECT-B-EPISODE', key: 'b-episode', projectId: PROJECT_B }, 'user')
 
     const global = memory.userCard(true)!
     const a = memory.userCard(true, { projectId: PROJECT_A })!
@@ -155,6 +162,9 @@ describe('project memory boundaries', () => {
     expect(skill).toContain('PROJECT-A-SKILL')
     expect(skill).not.toContain('PROJECT-B-SKILL')
     expect(skill).not.toContain('GLOBAL-SKILL')
+    const incognito = loadSkill('test-skill', true, { projectId: PROJECT_A, includePreferences: false })
+    expect(incognito).toContain('Use the skill.')
+    expect(incognito).not.toContain('PROJECT-A-SKILL')
   })
 
   it('promotes every project row idempotently without overwriting global keyed memories', () => {

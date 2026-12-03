@@ -164,3 +164,8 @@ export function currencyName(code: string, locale = 'zh-CN'): string {
     return code
   }
 }
+
+/** Compare USD totals with room for the rounding of binary floating-point sums. */
+export function exceedsUsdBudget(total: number, limit: number): boolean {
+  return total > limit && (!Number.isFinite(total) || total - limit > 2 * Number.EPSILON * Math.max(total, limit))
+}

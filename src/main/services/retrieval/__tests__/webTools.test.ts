@@ -1,9 +1,9 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ToolSet } from 'ai'
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
 import { getLoadablePath } from 'sqlite-vec'
@@ -30,7 +30,7 @@ const state = vi.hoisted(() => ({
   embedding: vi.fn(),
   embeddingSent: [] as ('query' | 'doc')[]
 }))
-vi.mock('../../../db', () => ({ getDb: () => state.db, getSqlite: () => state.sqlite }))
+vi.mock('../../../db', async (original) => ({ ...(await original<object>()), getDb: () => state.db, getSqlite: () => state.sqlite }))
 vi.mock('../../../db/profile', () => ({ profileDb: () => ({ prepare: () => ({ all: () => [] }) }) }))
 vi.mock('electron', async () => {
   const { tmpdir } = await import('node:os')
@@ -62,7 +62,7 @@ vi.mock('../../settings', () => ({
   })
 }))
 vi.mock('../../device', () => ({ deviceId: () => 'test' }))
-vi.mock('../../../events', () => ({ emit: vi.fn() }))
+vi.mock('../../../events', async (original) => ({ ...(await original<object>()), emit: vi.fn() }))
 vi.mock('../../mcp/client', () => ({ assistantMcpTools: async () => ({ tools: {}, meta: {} }) }))
 vi.mock('../../mail/tools', () => ({ mailTools: () => ({ tools: {}, meta: {} }) }))
 vi.mock('../../ai/embedding', () => ({ isReady: state.ready, embed: state.embedding }))
@@ -83,7 +83,17 @@ import { urlKey } from '../backends/normalize'
 import { BACKEND_INFO } from '@shared/retrieval'
 import { scoreWeb } from '../scoring'
 import { buildWebTools, passageHit, readForSession, searchForSession, snippetHit } from '../../ai/webTools'
-import { numberHits } from '../../ai/tools'
+import { numberHits, sessionEvidenceDependencies } from '../../ai/tools'
+import { createCitationSnapshotter } from '../../knowledgeHealth/evidence'
+import { captureEvidenceDependencies, historyEvidenceDependenciesReadable } from '../../ai/evidenceDependencies'
+import { scoreWebInputHit } from '../../ai/webInputEvidence'
+import { previousWebHits } from '../../ai/chatWeb'
+import { chatStorage } from '../../ai/chatStorage'
+import { protectProposalEvidence } from '../../attachmentDerived'
+import { canUseNote } from '../../notePrivacy'
+import { openKnowledgeConnection } from '../../../db/knowledgeConnection'
+import { registerPayloadFunctions } from '../../../db/derivedPayloads'
+import { createRequestReadSession, type RequestReadSession } from '../../ai/requestReadSession'
 
 it('uses a longer search summary for the model while keeping it explicitly snippet-only', () => {
   const hit = snippetHit({
@@ -140,6 +150,34 @@ const session = (fields: Partial<AgentSession> = {}): AgentSession => ({
   },
   ...fields
 })
+const readers: RequestReadSession[] = []
+function ownedSession(fields: Partial<AgentSession> = {}): AgentSession {
+  const value = session({ scope: { type: 'all' }, ...fields }),
+    roots = (state.sqlite!.prepare('SELECT id FROM sources WHERE deleted_at IS NULL').all() as { id: string }[]).map(({ id }) => ({
+      vaultId: 'web-fixture',
+      entityType: 'source' as const,
+      entityId: id
+    })),
+    reader = createRequestReadSession(
+      { connection: state.sqlite!, vaultId: 'web-fixture' },
+      {
+        conversationId: null,
+        purpose: 'semantic_judgment',
+        sink: { type: 'local' },
+        queryEmbeddingSink: null,
+        constraints: [],
+        currentSupplements: roots,
+        requestedHardScope:
+          value.scope.type === 'all'
+            ? null
+            : value.scope.type === 'none'
+              ? []
+              : roots.filter((root) => value.scope.type === 'items' && value.scope.sources.includes(root.entityId))
+      }
+    )
+  readers.push(reader)
+  return { ...value, readSession: reader }
+}
 function source(id: string, url: string, fields: { aiExcluded?: boolean; deletedAt?: number } = {}): void {
   state
     .db!.insert(schema.sources)
@@ -163,11 +201,20 @@ async function call(tools: ToolSet, name: string, input: unknown, signal?: Abort
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2030-01-01T00:00:00Z'))
-  state.sqlite = new Database(':memory:')
+  state.temp = await mkdtemp(join(tmpdir(), 'jiwei-web-tools-test-'))
+  await mkdir(join(state.temp, 'vault'))
+  await writeFile(
+    join(state.temp, 'jiwei-config.json'),
+    JSON.stringify({
+      dataDir: join(state.temp, 'vault'),
+      vaults: [{ id: 'web-fixture', name: 'Fixture', path: join(state.temp, 'vault') }]
+    })
+  )
+  state.sqlite = openKnowledgeConnection(join(state.temp, 'vault', 'jiwei.db'))
+  registerPayloadFunctions(state.sqlite)
   state.sqlite.loadExtension(getLoadablePath())
   state.db = drizzle(state.sqlite, { schema })
   migrate(state.db, { migrationsFolder: 'resources/migrations' })
-  state.temp = await mkdtemp(join(tmpdir(), 'jiwei-web-tools-test-'))
   state.blocked = []
   state.cautious = false
   state.search.mockReset().mockResolvedValue({ results: [result()], backend: 'tavily' })
@@ -186,11 +233,198 @@ beforeEach(async () => {
   setMessageLanguage('en')
 })
 afterEach(async () => {
+  readers.splice(0).forEach((reader) => reader.release())
+  if (state.sqlite) chatStorage(state.sqlite).close()
   state.sqlite?.close()
   state.db = null
   state.sqlite = null
   await rm(state.temp, { recursive: true, force: true })
   vi.useRealTimers()
+})
+
+it.each(['search', 'read'] as const)('T056 retains real %s input lineage and rechecks public URL policy on history reuse', async (kind) => {
+  const s = ownedSession({ scope: { type: 'none' }, conversationId: 'owner', messageId: '0195ec00-0000-7000-8000-000000000001' })
+  s.web.userText = result().url
+  const hit =
+    kind === 'search'
+      ? snippetHit((await run(() => searchForSession(s, { query: 'public facts' }))).results[0])
+      : await run(async () => {
+          const response = await readForSession(s, result().url)
+          return passageHit(response.read, response.selected[0])
+        })
+  numberHits(s, [hit])
+  const graph = sessionEvidenceDependencies(s),
+    context = JSON.stringify({ evidenceDependencies: graph })
+  expect(graph.completeness).toBe('complete')
+  expect(graph.dependencies).toContainEqual(
+    expect.objectContaining({
+      parent: expect.objectContaining({ type: 'web_input', urls: [result().url], view: kind === 'search' ? 'search_result' : 'read_page' }),
+      purpose: 'generation',
+      authorizationContext: null
+    })
+  )
+  expect(context).not.toContain(hit.text)
+  expect(historyEvidenceDependenciesReadable(context, 'owner', state.sqlite!)).toBe(true)
+  const cloned = createCitationSnapshotter(s.readSession!)(structuredClone(hit))
+  expect(captureEvidenceDependencies(s.readSession!, s.messageId, [cloned]).completeness).toBe('legacy_unknown')
+  state
+    .sqlite!.prepare(
+      "INSERT INTO notes(id,title,doc_version,learned_at,edited_at,created_at,updated_at) VALUES('derived-web-note','Derived web note',1,1,1,1,1)"
+    )
+    .run()
+  const proposalId = '0195ec00-0000-7000-8000-000000000007'
+  state
+    .sqlite!.prepare(
+      "INSERT INTO proposals(id,note_id,title,ops,op_status,status,created_at) VALUES(?,'derived-web-note','Derived web proposal','{\"ops\":[]}','[]','pending',1)"
+    )
+    .run(proposalId)
+  protectProposalEvidence(proposalId, graph)
+  expect(canUseNote('derived-web-note', 'owner', state.sqlite!)).toBe(true)
+  state.blocked = ['example.org']
+  expect(historyEvidenceDependenciesReadable(context, 'owner', state.sqlite!)).toBe(false)
+  expect(canUseNote('derived-web-note', 'owner', state.sqlite!)).toBe(false)
+  state.blocked = []
+  source('excluded-input', result().url, { aiExcluded: true })
+  expect(historyEvidenceDependenciesReadable(context, 'owner', state.sqlite!)).toBe(false)
+  expect(canUseNote('derived-web-note', 'owner', state.sqlite!)).toBe(false)
+})
+
+it('T056 retains original, intermediate and final read URLs after snapshot cleanup and denies inherited reuse when any origin is excluded', async () => {
+  const urls = [result().url, 'https://hop.example.net/redirect', 'https://docs.example.net/final'],
+    s = ownedSession({ scope: { type: 'none' }, messageId: '0195ec00-0000-7000-8000-000000000002' })
+  s.web.userText = urls[0]
+  state.fetch.mockImplementation(async (_url, opts) => {
+    urls.forEach((url) => opts?.validateUrl?.(url))
+    return response()
+  })
+  const read = await run(() => readForSession(s, urls[0])),
+    hit = passageHit(read.read, read.selected[0])
+  numberHits(s, [scoreWebInputHit(hit, 0.9)])
+  const graph = sessionEvidenceDependencies(s),
+    context = JSON.stringify({ evidenceDependencies: graph })
+  expect(graph.completeness).toBe('complete')
+  expect(graph.dependencies.filter((dependency) => dependency.parent.type === 'web_input')).toHaveLength(1)
+  expect(graph.dependencies[0].parent).toMatchObject({ type: 'web_input', urls })
+  state.sqlite!.prepare('DELETE FROM web_pages').run()
+  expect(historyEvidenceDependenciesReadable(context, 'owner', state.sqlite!)).toBe(true)
+  for (const url of urls) {
+    state.blocked = [new URL(url).hostname]
+    expect(historyEvidenceDependenciesReadable(context, 'owner', state.sqlite!)).toBe(false)
+    expect(() => sessionEvidenceDependencies(s)).toThrow()
+  }
+  state.blocked = []
+  expect(historyEvidenceDependenciesReadable(context, 'owner', state.sqlite!)).toBe(true)
+})
+
+it('T056 binds actual input, view and snapshot identities without accepting copied receipts or another request owner', async () => {
+  const s = ownedSession({ scope: { type: 'none' } }),
+    found = (await run(() => searchForSession(s, { query: 'public facts' }))).results[0],
+    hit = snippetHit(found),
+    snapshot = createCitationSnapshotter(s.readSession!)(hit),
+    other = ownedSession({ scope: { type: 'none' } }),
+    id = '0195ec00-0000-7000-8000-000000000003'
+  expect(captureEvidenceDependencies(s.readSession!, id, [snapshot]).completeness).toBe('complete')
+  expect(() => captureEvidenceDependencies(s.readSession!, id, [structuredClone(snapshot)])).toThrow('UNOWNED_EVIDENCE_SNAPSHOT')
+  expect(() => createCitationSnapshotter(other.readSession!)(hit)).toThrow('UNOWNED_WEB_INPUT')
+  hit.text = 'FORGED_VIEW_SENTINEL'
+  expect(() => createCitationSnapshotter(s.readSession!)(hit)).toThrow('WEB_INPUT_VIEW_MISMATCH')
+  found.snippet = 'ALTERED_PRODUCER_SENTINEL'
+  expect(() => sessionEvidenceDependencies(s)).toThrow('WEB_INPUT_UNAVAILABLE')
+})
+
+it.each(['released', 'aborted', 'switched'] as const)(
+  'T056 denies %s live web input owners without restoring their lifetime',
+  async (mode) => {
+    const s = ownedSession({ scope: { type: 'none' } }),
+      abort = new AbortController()
+    await run(() => searchForSession(s, { query: 'public facts' }, abort.signal))
+    if (mode === 'released') s.readSession!.release()
+    else if (mode === 'aborted') abort.abort()
+    else state.sqlite = null
+    try {
+      expect(() => sessionEvidenceDependencies(s)).toThrow()
+    } finally {
+      state.sqlite = s.readSession!.connection
+    }
+  }
+)
+
+it('T056 does not bind a fabricated passage to a real read producer', async () => {
+  const s = ownedSession({ scope: { type: 'none' } })
+  s.web.userText = result().url
+  const read = await run(() => readForSession(s, result().url))
+  expect(() => passageHit(read.read, { ...read.selected[0], text: 'FABRICATED_PASSAGE_SENTINEL' })).toThrow('WEB_INPUT_RANGE_MISMATCH')
+})
+
+it('T056 reuses a real stored web citation through its full ancestry and rejects copied DTOs, foreign owners and changed history', async () => {
+  state.sqlite!.prepare("INSERT INTO conversations(id,created_at,updated_at) VALUES('owner',1,1),('other',1,1)").run()
+  const original = ownedSession({ conversationId: 'owner', scope: { type: 'none' }, messageId: '0195ec00-0000-7000-8000-000000000004' }),
+    hit = snippetHit((await run(() => searchForSession(original, { query: 'public facts' }))).results[0])
+  numberHits(original, [hit])
+  const graph = sessionEvidenceDependencies(original),
+    citation = {
+      n: 1,
+      parentType: hit.parentType,
+      parentId: hit.parentId,
+      ownerId: hit.ownerId,
+      title: hit.title,
+      snippet: hit.text,
+      locator: hit.locator,
+      learnedAt: hit.learnedAt,
+      updatedAt: hit.updatedAt,
+      status: hit.status,
+      origin: hit.origin,
+      via: hit.via,
+      url: hit.url,
+      snippetOnly: true
+    },
+    citations = [citation],
+    context = JSON.stringify({ evidenceDependencies: graph }),
+    legacyId = '0195ec00-0000-7000-8000-000000000006'
+  state
+    .sqlite!.prepare(
+      "INSERT INTO messages(id,conversation_id,role,content,citations,context,status,created_at,updated_at) VALUES(?,'owner','assistant','STORED_WEB_ANSWER',?,?,'done',1,1)"
+    )
+    .run(original.messageId, JSON.stringify(citations), context)
+  state
+    .sqlite!.prepare(
+      "INSERT INTO messages(id,conversation_id,role,content,citations,context,status,created_at,updated_at) VALUES(?,'owner','assistant','LEGACY_WEB_ANSWER',?,?,'done',1,1)"
+    )
+    .run(
+      legacyId,
+      JSON.stringify(citations),
+      JSON.stringify({
+        evidenceDependencies: {
+          ...graph,
+          artifactRef: legacyId,
+          dependencies: graph.dependencies.map((dependency) => ({ ...dependency, artifactRef: legacyId })),
+          completeness: 'legacy_unknown'
+        }
+      })
+    )
+  const current = ownedSession({ conversationId: 'owner', scope: { type: 'none' }, messageId: '0195ec00-0000-7000-8000-000000000005' })
+  const unowned = previousWebHits(current, structuredClone(citations))
+  expect(unowned).toHaveLength(1)
+  expect(
+    captureEvidenceDependencies(current.readSession!, current.messageId, createCitationSnapshotter(current.readSession!).many(unowned))
+      .completeness
+  ).toBe('legacy_unknown')
+  expect(previousWebHits(current, [{ ...citation, snippet: 'FORGED_CITATION' }], original.messageId)).toEqual([])
+  expect(previousWebHits({ ...current, conversationId: 'other' }, citations, original.messageId)).toEqual([])
+  expect(previousWebHits(current, citations, legacyId)).toEqual([])
+  const retained = previousWebHits(current, citations, original.messageId)
+  expect(retained).toHaveLength(1)
+  numberHits(current, retained)
+  const inherited = sessionEvidenceDependencies(current),
+    saved = JSON.stringify({ evidenceDependencies: inherited })
+  expect(inherited.completeness).toBe('complete')
+  expect(inherited.dependencies).toContainEqual(expect.objectContaining({ parent: { type: 'artifact', artifactRef: original.messageId } }))
+  expect(historyEvidenceDependenciesReadable(saved, 'owner', state.sqlite!)).toBe(true)
+  state.blocked = ['example.org']
+  expect(historyEvidenceDependenciesReadable(saved, 'owner', state.sqlite!)).toBe(false)
+  state.blocked = []
+  state.sqlite!.prepare("UPDATE messages SET content='CHANGED_LOCAL_HISTORY' WHERE id=?").run(original.messageId)
+  expect(() => sessionEvidenceDependencies(current)).toThrow('WEB_HISTORY_INPUT_UNAVAILABLE')
 })
 
 describe('web tool availability and public contract', () => {
@@ -280,7 +514,7 @@ describe('web tool availability and public contract', () => {
       results: [result({ publishedAt: 0, year: 0, citations: 0, authors: ['Fixture Author'] })],
       backend: 'tavily'
     })
-    const s = session({ zh: false })
+    const s = ownedSession({ zh: false })
     const text = await call(buildWebTools(s).tools, 'web_search', { query: 'fixture' })
     expect(text).toContain('[1] Web "Public result"')
     expect(text).toContain('published 1970-01-01')
@@ -327,7 +561,7 @@ describe('session search reservations and source privacy', () => {
     const pdfUrl = 'https://pdf.example.org/paper.pdf'
     source('saved-pdf', 'http://www.pdf.example.org/paper.pdf?utm_source=fixture')
     state.academic.mockResolvedValue({ results: [result({ pdfUrl, backend: 'openalex' })], backends: ['openalex'] })
-    const s = session(),
+    const s = ownedSession(),
       out = await run(() => searchForSession(s, { query: 'fixture', type: 'academic' }))
     expect(out.results[0].savedSource).toEqual({ id: 'saved-pdf', title: 'Saved saved-pdf' })
     expect(s.web.allowedUrls.has(urlKey(result().url)!)).toBe(true)
@@ -345,14 +579,14 @@ describe('session search reservations and source privacy', () => {
       result({ url: 'https://example.org/deleted' })
     ]
     state.search.mockResolvedValue({ results: items, backend: 'tavily' })
-    const s = session(),
+    const s = ownedSession(),
       out = await run(() => searchForSession(s, { query: 'fixture' }))
     expect(out.results.map((item) => item.url)).toEqual([items[2].url, items[3].url])
     expect(out.results[0].savedSource).toEqual({ id: 'saved', title: 'Saved saved' })
     expect(out.results[1].savedSource).toBeUndefined()
     expect([...s.web.allowedUrls]).toEqual(out.results.map((item) => urlKey(item.url)))
     expect(s.web.allowedUrls.has(urlKey(items[1].pdfUrl!)!)).toBe(false)
-    const text = await call(buildWebTools(session()).tools, 'web_search', { query: 'fixture' })
+    const text = await call(buildWebTools(ownedSession()).tools, 'web_search', { query: 'fixture' })
     expect(text).toContain('（已收藏在你的资料库：《Saved saved》，sourceId: saved，可以用 source_read 阅读）')
     expect(text).not.toContain('private.example.org')
   })

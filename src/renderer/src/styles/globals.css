@@ -1161,6 +1161,30 @@
     0 2px 8px -2px rgb(var(--shadow-color) / 0.06);
 }
 
+/* Borderless health forms still need an immediately visible keyboard target. */
+.knowledge-health-center :is(input:not([type='checkbox'], [type='radio'], [type='range']), textarea, select):focus-visible {
+  background-color: color-mix(in oklab, var(--accent) 12%, var(--bg-sunken));
+}
+.knowledge-health-center button:focus:not(:focus-visible) {
+  outline: 2px solid color-mix(in oklab, var(--accent) 60%, transparent);
+  outline-offset: 2px;
+}
+
+/* Nested horizontal tabs must not inherit the Settings ancestor's vertical
+   named-group rules. Keep this override local to the health workspace. */
+.knowledge-health-tabs[data-slot='tabs-list'] {
+  flex-direction: row;
+}
+.knowledge-health-tabs[data-slot='tabs-list'] > [data-slot='tabs-trigger'] {
+  width: auto;
+  justify-content: center;
+}
+.knowledge-health-tabs[data-slot='tabs-list'] > [data-slot='tabs-trigger']::after {
+  inset: auto 0 -5px;
+  width: auto;
+  height: 2px;
+}
+
 /* Vertical settings navigation owns its appearance; omit the segmented/line
    indicators and layered focus shadows used by the other Tabs variants. */
 @layer components {
@@ -1189,6 +1213,20 @@
     @apply shadow-card;
     background: var(--surface);
     color: var(--fg);
+  }
+  .ui-tabs-navigation-trigger[data-knowledge-health][data-state='active'] {
+    background: var(--accent-soft);
+    color: var(--accent);
+    box-shadow: none;
+  }
+  .ui-tabs-navigation-trigger[data-knowledge-health][data-state='active']::before {
+    content: '';
+    position: absolute;
+    inset-block: 7px;
+    left: 0;
+    width: 2px;
+    background: var(--accent);
+    border-radius: 1px;
   }
   .ui-tabs-navigation-trigger:not([data-state='active']):hover {
     background: var(--surface-hover);
@@ -2630,6 +2668,14 @@
   border-color: transparent !important;
   outline: none !important;
   box-shadow: none !important;
+}
+
+:is(.knowledge-health-center, .knowledge-health-source-detail) :where([data-slot='input'], [data-slot='input-group'], [data-slot='textarea'], [data-slot='native-select']) {
+  border-color: var(--border) !important;
+}
+
+:is(.knowledge-health-center, .knowledge-health-source-detail) :where([data-slot='input'], [data-slot='input-group'], [data-slot='textarea'], [data-slot='native-select']):focus-within {
+  border-color: var(--accent) !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

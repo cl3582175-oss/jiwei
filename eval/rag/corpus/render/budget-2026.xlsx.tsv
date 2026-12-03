@@ -1,0 +1,62 @@
+Code	Item	Category	Vendor	Amount (CNY)	Quarter	Status
+GN-1013	Lifting system line item 1	Lifting system	Harbor Hydraulics	570000	Q2	Approved
+GN-1026	Ecology line item 2	Ecology	Greenreed Ecology	140000	Q3	Pending
+BX-4410	Pier concrete pouring	Structural	Northwind Steel	412000000	Q1	Approved
+GN-1052	Sensors line item 4	Sensors	Tidewatch Sensors	180000	Q1	Approved
+GN-1065	Logistics line item 5	Logistics	Gullwing Freight	650000	Q2	Pending
+GN-1078	Training line item 6	Training	Brightpath Academy	220000	Q3	Approved
+GN-1091	Structural line item 7	Structural	Northwind Steel	690000	Q4	Approved
+GN-1104	Lifting system line item 8	Lifting system	Harbor Hydraulics	260000	Q1	Pending
+BX-4415	Hydraulic cylinder set	Lifting system	Harbor Hydraulics	96500000	Q2	Approved
+GN-1130	Software line item 10	Software	Lumen Labs	300000	Q3	Approved
+GN-1143	Sensors line item 11	Sensors	Tidewatch Sensors	770000	Q4	Pending
+GN-1156	Logistics line item 12	Logistics	Gullwing Freight	340000	Q1	Approved
+GN-1169	Training line item 13	Training	Brightpath Academy	810000	Q2	Approved
+BX-441	Firefly habitat compensation	Ecology	Greenreed Ecology	47600000	Q2	Approved
+GN-1195	Lifting system line item 15	Lifting system	Harbor Hydraulics	850000	Q4	Approved
+GN-1208	Ecology line item 16	Ecology	Greenreed Ecology	420000	Q1	Approved
+GN-1221	Software line item 17	Software	Lumen Labs	890000	Q2	Pending
+GN-1234	Sensors line item 18	Sensors	Tidewatch Sensors	460000	Q3	Approved
+GN-1247	Logistics line item 19	Logistics	Gullwing Freight	930000	Q4	Approved
+GN-1260	Training line item 20	Training	Brightpath Academy	500000	Q1	Pending
+GN-1273	Structural line item 21	Structural	Northwind Steel	970000	Q2	Approved
+SW-0230	tide_scheduler v2.3 maintenance	Software	Lumen Labs	3200000	Q3	Approved
+SW-0231	tide_scheduler v2.3.1 hotfix	Software	Lumen Labs	450000	Q2	Approved
+GN-1312	Software line item 24	Software	Lumen Labs	580000	Q1	Approved
+GN-1325	Sensors line item 25	Sensors	Tidewatch Sensors	150000	Q2	Approved
+GN-1338	Logistics line item 26	Logistics	Gullwing Freight	620000	Q3	Pending
+GN-1351	Training line item 27	Training	Brightpath Academy	190000	Q4	Approved
+GN-1364	Structural line item 28	Structural	Northwind Steel	660000	Q1	Approved
+GN-1377	Lifting system line item 29	Lifting system	Harbor Hydraulics	230000	Q2	Pending
+GN-1390	Ecology line item 30	Ecology	Greenreed Ecology	700000	Q3	Approved
+SN-1188	Salt-fog corrosion sensors	Sensors	Tidewatch Sensors	8800000	Q3	Pending
+GN-1416	Sensors line item 32	Sensors	Tidewatch Sensors	740000	Q1	Pending
+GN-1429	Logistics line item 33	Logistics	Gullwing Freight	310000	Q2	Approved
+GN-1442	Training line item 34	Training	Brightpath Academy	780000	Q3	Approved
+GN-1455	Structural line item 35	Structural	Northwind Steel	350000	Q4	Pending
+GN-1468	Lifting system line item 36	Lifting system	Harbor Hydraulics	820000	Q1	Approved
+GN-1481	Ecology line item 37	Ecology	Greenreed Ecology	390000	Q2	Approved
+GN-1494	Software line item 38	Software	Lumen Labs	860000	Q3	Pending
+GN-1507	Sensors line item 39	Sensors	Tidewatch Sensors	430000	Q4	Approved
+LG-0772	Night-shift amber lighting rental	Logistics	Gullwing Freight	2150000	Q4	Rejected
+GN-1533	Training line item 41	Training	Brightpath Academy	470000	Q2	Pending
+GN-1546	Structural line item 42	Structural	Northwind Steel	940000	Q3	Approved
+GN-1559	Lifting system line item 43	Lifting system	Harbor Hydraulics	510000	Q4	Approved
+GN-1572	Ecology line item 44	Ecology	Greenreed Ecology	980000	Q1	Pending
+GN-1585	Software line item 45	Software	Lumen Labs	550000	Q2	Approved
+GN-1598	Sensors line item 46	Sensors	Tidewatch Sensors	120000	Q3	Approved
+GN-1611	Logistics line item 47	Logistics	Gullwing Freight	590000	Q4	Pending
+GN-1624	Training line item 48	Training	Brightpath Academy	160000	Q1	Approved
+GN-1637	Structural line item 49	Structural	Northwind Steel	630000	Q2	Approved
+GN-1650	Lifting system line item 50	Lifting system	Harbor Hydraulics	200000	Q3	Pending
+GN-1663	Ecology line item 51	Ecology	Greenreed Ecology	670000	Q4	Approved
+GN-1676	Software line item 52	Software	Lumen Labs	240000	Q1	Approved
+GN-1689	Sensors line item 53	Sensors	Tidewatch Sensors	710000	Q2	Pending
+GN-1702	Logistics line item 54	Logistics	Gullwing Freight	280000	Q3	Approved
+GN-1715	Training line item 55	Training	Brightpath Academy	750000	Q4	Approved
+GN-1728	Structural line item 56	Structural	Northwind Steel	320000	Q1	Pending
+GN-1741	Lifting system line item 57	Lifting system	Harbor Hydraulics	790000	Q2	Approved
+GN-1754	Ecology line item 58	Ecology	Greenreed Ecology	360000	Q3	Approved
+GN-1767	Software line item 59	Software	Lumen Labs	830000	Q4	Pending
+GN-1780	Sensors line item 60	Sensors	Tidewatch Sensors	400000	Q1	Approved
+CR-9999	Contingency reserve	Reserve	Starbridge PMO	53000000	Q4	Locked

@@ -171,15 +171,18 @@ export const ApprovalDecisionSchema = z.object({ id: z.string().max(64), allow: 
 
 export interface AuditEntry {
   id: string
-  at: number
+  at: number | null
   caller: string
   tool: string
   level: ToolLevel
   summary: string
-  status: 'ok' | 'error' | 'denied'
+  status: 'ok' | 'error' | 'denied' | 'unknown'
   detail: string | null
-  durationMs: number
+  durationMs: number | null
   conversationId: string | null
+  /** Unverified historical text remains in its original row, never in this DTO. */
+  payloadState?: 'safe' | 'legacy'
+  safeEvent?: import('./ragCore').SafeAuditEvent | null
 }
 export const AuditQuerySchema = z.object({
   caller: z.string().max(100).optional(),

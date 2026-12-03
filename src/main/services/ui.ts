@@ -1,9 +1,11 @@
+import { isReservedUiOwner } from './uiStateNamespace'
+import { chatStorage } from './ai/chatStorage'
 import { conversationAttachmentIds, protectProposalAttachments } from './attachmentDerived'
 import { hasPrivateAttachmentHistory } from './attachmentsAccess'
-import { and, eq, isNull } from 'drizzle-orm'
+import { eq } from 'drizzle-orm'
 import log from 'electron-log/main'
 import { getDb } from '../db'
-import { conversations, messages, uiStates } from '../db/schema'
+import { uiStates } from '../db/schema'
 import { UiSaveToNoteSchema, type UiSaveToNote, type ProposalOp } from '@shared/schemas'
 import { toChartData } from '@shared/ui/catalog'
 import { createNote, getNote } from './notes'
@@ -23,22 +25,22 @@ export function canShareDerived(messageId: string): boolean {
 }
 
 function answer(messageId: string) {
-  const row = getDb()
-    .select({
-      id: messages.id,
-      conversationId: messages.conversationId,
-      model: messages.model,
-      citations: messages.citations,
-      title: conversations.title,
-      incognito: conversations.incognito
-    })
-    .from(messages)
-    .innerJoin(conversations, eq(messages.conversationId, conversations.id))
-    .where(and(eq(messages.id, messageId), eq(messages.role, 'assistant'), isNull(conversations.deletedAt)))
-    .get()
-  if (!row) throw new Error(getSettings().language.startsWith('zh') ? '这条回答已不可用' : 'This response is unavailable')
-  return row
+  if (isReservedUiOwner(messageId)) throw new Error('Response unavailable')
+  const storage = chatStorage(),
+    message = storage.message(messageId)
+  const conversation = message ? storage.conversation(message.conversationId) : null
+  if (!message || message.role !== 'assistant' || !conversation)
+    throw new Error(getSettings().language.startsWith('zh') ? '这条回答已不可用' : 'This response is unavailable')
+  return {
+    id: message.id,
+    conversationId: message.conversationId,
+    model: message.model,
+    citations: message.citations,
+    title: conversation.title,
+    incognito: conversation.incognito
+  }
 }
+
 export function states(messageId: string): Record<string, unknown> {
   if (answer(messageId).incognito) return {}
   return Object.fromEntries(

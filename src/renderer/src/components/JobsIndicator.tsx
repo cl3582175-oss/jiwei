@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Popover } from 'radix-ui'
 import { Loader2, CircleAlert, RotateCw, X, Check, Clock } from 'lucide-react'
 import { api, cn } from '@/lib/utils'
+import { Badge } from './ui/badge'
 import { Tip } from './ui/primitives'
 import { Queue, QueueList, QueueItem } from './ai-elements/plan'
 
@@ -22,9 +23,10 @@ export function JobsIndicator() {
   }, [jobs])
 
   const active = jobs.filter((j) => j.status === 'running' || j.status === 'queued')
+  const paused = jobs.filter((j) => j.status === 'paused')
   const failed = jobs.filter((j) => j.status === 'failed')
   const canceledRecognition = jobs.filter((j) => j.status === 'canceled' && j.kind === 'inbox.recognize')
-  if (active.length === 0 && failed.length === 0 && canceledRecognition.length === 0) return null
+  if (active.length === 0 && paused.length === 0 && failed.length === 0 && canceledRecognition.length === 0) return null
   const recent = jobs.filter((j) => j.status !== 'canceled' || j.kind === 'inbox.recognize')
   const groups = (['user', 'background'] as const)
     .map((lane) => ({ lane, entries: recent.filter((job) => job.lane === lane).slice(0, 12) }))
@@ -49,7 +51,9 @@ export function JobsIndicator() {
             ? t('jobs.running', { count: active.length })
             : failed.length
               ? t('jobs.failed', { count: failed.length })
-              : t('inbox.recognition.canceled')
+              : paused.length
+                ? t('jobs.paused')
+                : t('inbox.recognition.canceled')
         }
       >
         <Popover.Trigger asChild>
@@ -91,6 +95,8 @@ export function JobsIndicator() {
                         <Loader2 className="animate-spin text-accent" />
                       ) : j.status === 'failed' ? (
                         <CircleAlert className="text-danger" />
+                      ) : j.status === 'paused' ? (
+                        <Clock className="text-subtle" />
                       ) : j.status === 'canceled' ? (
                         <X className="text-subtle" />
                       ) : (
@@ -99,6 +105,7 @@ export function JobsIndicator() {
                     </span>
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-fg">{t(j.title, { defaultValue: j.title })}</p>
+                      {j.status === 'paused' && <Badge variant="secondary">{t('jobs.paused')}</Badge>}
                       {j.status === 'queued' && j.waiting && (
                         <p className="text-2xs text-subtle">
                           {j.waiting.reason === 'parsing' ? t('jobs.waitingParsing') : t('jobs.waitingRecognition', j.waiting)}
@@ -156,7 +163,7 @@ export function JobsIndicator() {
                         <RotateCw className="size-3.5" />
                       </button>
                     )}
-                    {(j.status === 'queued' || j.status === 'running') && (
+                    {(j.status === 'queued' || j.status === 'running' || j.status === 'paused') && (
                       <button
                         onClick={() => void api.jobs.cancel(j.id)}
                         className="rounded p-1 text-subtle hover:text-fg"

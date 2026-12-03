@@ -9,6 +9,8 @@ export function headingLevel(line: string): number | null {
   const text = line.trim()
   if (!text || [...text].length > 60 || /[。.;；]$/.test(text) || /[:：]\s*\S/.test(text)) return null
   if (/(?:[.．·─]{4,}|…+)\s*\d+\s*$/.test(text)) return null
+  // 单独数值没有标题正文，不能为后文建立标题上下文。
+  if (/^\d+(?:[.．]\d+)+$/.test(text)) return null
   const chapter = text.match(/^第[〇零一二两三四五六七八九十百千\d]+(编|部分|章|节|条)/)
   if (chapter) return ({ 编: 1, 部分: 1, 章: 1, 节: 2, 条: 3 } as Record<string, number>)[chapter[1]]
   if (/^[一二三四五六七八九十百]+、\s*\S/.test(text)) return 1

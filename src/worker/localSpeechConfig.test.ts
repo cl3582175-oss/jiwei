@@ -1,47 +1,52 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { EventEmitter } from 'events'
 import { PassThrough } from 'stream'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { ASR_RUNTIME_VERSION } from '../main/lib/asrArtifacts'
 
 const fixture = vi.hoisted(() => ({ configurations: new Map<string, unknown>() }))
 vi.mock('module', () => ({
-  createRequire: () => () => ({
-    Vad: class {
-      constructor(config: unknown) {
-        fixture.configurations.set('vad', config)
-      }
-      isEmpty() {
-        return true
-      }
-      acceptWaveform() {
-        return undefined
-      }
-      flush() {
-        return undefined
-      }
-    },
-    OfflineRecognizer: class {
-      constructor(config: unknown) {
-        fixture.configurations.set('asr', config)
-      }
-    },
-    SpeakerEmbeddingExtractor: class {
-      constructor(config: unknown) {
-        fixture.configurations.set('voiceprint', config)
-      }
-    },
-    OfflineTts: class {
-      constructor(config: unknown) {
-        fixture.configurations.set('tts', config)
-      }
-      generate() {
-        return { samples: new Float32Array([0.1, -0.1, 0, 0.2]), sampleRate: 16000 }
-      }
-    },
-    GenerationConfig: class {}
-  })
+  createRequire: () =>
+    Object.assign(
+      () => ({
+        Vad: class {
+          constructor(config: unknown) {
+            fixture.configurations.set('vad', config)
+          }
+          isEmpty() {
+            return true
+          }
+          acceptWaveform() {
+            return undefined
+          }
+          flush() {
+            return undefined
+          }
+        },
+        OfflineRecognizer: class {
+          constructor(config: unknown) {
+            fixture.configurations.set('asr', config)
+          }
+        },
+        SpeakerEmbeddingExtractor: class {
+          constructor(config: unknown) {
+            fixture.configurations.set('voiceprint', config)
+          }
+        },
+        OfflineTts: class {
+          constructor(config: unknown) {
+            fixture.configurations.set('tts', config)
+          }
+          generate() {
+            return { samples: new Float32Array([0.1, -0.1, 0, 0.2]), sampleRate: 16000 }
+          }
+        },
+        GenerationConfig: class {}
+      }),
+      { cache: {} }
+    )
 }))
 vi.mock('child_process', () => ({
   execFile: () => {
@@ -60,6 +65,11 @@ import { encodeWav, synthesizeLocal } from './speech'
 let directory: string
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'jiwei-speech-options-'))
+  const packageDirectory = join(directory, 'node_modules/sherpa-onnx-node')
+  mkdirSync(packageDirectory, { recursive: true })
+  // Constructor transport test only: the real inventory checker still reads
+  // metadata from disk; native code and decoder transport remain explicit doubles.
+  writeFileSync(join(packageDirectory, 'package.json'), JSON.stringify({ name: 'sherpa-onnx-node', version: ASR_RUNTIME_VERSION }))
   fixture.configurations.clear()
 })
 afterEach(() => rmSync(directory, { recursive: true, force: true }))

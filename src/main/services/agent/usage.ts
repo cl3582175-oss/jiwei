@@ -1,6 +1,7 @@
+import type Database from 'better-sqlite3'
 import { and, eq, gte, sql } from 'drizzle-orm'
 import { getDb, getSqlite } from '../../db'
-import { aiUsage, meta } from '../../db/schema'
+import { aiUsage, evalCloudBudgetDays, meta } from '../../db/schema'
 import { newId } from '../../lib/ids'
 import { tr } from '../../lib/messages'
 import { emit } from '../../events'
@@ -24,7 +25,7 @@ import { localDate } from '../stats'
 import { getSettings } from '../settings'
 import { getProviderRow } from '../ai/providers'
 import { currentRun, type AgentRun } from './context'
-import { costOf, limitUsd } from './pricing'
+import { costOf, exceedsUsdBudget, limitUsd } from './pricing'
 
 // AI 调用记账与费用上限。所有模型请求都经过 buildModel() 的中间件，在这里记一条、在请求前检查上限。
 
@@ -42,9 +43,9 @@ export class BudgetError extends Error {
     super(
       `[budget:${kind}] ` +
         (kind === 'daily'
-          ? tr(`今天的 AI 花费已达到上限 ${amount}，已暂停。`, `Today's AI spending reached the ${amount} limit and is paused.`)
+          ? tr(`今天的 AI 费用额度不足，已暂停。上限为 ${amount}。`, `AI work is paused under today's ${amount} budget limit.`)
           : kind === 'monthly'
-            ? tr(`本月的 AI 花费已达到上限 ${amount}，已暂停。`, `This month's AI spending reached the ${amount} limit and is paused.`)
+            ? tr(`本月的 AI 费用额度不足，已暂停。上限为 ${amount}。`, `AI work is paused under this month's ${amount} budget limit.`)
             : tr(
                 `这次回答的花费已达到单次上限 ${amount}，已暂停后续步骤。`,
                 `This answer reached the ${amount} per-answer limit; remaining steps were paused.`
@@ -68,20 +69,31 @@ function spentSince(date: string, until?: string): number {
   )
 }
 
-function overrideToday(): boolean {
-  return getDb().select().from(meta).where(eq(meta.key, OVERRIDE_KEY)).get()?.value === localDate()
+function overrideToday(today = localDate()): boolean {
+  return getDb().select().from(meta).where(eq(meta.key, OVERRIDE_KEY)).get()?.value === today
 }
 
 /** 当前是否超限（不含单次）；limit 按上限的币种 */
-export function blockedBy(): { kind: 'daily' | 'monthly'; limit: number; currency: string } | null {
+export function blockedBy(additionalCostUsd = 0, now = new Date()): { kind: 'daily' | 'monthly'; limit: number; currency: string } | null {
   const b = budget()
   if (b.daily === null && b.monthly === null) return null
-  if (overrideToday()) return null
+  const today = localDate(now)
+  if (overrideToday(today)) return null
+  const atLimit = (since: string, limit: number): boolean => {
+    const reserved =
+      getDb()
+        .select({ usd: sql<number>`coalesce(sum(${evalCloudBudgetDays.reservedUsd}), 0)` })
+        .from(evalCloudBudgetDays)
+        .where(and(gte(evalCloudBudgetDays.date, since), sql`${evalCloudBudgetDays.date} <= ${today}`))
+        .get()?.usd ?? 0
+    const occupied = spentSince(since, today) + reserved
+    return occupied >= limit || exceedsUsdBudget(occupied + additionalCostUsd, limit)
+  }
   const currency = b.currency ?? 'USD'
   const daily = limitUsd(b.daily, b)
   const monthly = limitUsd(b.monthly, b)
-  if (daily !== null && b.daily !== null && spentSince(localDate()) >= daily) return { kind: 'daily', limit: b.daily, currency }
-  if (monthly !== null && b.monthly !== null && spentSince(monthStart()) >= monthly) return { kind: 'monthly', limit: b.monthly, currency }
+  if (daily !== null && b.daily !== null && atLimit(today, daily)) return { kind: 'daily', limit: b.daily, currency }
+  if (monthly !== null && b.monthly !== null && atLimit(monthStart(now), monthly)) return { kind: 'monthly', limit: b.monthly, currency }
   return null
 }
 
@@ -92,14 +104,30 @@ export function perRunLimit(): number | null {
 }
 
 /** 请求模型前调用：超限时抛出 BudgetError，不发请求 */
-export function checkBudget(): void {
+export function checkBudget(additionalCostUsd = 0, now = new Date()): void {
   const run = currentRun()
   if (run?.perRun != null && run.state.cost >= run.perRun) {
     const b = budget()
     throw b.perRun !== null ? new BudgetError('run', b.perRun, b.currency ?? 'USD') : new BudgetError('run', run.perRun)
   }
-  const blocked = blockedBy()
+  const blocked = blockedBy(additionalCostUsd, now)
   if (blocked) throw new BudgetError(blocked.kind, blocked.limit, blocked.currency)
+}
+
+/** The caller owns the write transaction that reserves the physical send. */
+export function reserveEvaluationCloudBudget(connection: Database.Database, usd: number): void {
+  if (connection !== getSqlite() || !connection.inTransaction || !Number.isFinite(usd) || usd < 0)
+    throw new Error('EVALUATION_RETRIEVAL_BUDGET_UNPROVEN')
+  const now = new Date()
+  checkBudget(usd, now)
+  if (!usd) return
+  connection
+    .prepare(
+      `INSERT INTO eval_cloud_budget_days(date,reserved_usd) VALUES(?,?)
+     ON CONFLICT(date) DO UPDATE SET reserved_usd=reserved_usd+excluded.reserved_usd`
+    )
+    .run(localDate(now), usd)
+  notify()
 }
 
 /** 花费达到上限的一定比例时提醒一次（每天 / 每月各一次） */
@@ -151,8 +179,11 @@ export function recordUsage(
   model: string,
   u: Usage,
   run = currentRun(),
-  durationMs: number | null = null
+  durationMs: number | null = null,
+  connection: Database.Database = getSqlite()
 ): number | null {
+  // A late transport callback must never bill whichever vault opened next.
+  if (!connection.open || connection !== getSqlite()) return null
   const at = Date.now()
   const { cost, saved } = costOf(providerId, model, u, at)
   getDb()

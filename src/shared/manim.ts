@@ -6,7 +6,11 @@ import { compileExpression, GraphDataSchema } from './embeds/graph'
 
 const text = (max: number) => z.string().trim().min(1).max(max)
 const num = z.number().finite()
-const range = z.tuple([num, num]).refine(([a, b]) => b > a, '范围的右端必须大于左端')
+const range = z
+  .array(num)
+  .length(2)
+  .pipe(z.tuple([num, num]))
+  .refine(([a, b]) => b > a, '范围的右端必须大于左端')
 
 export const ANIMATION_KINDS = ['derivation', 'function-transform', 'number-line', 'geometry'] as const
 export type AnimationKind = (typeof ANIMATION_KINDS)[number]

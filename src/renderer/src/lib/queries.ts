@@ -1,12 +1,13 @@
 import { useEffect } from 'react'
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
-import type { CategoryKind, NoteQuery, Settings, SourceQuery } from '@shared/types'
+import type { CategoryKind, EmbeddingStatus, NoteQuery, Settings, SourceQuery } from '@shared/types'
 import { api } from './utils'
 import { createSettingsUpdates, type SettingsUpdate } from './settingsUpdates'
 
 export const keys = {
   settings: ['settings'] as const,
   appInfo: ['appInfo'] as const,
+  embedding: ['embedding'] as const,
   categories: (kind: CategoryKind) => ['categories', kind] as const,
   notes: (q?: NoteQuery) => (q ? (['notes', q] as const) : (['notes'] as const)),
   note: (id: string) => ['note', id] as const,
@@ -90,8 +91,8 @@ export function useTags() {
   return useQuery({ queryKey: keys.tags, queryFn: () => api.tags.list() })
 }
 
-export function useProviders() {
-  return useQuery({ queryKey: ['providers'], queryFn: () => api.providers.list() })
+export function useProviders(enabled = true) {
+  return useQuery({ queryKey: ['providers'], queryFn: () => api.providers.list(), enabled })
 }
 
 export function useConversations() {
@@ -101,8 +102,27 @@ export function useConversations() {
 /** 向量模型与索引状态：订阅主进程推送 */
 export function useEmbeddingStatus() {
   const qc = useQueryClient()
-  const q = useQuery({ queryKey: ['embedding'], queryFn: () => api.embedding.status() })
-  useEffect(() => window.jiweiEvents.on('embedding:status', (s) => qc.setQueryData(['embedding'], s)), [qc])
+  const q = useQuery({ queryKey: keys.embedding, queryFn: () => api.embedding.status() })
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const status = window.jiweiEvents.on('embedding:status', (next) => {
+      qc.setQueryData<EmbeddingStatus>(keys.embedding, (previous) => ({
+        ...next,
+        indexed: previous?.indexed ?? 0,
+        total: previous?.total ?? 0
+      }))
+    })
+    const publication = window.jiweiEvents.on('knowledgeHealth:changed', ({ kind }) => {
+      if (kind !== 'publication') return
+      clearTimeout(timer)
+      timer = setTimeout(() => void qc.invalidateQueries({ queryKey: keys.embedding }), 250)
+    })
+    return () => {
+      clearTimeout(timer)
+      status()
+      publication()
+    }
+  }, [qc])
   return q
 }
 

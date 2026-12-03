@@ -6,6 +6,7 @@ import { sourceSegments, segmentAliases, annotations, sources, recordings, hotwo
 import { newId } from '../lib/ids'
 import { hashText } from '../lib/derive'
 import { normalizeQuery } from '../lib/textNormalize'
+import { structuredTextBlocks } from '../lib/structuredText'
 import { emit } from '../events'
 import type { Segment } from '@shared/types'
 
@@ -30,6 +31,8 @@ export function listSegments(sourceId: string): Segment[] {
     .all()
     .map(toSegment)
 }
+
+export { captureOpenedSourceText } from './sourceReadSnapshot'
 
 /** 按永久片段身份定位；智能界面不能借此读取已排除或删除的资料。 */
 export function getSegment(id: string, conversationId: string | null = null): Segment | null {
@@ -121,11 +124,37 @@ function pageRange(locator: Record<string, unknown>): [number, number] | null {
   return [page, Math.max(page, Number(locator.pageEnd) || page)]
 }
 
+const tableKind = (kind: string) => kind === 'table' || kind === 'ocr:table'
+const comparableCell = (text: string) => normalizeQuery(text).normalize('NFKC').replace(/\s+/g, '')
+function dataRows(text: string): string[][] {
+  return structuredTextBlocks(text).flatMap((block) => (block.type === 'table' ? block.rows.map((row) => row.map(comparableCell)) : []))
+}
+
+function locatedTable(segment: SegmentInput) {
+  if (!tableKind(segment.kind) || !(segment.locator.value || segment.locator.page || typeof segment.locator.dataStart === 'number'))
+    return null
+  const rows = dataRows(segment.text)
+  return rows.length ? { rows, visible: rows.flat().join('') } : null
+}
+const singleOcrCharacter = (text: string) => /^[\p{L}\p{N}]$/u.test(text)
+
+function reusableSegment(candidates: Row[] | undefined, segment: SegmentInput) {
+  if (!candidates?.length || !segment.kind.startsWith('ocr:') || !singleOcrCharacter(normalizeQuery(segment.text)))
+    return candidates?.shift()
+  const range = pageRange(segment.locator)
+  if (!range) return candidates.shift()
+  const index = candidates.findIndex((row) => {
+    const old = pageRange(JSON.parse(row.locator))
+    return old && old[1] >= range[0] && old[0] <= range[1]
+  })
+  return index < 0 ? undefined : candidates.splice(index, 1)[0]
+}
+
 /**
  * 用新的分段结果替换资料的全部分段。
  * 内容相同的分段沿用原 ID（按顺序与哈希匹配），保证批注与引用不会因重新解析而失效。
  */
-export function replaceSegments(sourceId: string, input: SegmentInput[]): number {
+export function replaceSegments(sourceId: string, input: SegmentInput[], afterCommit?: (effect: () => void) => void): number {
   const db = getDb()
   const now = Date.now()
   const prev = db.select().from(sourceSegments).where(eq(sourceSegments.sourceId, sourceId)).all()
@@ -137,7 +166,7 @@ export function replaceSegments(sourceId: string, input: SegmentInput[]): number
     input.forEach((seg, ordinal) => {
       const heading = seg.heading ?? ''
       const hash = segmentHash(seg.kind, heading, seg.text)
-      const reuse = byHash.get(hash)?.shift()
+      const reuse = reusableSegment(byHash.get(hash), seg)
       const id = reuse?.id ?? newId()
       next.push({ id, locator: seg.locator, grams: bigrams(seg.text) })
       if (reuse) {
@@ -165,6 +194,22 @@ export function replaceSegments(sourceId: string, input: SegmentInput[]): number
     })
     const dropped = prev.filter((r) => !kept.has(r.id))
     const remap = new Map<string, string>()
+    const oldTables = dropped.some((row) => tableKind(row.kind))
+    const tables = oldTables ? input.map(locatedTable) : []
+    const tableTargets = new Map<string, number[]>()
+    const singleLines = new Map<string, number[]>()
+    if (dropped.some((row) => row.kind.startsWith('ocr:') && singleOcrCharacter(normalizeQuery(row.text)))) {
+      input.forEach((segment, i) => {
+        if (!segment.kind.startsWith('ocr:')) return
+        const lines = new Set(segment.text.split('\n').map(normalizeQuery).filter(singleOcrCharacter))
+        for (const line of lines) {
+          const key = segment.kind + '\0' + line
+          const indices = singleLines.get(key)
+          if (indices) indices.push(i)
+          else singleLines.set(key, [i])
+        }
+      })
+    }
     // 倒排二字索引：只比较共享二字的新片段，长书升级时不在主进程做全量笛卡尔积。
     const ranges = next.map((c) => pageRange(c.locator)),
       postings = new Map<string, number[]>()
@@ -181,10 +226,43 @@ export function replaceSegments(sourceId: string, input: SegmentInput[]): number
       for (const a of tx.select().from(segmentAliases).where(eq(segmentAliases.sourceId, sourceId)).all())
         aliasesTo.set(a.newId, [...(aliasesTo.get(a.newId) ?? []), a.oldId])
     for (const old of dropped) {
-      const range = pageRange(JSON.parse(old.locator)),
+      const oldLocator = JSON.parse(old.locator) as Record<string, unknown>,
+        range = pageRange(oldLocator),
         grams = bigrams(old.text),
         shared = new Map<number, number>()
       for (const g of grams) for (const i of postings.get(g) ?? []) shared.set(i, (shared.get(i) ?? 0) + 1)
+      const provenTables: number[] = []
+      let tableIndex = -1
+      if (tableKind(old.kind) && tables.length) {
+        const rows = dataRows(old.text),
+          rowKeys = new Set(rows.map((row) => row.join('\x1f')))
+        const body = rows.length
+          ? rows.flat().join('\x1f')
+          : comparableCell(old.text.includes('\n') ? old.text.slice(old.text.indexOf('\n') + 1) : old.text)
+        let bestScore = 0
+        for (const i of shared.keys()) {
+          const table = tables[i]
+          if (!table || input[i].kind !== old.kind) continue
+          // Table syntax and repeated headers cannot prove data survived the reparse.
+          shared.delete(i)
+          const candidate = ranges[i]
+          if (range && (!candidate || candidate[1] < range[0] || candidate[0] > range[1])) continue
+          if (typeof oldLocator.value === 'string' && /^block=\d+$/.test(oldLocator.value) && oldLocator.value !== input[i].locator.value)
+            continue
+          let matched = 0
+          for (const row of table.rows) {
+            if (row.some(Boolean) && rowKeys.has(row.join('\x1f'))) matched += 2
+            else if (row.some((cell) => cell.length >= 16 && body.includes(cell))) matched++
+          }
+          if (matched) {
+            provenTables.push(i)
+            if (matched > bestScore || (matched === bestScore && i < tableIndex)) {
+              tableIndex = i
+              bestScore = matched
+            }
+          }
+        }
+      }
       let index = -1,
         score = 0
       for (const [i, count] of shared) {
@@ -197,9 +275,18 @@ export function replaceSegments(sourceId: string, input: SegmentInput[]): number
           score = similarity
         }
       }
-      const best = index >= 0 ? next[index] : null
-      if (!best || score < 0.3) continue
+      let bestIndex = tableIndex >= 0 ? tableIndex : score >= 0.3 ? index : -1
+      if (bestIndex < 0 && range && old.kind.startsWith('ocr:') && singleOcrCharacter(normalizeQuery(old.text))) {
+        const samePage = (singleLines.get(old.kind + '\0' + normalizeQuery(old.text)) ?? []).filter((i) => {
+          const candidate = ranges[i]
+          return candidate && candidate[1] >= range[0] && candidate[0] <= range[1]
+        })
+        if (samePage.length === 1) bestIndex = samePage[0]
+      }
+      if (bestIndex < 0) continue
+      const best = next[bestIndex]
       const priors = aliasesTo.get(old.id) ?? []
+      if (provenTables.length) for (const owner of [old.id, ...priors]) tableTargets.set(owner, provenTables)
       for (const prior of priors) remap.set(prior, best.id)
       if (priors.length)
         tx.update(segmentAliases)
@@ -219,8 +306,15 @@ export function replaceSegments(sourceId: string, input: SegmentInput[]): number
         .from(annotations)
         .where(and(eq(annotations.targetType, 'source'), eq(annotations.targetId, sourceId)))
         .all()) {
-        const selector = JSON.parse(annotation.selector) as { ownerId?: string }
-        const id = selector.ownerId && remap.get(selector.ownerId)
+        const selector = JSON.parse(annotation.selector) as { ownerId?: string; quote?: string }
+        let id = selector.ownerId && remap.get(selector.ownerId)
+        const fragments = selector.ownerId && tableTargets.get(selector.ownerId)
+        if (fragments && selector.quote) {
+          const quote = comparableCell(selector.quote)
+          const exact = fragments.filter((i) => quote && tables[i]?.visible.includes(quote))
+          if (exact.length === 1) id = next[exact[0]].id
+          else if (!exact.some((i) => next[i].id === id)) continue
+        }
         if (id)
           tx.update(annotations)
             .set({ selector: JSON.stringify({ ...selector, ownerId: id }), updatedAt: now })
@@ -233,8 +327,12 @@ export function replaceSegments(sourceId: string, input: SegmentInput[]): number
         .where(inArray(sourceSegments.id, drop.slice(i, i + 500)))
         .run()
   })
-  emit('segments:changed', { sourceId })
-  emit('annotations:changed', { targetType: 'source', targetId: sourceId })
+  const notify = (): void => {
+    emit('segments:changed', { sourceId })
+    emit('annotations:changed', { targetType: 'source', targetId: sourceId })
+  }
+  if (afterCommit) afterCommit(notify)
+  else notify()
   return input.length
 }
 
@@ -283,4 +381,30 @@ export function updateSegmentText(id: string, text: string): Segment | null {
   })
   emit('segments:changed', { sourceId: row.sourceId })
   return listSegments(row.sourceId).find((s) => s.id === id) ?? null
+}
+
+// Local original-viewer navigation; this is not an AI evidence reader.
+const HEADING = /^(第[一二三四五六七八九十百零〇\d]+[章节部篇讲回]|chapter\s+\d+|part\s+[ivx\d]+|\d+(\.\d+){0,2}\s+\S)/i
+
+/** 章节目录：分段时识别出的标题，没有时按“第 X 章 / 1.2 标题”之类的短行猜测 */
+export function nativeSourceOutline(sourceId: string): { title: string; page: number | null; ordinal: number }[] {
+  const segs = listSegments(sourceId)
+  const structured = segs.filter((s, i) => s.heading && s.heading !== segs[i - 1]?.heading).slice(0, 120)
+  if (structured.length) return structured.map((s) => ({ title: s.heading!, page: nativePage(s), ordinal: s.ordinal }))
+  const marked = segs.filter((s) => s.kind === 'heading')
+  const pick = (marked.length >= 3 ? marked : segs.filter((s) => s.text.length <= 60 && HEADING.test(s.text.trim()))).slice(0, 120)
+  return pick.map((s) => ({
+    title: s.text
+      .trim()
+      .replace(/^#{1,6}\s+/, '')
+      .replace(/\s+/g, ' ')
+      .slice(0, 60),
+    page: nativePage(s),
+    ordinal: s.ordinal
+  }))
+}
+
+function nativePage(s: Segment): number | null {
+  const m = /page=(\d+)/.exec(String(s.locator.value ?? ''))
+  return m ? Number(m[1]) : null
 }

@@ -146,13 +146,14 @@ export function skillCatalog(tier: ModelTier, zh: boolean): string | null {
 }
 
 /** 加载技能正文 + 附带文件清单 + 用户对该技能的偏好（记忆） */
-export function loadSkill(name: string, zh: boolean, opts: MemoryScope = {}): string {
+export type SkillLoadOptions = MemoryScope & { includePreferences?: boolean }
+export function loadSkill(name: string, zh: boolean, opts: SkillLoadOptions = {}): string {
   const s = all().get(name)
   if (!s || s.metadata.kind === 'lens' || disabled().has(name)) throw new Error(`没有名为 ${name} 的可用技能`)
   const files = readdirSync(s.dir, { recursive: true })
     .map(String)
     .filter((f) => f !== 'SKILL.md' && !isSymlink(join(s.dir, f)) && statSync(join(s.dir, f)).isFile())
-  const prefs = skillPreferences(name, opts)
+  const prefs = opts.includePreferences === false ? [] : skillPreferences(name, opts)
   const content = [
     `# ${zh ? '技能' : 'Skill'}：${s.metadata.title || s.name}`,
     s.body,

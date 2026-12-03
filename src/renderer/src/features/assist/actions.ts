@@ -1,3 +1,5 @@
+import { stripCites } from '@shared/answer'
+export { stripCites } from '@shared/answer'
 import i18n from 'i18next'
 import { toast } from 'sonner'
 import type { Anchor } from '@shared/context'
@@ -51,7 +53,8 @@ export async function askInline(
   question?: string,
   image?: string,
   extra: Anchor[] = [],
-  validate?: () => Promise<unknown>
+  validate?: () => Promise<unknown>,
+  browserCaptureId?: string
 ): Promise<void> {
   const settings = await api.settings.get()
   if ((action === 'translate' || action === 'grammar') && anchor.parentType === 'source') {
@@ -77,6 +80,7 @@ export async function askInline(
       conversationId: null,
       question: '',
       ...(image ? { image } : {}),
+      ...(browserCaptureId ? { browserCaptureId } : {}),
       ...(extra.length ? { extra } : {})
     })
     toast.error(i18n.t('chat.needModel'), {
@@ -91,6 +95,7 @@ export async function askInline(
     conversationId: null,
     question: text,
     ...(image ? { image } : {}),
+    ...(browserCaptureId ? { browserCaptureId } : {}),
     ...(extra.length ? { extra } : {})
   })
   const key = useAssist.getState().card!.key
@@ -102,7 +107,6 @@ export async function askInline(
       providerId: p.id,
       model: settings.ai.chat.model,
       effort: effortFor(action, settings),
-      scope: { type: 'all' },
       skill: ACTION_SKILL[action],
       kind: 'inline',
       anchor,
@@ -110,7 +114,13 @@ export async function askInline(
       context:
         anchor.parentType === 'message'
           ? { targets: [anchor] }
-          : { targets: [anchor, ...extra].slice(0, 8), noteId: ws.noteId, sourceId: ws.sourceId, cursorRowId: ws.cursorRowId }
+          : {
+              targets: [anchor, ...extra].slice(0, 8),
+              noteId: ws.noteId,
+              sourceId: ws.sourceId,
+              cursorRowId: ws.cursorRowId,
+              ...(browserCaptureId ? { browserCaptureId } : {})
+            }
     })
     queryClient.setQueryData<ChatMessage[]>(['messages', conversation.id], [userMessage, assistant])
     if (useAssist.getState().card?.key === key) useAssist.getState().updateCard({ conversationId: conversation.id })
@@ -120,9 +130,6 @@ export async function askInline(
   }
 }
 
-/** 去掉引用编号，便于存入笔记或复制 */
-export const stripCites = (s: string): string => s.replace(/\[(\d{1,2})\]/g, '').replace(/[ \t]+\n/g, '\n')
-
 /** 「存入笔记」：存到工作区当前笔记；没有打开笔记时新建一篇并在资料旁打开 */
 export async function saveToNote(input: {
   cue: string
@@ -130,6 +137,7 @@ export async function saveToNote(input: {
   anchor: Anchor
   model: string | null
   conversationId?: string
+  messageId?: string
   browserEntries?: { id: string; text: string }[]
 }): Promise<boolean> {
   const app = useApp.getState()
@@ -138,6 +146,7 @@ export async function saveToNote(input: {
       ? await api.browser.captureSave(input.browserEntries, app.noteId)
       : await api.chat.saveAnswer({
           conversationId: input.conversationId,
+          messageId: input.messageId,
           noteId: app.noteId,
           sourceId: input.anchor.parentType === 'source' ? input.anchor.parentId : null,
           cue: input.cue,
@@ -192,7 +201,6 @@ export async function followUp(
       model: settings.ai.chat.model,
       effort: effortFor('ask', settings),
       uiEvent,
-      scope: { type: 'all' },
       context:
         anchor.parentType === 'message'
           ? { targets: [anchor] }

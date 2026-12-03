@@ -14,13 +14,18 @@ import { enqueue, registerJobKind, runInWorker } from '../jobs'
 import { checkedWebUrl, externalFetch } from '../externalFetch'
 import { audit } from '../agent/audit'
 import { getSettings } from '../settings'
+import { currentRepresentationVault } from '../ai/requestReader'
+import { captureWebMetadataDependencies, mergeEvidenceDependencies } from '../ai/evidenceDependencies'
+import { isSensitiveUrl } from '../../lib/browserPolicy'
+import { payloadHash } from '../../db/derivedPayloads'
+import { sealEventEvidence, type PlanEvidenceWrite } from './evidence'
 
-const inFlight = new Map<string, Promise<void>>()
+const inFlight = new Map<string, { db: ReturnType<typeof getDb>; promise: Promise<void> }>()
 const expansionKey = (id: string): string => `ics.expanded:${id}`
 export function feeds(): IcsFeed[] {
   return getDb().select().from(icsFeeds).where(isNull(icsFeeds.deletedAt)).all()
 }
-function replaceEvents(feedId: string, rows: IcsOccurrence[]): void {
+function replaceEvents(feedId: string, rows: IcsOccurrence[], evidence: PlanEvidenceWrite): void {
   const now = Date.now(),
     db = getDb()
   db.transaction((tx) => {
@@ -32,6 +37,15 @@ function replaceEvents(feedId: string, rows: IcsOccurrence[]): void {
         .values({ ...value, id: newId(), createdAt: now })
         .onConflictDoUpdate({ target: [planEvents.feedId, planEvents.uid, planEvents.startAt], set: value })
         .run()
+      const actual = tx
+        .select()
+        .from(planEvents)
+        .where(eq(planEvents.feedId, feedId))
+        .all()
+        .find((e) => e.uid === r.uid && e.startAt === r.startAt)!
+      // A fresh complete observed feed snapshot replaces the original fields;
+      // the stable event ID does not borrow a previous observation's receipt.
+      sealEventEvidence(actual.id, undefined, evidence)
     }
   })
 }
@@ -41,46 +55,97 @@ async function parse(body: string): Promise<IcsOccurrence[]> {
   return runInWorker<IcsOccurrence[]>('parseICS', { body, range }, undefined, AbortSignal.timeout(15000))
 }
 export function refresh(id: string): Promise<void> {
-  if (inFlight.has(id)) return inFlight.get(id)!
-  const db = getDb()
+  const opened = currentRepresentationVault(),
+    db = getDb(),
+    flightKey = opened.vaultId + ':' + id,
+    feed = db.select().from(icsFeeds).where(eq(icsFeeds.id, id)).get(),
+    prior = inFlight.get(flightKey)
+  if (prior?.db === db) return prior.promise
   const active = (): boolean => {
     try {
-      return getDb() === db
+      const current = getDb() === db && db.select().from(icsFeeds).where(eq(icsFeeds.id, id)).get()
+      return (
+        !!current &&
+        !!feed &&
+        current.deletedAt === null &&
+        current.enabled &&
+        current.url === feed.url &&
+        current.updatedAt === feed.updatedAt
+      )
     } catch {
       return false
     }
   }
   const promise = (async () => {
-    const feed = feeds().find((f) => f.id === id)
-    if (!feed || !feed.enabled || feed.url.startsWith('file:')) return
+    if (!feed || feed.deletedAt !== null || !feed.enabled || feed.url.startsWith('file:')) return
+    let stage = 'fetch'
     try {
-      const expandedAt = Number(db.select().from(meta).where(eq(meta.key, expansionKey(id))).get()?.value ?? 0),
+      const expandedAt = Number(
+          db
+            .select()
+            .from(meta)
+            .where(eq(meta.key, expansionKey(id)))
+            .get()?.value ?? 0
+        ),
         needsExpansion = expandedAt !== dayStart(),
         headers: Record<string, string> = {}
       // 304 没有正文，不能扩展新进入的重复日程；每日首次刷新强制取完整的有界快照。
       if (!needsExpansion && feed.etag) headers['If-None-Match'] = feed.etag
       if (!needsExpansion && feed.lastModified) headers['If-Modified-Since'] = feed.lastModified
-      const r = await externalFetch(feed.url, { headers, httpsOnly: true })
-      if (!active() || !feeds().some((f) => f.id === id && f.enabled)) return
+      const origins = new Set<string>()
+      let privateLocation = false
+      const r = await externalFetch(feed.url, {
+        headers,
+        httpsOnly: true,
+        validateUrl: (url) => {
+          if (!active()) throw new Error('Calendar input changed')
+          const parsed = new URL(url)
+          // Subscription tokens stay with their owner. Only actual observed
+          // origins and hashes enter provenance; private locations stay unknown.
+          privateLocation ||= !!parsed.search || isSensitiveUrl(url, getSettings().browser?.aiBlockedSites ?? [])
+          origins.add(parsed.origin)
+        }
+      })
+      if (!active()) return
+      let rows: IcsOccurrence[] | undefined
       if (r.status !== 304 || needsExpansion) {
         if (r.status !== 200) throw new Error('Calendar fetch failed')
-        const rows = await parse(r.text)
-        if (!active() || !feeds().some((f) => f.id === id && f.enabled)) return
-        db.transaction(() => {
-          replaceEvents(id, rows)
-          const key = expansionKey(id), value = String(dayStart())
-          db.insert(meta).values({ key, value }).onConflictDoUpdate({ target: meta.key, set: { value } }).run()
-        })
+        stage = 'parse'
+        rows = await parse(r.text)
+        if (!active()) return
       }
-      db.update(icsFeeds)
-        .set({
-          lastFetchedAt: Date.now(),
-          error: null,
-          etag: r.headers.get('etag') ?? feed.etag,
-          lastModified: r.headers.get('last-modified') ?? feed.lastModified
-        })
-        .where(eq(icsFeeds.id, id))
-        .run()
+      db.transaction(() => {
+        if (!active()) throw new Error('Calendar input changed')
+        if (rows) {
+          stage = 'provenance'
+          const graph = mergeEvidenceDependencies(
+            newId(),
+            privateLocation
+              ? [null]
+              : [...origins].map((url) =>
+                  captureWebMetadataDependencies(opened, newId(), url, {
+                    view: 'ics_observation',
+                    inputHash: payloadHash(feed.url),
+                    bodyHash: payloadHash(r.text)
+                  })
+                )
+          )
+          stage = 'publish'
+          replaceEvents(id, rows, { graph, feedInputHash: payloadHash(feed.url) })
+          const key = expansionKey(id),
+            value = String(dayStart())
+          db.insert(meta).values({ key, value }).onConflictDoUpdate({ target: meta.key, set: { value } }).run()
+        }
+        db.update(icsFeeds)
+          .set({
+            lastFetchedAt: Date.now(),
+            error: null,
+            etag: r.headers.get('etag') ?? feed.etag,
+            lastModified: r.headers.get('last-modified') ?? feed.lastModified
+          })
+          .where(eq(icsFeeds.id, id))
+          .run()
+      })
       audit({ caller: 'calendar', tool: 'plan.ics.refresh', level: 'write', summary: 'Refresh subscribed calendar', status: 'ok' })
     } catch {
       if (!active()) return
@@ -99,14 +164,17 @@ export function refresh(id: string): Promise<void> {
         tool: 'plan.ics.refresh',
         level: 'write',
         summary: 'Calendar refresh failed; retained prior events',
-        status: 'error'
+        status: 'error',
+        detail: JSON.stringify({ stage })
       })
       throw new Error('Calendar refresh failed')
     } finally {
       emit('plan:changed', {})
     }
-  })().finally(() => inFlight.delete(id))
-  inFlight.set(id, promise)
+  })().finally(() => {
+    if (inFlight.get(flightKey)?.promise === promise) inFlight.delete(flightKey)
+  })
+  inFlight.set(flightKey, { db, promise })
   return promise
 }
 export function save(input: z.input<typeof IcsSave>): IcsFeed {
@@ -170,7 +238,7 @@ export async function importFile(): Promise<IcsFeed | null> {
         lastFetchedAt: now
       })
       .run()
-    replaceEvents(id, rows)
+    replaceEvents(id, rows, { inputOrigin: 'user', feedInputHash: payloadHash(`file:${id}`) })
   })
   emit('plan:changed', {})
   return feeds().find((f) => f.id === id)!

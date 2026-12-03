@@ -6,6 +6,9 @@ import { actions, goalMilestones, goalPhases, goals, notes, planEvents, sources 
 import { newId } from '../../lib/ids'
 import { deviceId } from '../device'
 import { emit } from '../../events'
+import { sealPhaseEvidence } from './phaseEvidence'
+import { sealEventEvidence, sealMilestoneEvidence } from './evidence'
+import { sealActionEvidence } from '../actionEvidence'
 
 function direction(id: string): void {
   if (
@@ -89,11 +92,15 @@ export function phaseSave(input: z.input<typeof PhaseSave>): GoalPhase {
     updatedAt: now,
     updatedBy: deviceId()
   }
-  if (v.id) db.update(goalPhases).set(row).where(eq(goalPhases.id, id)).run()
-  else
-    db.insert(goalPhases)
-      .values({ ...row, id, createdAt: now })
-      .run()
+  db.transaction(() => {
+    const previous = v.id ? db.select().from(goalPhases).where(eq(goalPhases.id, id)).get() : undefined
+    if (v.id) db.update(goalPhases).set(row).where(eq(goalPhases.id, id)).run()
+    else
+      db.insert(goalPhases)
+        .values({ ...row, id, createdAt: now })
+        .run()
+    sealPhaseEvidence(id, previous)
+  })
   emit('plan:changed', {})
   return phases(v.goalId).find((p) => p.id === id)!
 }
@@ -101,10 +108,16 @@ export function phaseRemove(id: string): void {
   const db = getDb(),
     now = Date.now()
   db.transaction((tx) => {
+    const previousMilestones = tx.select().from(goalMilestones).where(eq(goalMilestones.phaseId, id)).all(),
+      previousActions = tx.select().from(actions).where(eq(actions.phaseId, id)).all(),
+      previousEvents = tx.select().from(planEvents).where(eq(planEvents.phaseId, id)).all()
     tx.update(goalPhases).set({ deletedAt: now, updatedAt: now, updatedBy: deviceId() }).where(eq(goalPhases.id, id)).run()
     tx.update(goalMilestones).set({ phaseId: null, updatedAt: now, updatedBy: deviceId() }).where(eq(goalMilestones.phaseId, id)).run()
     tx.update(actions).set({ phaseId: null, updatedAt: now, updatedBy: deviceId() }).where(eq(actions.phaseId, id)).run()
     tx.update(planEvents).set({ phaseId: null, updatedAt: now, updatedBy: deviceId() }).where(eq(planEvents.phaseId, id)).run()
+    previousMilestones.forEach((row) => sealMilestoneEvidence(row.id, row))
+    previousActions.forEach((row) => sealActionEvidence(row.id, {}, row))
+    previousEvents.forEach((row) => sealEventEvidence(row.id, row))
   })
   emit('plan:changed', {})
   emit('reflection:changed', {})
@@ -134,11 +147,15 @@ export function milestoneSave(input: z.input<typeof MilestoneSave>): GoalMilesto
   )
     throw new Error('Milestone not found')
   const row = { ...v, origin: 'user' as const, updatedAt: now, updatedBy: deviceId() }
-  if (v.id) db.update(goalMilestones).set(row).where(eq(goalMilestones.id, id)).run()
-  else
-    db.insert(goalMilestones)
-      .values({ ...row, id, createdAt: now })
-      .run()
+  db.transaction(() => {
+    const previous = v.id ? db.select().from(goalMilestones).where(eq(goalMilestones.id, id)).get() : undefined
+    if (v.id) db.update(goalMilestones).set(row).where(eq(goalMilestones.id, id)).run()
+    else
+      db.insert(goalMilestones)
+        .values({ ...row, id, createdAt: now })
+        .run()
+    sealMilestoneEvidence(id, previous, { inputOrigin: 'user' })
+  })
   emit('plan:changed', {})
   return { ...v, id }
 }

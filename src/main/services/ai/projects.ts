@@ -1,8 +1,9 @@
+import { chatStorage } from './chatStorage'
 import { and, desc, eq, isNull } from 'drizzle-orm'
 import { dialog, type BrowserWindow } from 'electron'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { getDb, getSqlite } from '../../db'
+import { getDb } from '../../db'
 import { profileDb } from '../../db/profile'
 import { assets, chatProjects, conversations, notes, projectSources, sources } from '../../db/schema'
 import { FORMATS } from '@shared/formats'
@@ -16,7 +17,7 @@ import { segmentTextStructured } from '../../lib/segment'
 import { addAttachments, archiveAttachments, pickAttachments, retainDetachedAttachment } from '../attachments'
 import { addUrl } from '../sources'
 import { replaceSegments } from '../segments'
-import { projectReadinessMany } from '../readiness'
+import { projectReadinessMany, retrySource } from '../readiness'
 import { requestIndex } from './indexer'
 import {
   ProjectCreateSchema,
@@ -96,14 +97,7 @@ export async function projectConversations(id: string): Promise<ChatProjectConve
     .map((c) => ({
       ...c,
       lastMessageAt: c.lastMessageAt ?? c.createdAt,
-      summary:
-        (
-          getSqlite()
-            .prepare("SELECT content FROM messages WHERE conversation_id=? AND role='user' ORDER BY created_at,rowid LIMIT 1")
-            .get(c.id) as { content: string } | undefined
-        )?.content
-          .replace(/\s+/g, ' ')
-          .slice(0, 180) ?? ''
+      summary: chatStorage().listMessages(c.id, { role: 'user', limit: 1 })[0]?.content.replace(/\s+/g, ' ').slice(0, 180) ?? ''
     }))
 }
 export async function removeProject(id: string, mode: 'recent' | 'delete'): Promise<void> {
@@ -200,8 +194,11 @@ export function reprocessProjectSource(id: string, sourceId: string): void {
     .innerJoin(assets, eq(assets.id, sources.assetId))
     .where(eq(sources.id, sourceId))
     .get()
-  if (!asset || !FORMATS[asset.ext]?.parser) throw new Error(tr('这份来源暂不支持重新读取', 'This source cannot be reprocessed'))
-  enqueueSegment(sourceId)
+  if (asset?.ext === 'srt' || asset?.ext === 'vtt') retrySource(sourceId)
+  else {
+    if (!asset || !FORMATS[asset.ext]?.parser) throw new Error(tr('这份来源暂不支持重新读取', 'This source cannot be reprocessed'))
+    enqueueSegment(sourceId)
+  }
   sourceChanges()
 }
 

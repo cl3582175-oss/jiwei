@@ -1,49 +1,57 @@
+import { chatStorage, messageContextIds } from './ai/chatStorage'
+import type Database from 'better-sqlite3'
+import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { and, eq, isNull, inArray } from 'drizzle-orm'
 import { getDb, getSqlite } from '../db'
 import { memoryProjectId } from './ai/memoryScope'
-import { sources, conversations, decisions, conversationAttachments as conversationAttachmentsTable } from '../db/schema'
+import { sources, decisions, conversationAttachments as conversationAttachmentsTable } from '../db/schema'
+import { canUseNote } from './notePrivacy'
 import { readerSourceAccessible } from './projectReader'
+import { historyEvidenceDependenciesReadable } from './ai/evidenceDependencies'
+import { evidenceRootReadable } from './dependencyPrivacy'
+import { directSourceAllowedIn } from './directEvidenceAccess'
 
-export interface ProjectSourceItem {
-  itemType: 'note' | 'source'
-  itemId: string
-  title: string
-  kind: string
-  private: boolean
-}
+import { readConversationProjectSourceRows, readConversationNoteIds, type ProjectSourceItem } from './projectSourceRead'
+export type { ProjectSourceItem } from './projectSourceRead'
+import { hasPrivateAttachmentHistoryIn, suppressesAttachmentMemory } from './attachmentHistoryRead'
+
+export const ATTACHMENT_DRAFT_OWNER_PREFIX = 'attachment-draft:'
 
 /** 只从当前有效的项目关系构造放行；调用者不能传任意 projectId 或 allow。 */
-export function conversationProjectSources(conversationId: string): ProjectSourceItem[] {
-  return getSqlite()
+export function conversationProjectSources(conversationId: string, connection?: Database.Database): ProjectSourceItem[] {
+  if (!chatStorage(connection).conversation(conversationId)) return []
+  return readConversationProjectSourceRows(connection ?? getSqlite(), conversationId).filter((item) =>
+    item.itemType === 'note'
+      ? canUseNote(item.itemId, conversationId, connection ?? getSqlite())
+      : canReadSource(item.itemId, conversationId, connection ?? getSqlite())
+  )
+}
+
+/** Existing stored note-attachment owner, shared with the legacy attachment UI.
+ * IDs are policy inputs only; callers still authorize the actual note. */
+export function conversationNoteIds(conversationId: string, connection?: Database.Database): string[] {
+  const db = connection ?? getSqlite()
+  return readConversationNoteIds(db, conversationId, chatStorage(db).conversation(conversationId))
+}
+
+export function isProjectSource(sourceId: string, conversationId: string | null, connection?: Database.Database): boolean {
+  if (!conversationId || !chatStorage(connection).conversation(conversationId)) return false
+  // Source-only relation query: note privacy may itself ask for this relation.
+  return !!(connection ?? getSqlite())
     .prepare(
-      `SELECT ps.item_type AS itemType,ps.item_id AS itemId,
-    CASE WHEN ps.item_type='note' THEN n.title ELSE s.title END AS title,
-    CASE WHEN ps.item_type='note' THEN 'note' ELSE s.kind END AS kind,
-    CASE WHEN ps.item_type='source' AND s.space='attachment' THEN 1 ELSE 0 END AS private
+      `SELECT 1
     FROM conversations c JOIN chat_projects p ON p.id=c.project_id AND p.deleted_at IS NULL
-    JOIN project_sources ps ON ps.project_id=p.id
-    LEFT JOIN sources s ON ps.item_type='source' AND s.id=ps.item_id
-    LEFT JOIN notes n ON ps.item_type='note' AND n.id=ps.item_id
-    WHERE c.id=? AND c.deleted_at IS NULL AND (
-      (ps.item_type='note' AND n.deleted_at IS NULL AND n.ai_excluded=0) OR
-      (ps.item_type='source' AND s.deleted_at IS NULL AND ((s.space='library' AND s.ai_excluded=0) OR (s.space='attachment' AND ps.origin<>'library')))
-    ) ORDER BY ps.created_at,ps.item_id`
+    JOIN project_sources ps ON ps.project_id=p.id AND ps.item_type='source'
+    JOIN sources s ON s.id=ps.item_id
+    WHERE c.id=? AND c.deleted_at IS NULL AND s.id=? AND s.deleted_at IS NULL
+      AND ((s.space='library' AND s.ai_excluded=0) OR (s.space='attachment' AND ps.origin<>'library'))`
     )
-    .all(conversationId)
-    .map((r) => ({ ...(r as Omit<ProjectSourceItem, 'private'> & { private: number }), private: !!(r as { private: number }).private }))
+    .get(conversationId, sourceId)
 }
 
-export function isProjectSource(sourceId: string, conversationId: string | null): boolean {
-  return !!conversationId && conversationProjectSources(conversationId).some((s) => s.itemType === 'source' && s.itemId === sourceId)
-}
-
-export function attachmentOwner(id: string): { incognito: boolean; title: string } | null {
-  const db = getDb(),
-    c = db
-      .select()
-      .from(conversations)
-      .where(and(eq(conversations.id, id), isNull(conversations.deletedAt)))
-      .get()
+export function attachmentOwner(id: string, connection?: Database.Database): { incognito: boolean; title: string } | null {
+  const db = connection ? drizzle(connection) : getDb(),
+    c = chatStorage(connection).conversation(id)
   if (c) return { incognito: c.incognito, title: c.title }
   const d = db
     .select()
@@ -54,10 +62,10 @@ export function attachmentOwner(id: string): { incognito: boolean; title: string
 }
 
 /** 资料归档或资料库引用不改变“本对话附件”的上下文上限。 */
-export function isConversationAttachment(sourceId: string, conversationId: string | null): boolean {
+export function isConversationAttachment(sourceId: string, conversationId: string | null, connection?: Database.Database): boolean {
   return (
     !!conversationId &&
-    !!getDb()
+    !!(connection ? drizzle(connection) : getDb())
       .select({ id: conversationAttachmentsTable.sourceId })
       .from(conversationAttachmentsTable)
       .where(
@@ -72,95 +80,93 @@ export function isConversationAttachment(sourceId: string, conversationId: strin
 }
 
 /** 有效所属对话或项目内的对话放行；归档后用户关闭 AI 权限时，旧关系不能绕过开关。 */
-export function canReadSource(sourceId: string, conversationId: string | null): boolean {
-  const s = getDb().select().from(sources).where(eq(sources.id, sourceId)).get()
-  if (!s || s.deletedAt !== null) return false
-  if (s.space === 'library') return !s.aiExcluded
-  if (isProjectSource(sourceId, conversationId)) return true
-  return (
-    !!conversationId &&
-    !!attachmentOwner(conversationId) &&
-    readerSourceAccessible(sourceId, conversationId) &&
-    !!getDb()
-      .select()
-      .from(conversationAttachmentsTable)
-      .where(
-        and(
-          eq(conversationAttachmentsTable.conversationId, conversationId),
-          eq(conversationAttachmentsTable.sourceId, sourceId),
-          isNull(conversationAttachmentsTable.removedAt)
+export function canReadSource(sourceId: string, conversationId: string | null, connection?: Database.Database): boolean {
+  return evidenceRootReadable('source', sourceId, conversationId, connection ?? getSqlite())
+}
+export function directSourceAllowed(sourceId: string, conversationId: string | null, connection?: Database.Database): boolean {
+  return directSourceAllowedIn(connection ?? getSqlite(), sourceId, () => {
+    if (isProjectSource(sourceId, conversationId, connection)) return true
+    return (
+      !!conversationId &&
+      !!attachmentOwner(conversationId, connection) &&
+      readerSourceAccessible(sourceId, conversationId, connection) &&
+      !!(connection ? drizzle(connection) : getDb())
+        .select()
+        .from(conversationAttachmentsTable)
+        .where(
+          and(
+            eq(conversationAttachmentsTable.conversationId, conversationId),
+            eq(conversationAttachmentsTable.sourceId, sourceId),
+            isNull(conversationAttachmentsTable.removedAt)
+          )
         )
-      )
-      .get()
-  )
+        .get()
+    )
+  })
 }
 
 /** 附件撤销后，不能从旧助手回答再次把原文带进请求。 */
-export function attachmentHistoryReadable(context: string | null, conversationId: string): boolean {
-  if (!context) return true
+export function attachmentHistoryReadable(
+  context: string | null,
+  conversationId: string,
+  connection?: Database.Database,
+  purpose?: 'explicit_local_save'
+): boolean {
   try {
-    const ids = (JSON.parse(context) as { attachmentSourceIds?: string[] }).attachmentSourceIds ?? []
-    return ids.every((id) => canReadSource(id, conversationId))
+    const metadata = JSON.parse(context ?? '{}') as { attachmentSourceIds?: unknown; attachmentNotes?: unknown },
+      sourceIds = metadata.attachmentSourceIds ?? [],
+      noteIds = metadata.attachmentNotes ?? []
+    return (
+      Array.isArray(sourceIds) &&
+      Array.isArray(noteIds) &&
+      historyEvidenceDependenciesReadable(context, conversationId, connection ?? getSqlite(), purpose === 'explicit_local_save') &&
+      sourceIds.every((id) => typeof id === 'string' && canReadSource(id, conversationId, connection)) &&
+      noteIds.every((id) => typeof id === 'string' && canUseNote(id, conversationId, connection ?? getSqlite()))
+    )
   } catch {
     return false
   }
 }
 
 /** Reply-derived inline chats keep their memory restriction even if the original attachment is later archived. */
-function inheritedMemoryRestriction(conversationId: string): boolean {
-  const row = getDb().select({ meta: conversations.meta }).from(conversations).where(eq(conversations.id, conversationId)).get()
-  try {
-    return !!row?.meta && JSON.parse(row.meta).suppressAttachmentMemory === true
-  } catch {
-    return true
-  }
+function inheritedMemoryRestriction(conversationId: string, connection?: Database.Database): boolean {
+  return suppressesAttachmentMemory(chatStorage(connection).conversation(conversationId)?.meta ?? null)
 }
 
 /** 仅删外部数据块不足以清掉模型复述；未归档附件参与过的对话不进入记忆整理。 */
-export function hasPrivateAttachmentHistory(conversationId: string): boolean {
+export function hasPrivateAttachmentHistory(conversationId: string, connection?: Database.Database): boolean {
+  const sql = connection ?? getSqlite()
+  return hasPrivateAttachmentHistoryIn(sql, conversationId, {
+    inheritedRestriction: () => inheritedMemoryRestriction(conversationId, connection),
+    projectSources: () => conversationProjectSources(conversationId, connection),
+    messageContextIds: (field) => messageContextIds(conversationId, field, sql)
+  })
+}
+
+export function hasAttachmentHistory(conversationId: string, connection?: Database.Database): boolean {
+  const sql = connection ?? getSqlite()
   return (
-    inheritedMemoryRestriction(conversationId) ||
-    conversationProjectSources(conversationId).some((s) => s.private) ||
-    !!getSqlite()
-      .prepare(
-        `SELECT 1 FROM conversation_attachments ca JOIN sources s ON s.id=ca.source_id WHERE ca.conversation_id=? AND s.space='attachment'
-    UNION ALL SELECT 1 FROM messages m JOIN json_each(CASE WHEN json_valid(m.context) THEN json_extract(m.context,'$.attachmentSourceIds') END) j LEFT JOIN sources s ON s.id=j.value WHERE m.conversation_id=? AND (s.id IS NULL OR s.space='attachment') LIMIT 1`
-      )
-      .get(conversationId, conversationId)
+    inheritedMemoryRestriction(conversationId, connection) ||
+    conversationProjectSources(conversationId, connection).some((s) => s.private) ||
+    !!sql.prepare('SELECT 1 FROM conversation_attachments WHERE conversation_id=? LIMIT 1').get(conversationId) ||
+    messageContextIds(conversationId, 'projectPrivateSourceIds', sql).length > 0 ||
+    messageContextIds(conversationId, 'attachmentSourceIds', sql).some(
+      (id) => !!sql.prepare('SELECT 1 FROM conversation_attachments WHERE source_id=? LIMIT 1').get(id)
+    )
   )
 }
 
-/** 附件材料始终不是个人记忆输入；归档允许知识检索，但不把文件事实当成用户档案。 */
-export function hasAttachmentHistory(conversationId: string): boolean {
-  return (
-    inheritedMemoryRestriction(conversationId) ||
-    conversationProjectSources(conversationId).some((s) => s.private) ||
-    !!getSqlite()
-      .prepare(
-        `SELECT 1 FROM conversation_attachments WHERE conversation_id=?
-    UNION ALL SELECT 1 FROM messages m JOIN json_each(CASE WHEN json_valid(m.context) THEN json_extract(m.context,'$.attachmentSourceIds') END) j WHERE m.conversation_id=? AND EXISTS (SELECT 1 FROM conversation_attachments ca WHERE ca.source_id=j.value)
-    UNION ALL SELECT 1 FROM messages m WHERE m.conversation_id=? AND json_valid(m.context) AND json_array_length(m.context,'$.projectPrivateSourceIds')>0 LIMIT 1`
-      )
-      .get(conversationId, conversationId, conversationId)
-  )
-}
-
-/**
- * 记忆整理与 memory_remember 的门槛。
- * 仅限项目的对话：本项目的私有来源本来就只在本项目内可读，由此学到的记忆也只留在本项目，所以不因项目来源停用；
- * 对话自己的附件（只属于这一个对话）、继承来的限制、其他项目或已移除的私有材料仍然停用。
- */
+/** Project memory can retain project-only inputs; personal and inherited inputs cannot. */
 export function memoryBlocked(conversationId: string): boolean {
+  if (chatStorage().privateSession(conversationId)) return true
   if (!memoryProjectId(conversationId)) return hasAttachmentHistory(conversationId)
   if (inheritedMemoryRestriction(conversationId)) return true
-  const sqlite = getSqlite()
+  const sql = getSqlite()
   if (
-    sqlite
-      .prepare(
-        `SELECT 1 FROM conversation_attachments WHERE conversation_id=?
-    UNION ALL SELECT 1 FROM messages m JOIN json_each(CASE WHEN json_valid(m.context) THEN json_extract(m.context,'$.attachmentSourceIds') END) j WHERE m.conversation_id=? AND EXISTS (SELECT 1 FROM conversation_attachments ca WHERE ca.source_id=j.value) LIMIT 1`
-      )
-      .get(conversationId, conversationId)
+    sql.prepare('SELECT 1 FROM conversation_attachments WHERE conversation_id=? LIMIT 1').get(conversationId) ||
+    messageContextIds(conversationId, 'attachmentSourceIds').some(
+      (id) => !!sql.prepare('SELECT 1 FROM conversation_attachments WHERE source_id=? LIMIT 1').get(id)
+    )
   )
     return true
   const own = new Set(
@@ -168,12 +174,7 @@ export function memoryBlocked(conversationId: string): boolean {
       .filter((s) => s.private)
       .map((s) => s.itemId)
   )
-  const used = sqlite
-    .prepare(
-      `SELECT j.value AS id FROM messages m JOIN json_each(CASE WHEN json_valid(m.context) THEN json_extract(m.context,'$.projectPrivateSourceIds') END) j WHERE m.conversation_id=?`
-    )
-    .all(conversationId) as { id: string }[]
-  return used.some((r) => !own.has(r.id))
+  return messageContextIds(conversationId, 'projectPrivateSourceIds').some((id) => !own.has(id))
 }
 
 /** 参谋备忘录可能复述原文；派生摘要不能成为洞察等其他AI入口的材料。 */
@@ -192,4 +193,32 @@ export function hasPrivateDecisionAttachments(decisionId: string): boolean {
   } catch {
     return true
   }
+}
+
+/** Code-owned local preview/import processing, distinct from AI evidence permission.
+ * Uses existing attachment/project lifetimes; never accepts a payload-supplied grant. */
+export function canProcessLocalSource(sourceId: string, connection: Database.Database): boolean {
+  const source = connection.prepare('SELECT space,deleted_at FROM sources WHERE id=?').get(sourceId) as
+    { space: string; deleted_at: number | null } | undefined
+  if (!source || source.deleted_at !== null) return false
+  if (source.space === 'library') return true
+  if (
+    connection
+      .prepare(
+        `SELECT 1 FROM project_sources ps JOIN chat_projects p ON p.id=ps.project_id
+    WHERE ps.item_type='source' AND ps.item_id=? AND ps.origin<>'library' AND p.deleted_at IS NULL`
+      )
+      .get(sourceId)
+  )
+    return true
+  const owners = connection
+    .prepare(
+      `SELECT ca.conversation_id AS id FROM conversation_attachments ca
+    WHERE ca.source_id=? AND ca.removed_at IS NULL AND (
+    EXISTS(SELECT 1 FROM conversations c WHERE c.id=ca.conversation_id AND c.deleted_at IS NULL) OR
+    EXISTS(SELECT 1 FROM decisions d WHERE d.id=ca.conversation_id AND d.deleted_at IS NULL) OR
+    ca.conversation_id LIKE 'incognito-draft:%' OR ca.conversation_id LIKE 'orphan:%' OR ca.conversation_id=?)`
+    )
+    .all(sourceId, ATTACHMENT_DRAFT_OWNER_PREFIX + sourceId) as { id: string }[]
+  return owners.some((owner) => readerSourceAccessible(sourceId, owner.id, connection))
 }

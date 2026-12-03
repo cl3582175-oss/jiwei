@@ -227,7 +227,7 @@ export async function startLensApp(options: { provider?: boolean; importProvider
   }
 }
 export async function seedTranscript(
-  env: LensApp,
+  env: Pick<LensApp, 'app' | 'page'>,
   kind: 'meeting' | 'lecture' | 'thought',
   opts: { scene?: Scene; local?: boolean; audio?: boolean; noteId?: string; seriesId?: string; title?: string } = {}
 ): Promise<{ sourceId: string; personIds: string[] }> {

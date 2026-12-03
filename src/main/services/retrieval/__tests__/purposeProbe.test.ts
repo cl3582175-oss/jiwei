@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openKnowledgeConnection } from '../../../db/knowledgeConnection'
+import { registerPayloadFunctions } from '../../../db/derivedPayloads'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
 import { getLoadablePath } from 'sqlite-vec'
@@ -10,10 +15,12 @@ import type { LanguageModelV4GenerateResult } from '@ai-sdk/provider'
 import type { DB } from '../../../db'
 import type { AiTask } from '@shared/tasks'
 import * as schema from '../../../db/schema'
+import { controlledContextProfile } from '../../ai/__tests__/contextBudgetFixture'
 
 type Entry = 'daily' | 'path' | 'remedy' | 'task'
 type Observation = { entry: Entry; purpose: string | undefined; caller: string | undefined }
 const probe = vi.hoisted(() => ({
+  dir: '',
   db: null as DB | null,
   sqlite: null as Database.Database | null,
   model: null as MockLanguageModelV4 | null,
@@ -30,23 +37,27 @@ const probe = vi.hoisted(() => ({
 }))
 
 // 只替代桌面与外部服务边界；gateway/externalFetch 仍发出真实的 loopback 请求。
-vi.mock('electron', () => ({
-  app: { isPackaged: false, getLocale: () => 'en' },
-  nativeTheme: {},
-  Notification: { isSupported: () => false },
-  net: {
-    fetch: async (url: string, options: RequestInit) => {
-      const { currentRun } = await import('../../agent/context')
-      const run = currentRun()
-      probe.atNetwork.push({ entry: probe.entry, purpose: run?.purpose, caller: run?.caller })
-      probe.requests.push(options)
-      if (new URL(url).hostname !== '127.0.0.1') throw new Error('Probe refuses non-loopback requests')
-      return fetch(url, options)
-    }
+vi.mock('electron', async () => {
+  const { requestFromFetch } = await import('../../../lib/__tests__/electronRequestFixture')
+  const transport = async (url: string, options: RequestInit) => {
+    const { currentRun } = await import('../../agent/context')
+    const run = currentRun()
+    probe.atNetwork.push({ entry: probe.entry, purpose: run?.purpose, caller: run?.caller })
+    probe.requests.push(options)
+    if (new URL(url).hostname !== '127.0.0.1') throw new Error('Probe refuses non-loopback requests')
+    return fetch(url, options)
   }
-}))
+  return {
+    app: { isPackaged: false, getLocale: () => 'en', getPath: () => probe.dir, getAppPath: () => process.cwd(), on() {}, once() {} },
+    ipcMain: { on() {}, handle() {} },
+    BrowserWindow: { getAllWindows: () => [] },
+    nativeTheme: {},
+    Notification: { isSupported: () => false },
+    net: { fetch: transport, request: requestFromFetch(transport) }
+  }
+})
 vi.mock('electron-log/main', () => ({ default: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }))
-vi.mock('../../../db', () => ({ getDb: () => probe.db, getSqlite: () => probe.sqlite }))
+vi.mock('../../../db', () => ({ getDb: () => probe.db, getSqlite: () => probe.sqlite, onDatabaseClosing: () => () => {} }))
 vi.mock('../../../events', () => ({ emit: vi.fn(), onMainEvent: () => () => {} }))
 vi.mock('../../../mainWindow', () => ({ getMainWindow: () => null }))
 vi.mock('../../device', () => ({ deviceId: () => 'purpose-probe' }))
@@ -57,13 +68,14 @@ vi.mock('../../mcp/secrets', () => ({
   openJson: () => 'synthetic-purpose-probe-token',
   sealJson: () => Buffer.from('synthetic-purpose-probe-marker')
 }))
-vi.mock('../../ai/model', () => ({ buildModel: () => ({ model: probe.model, providerOptions: {} }) }))
+vi.mock('../../ai/model', () => ({
+  buildModel: () => ({ model: probe.model, providerOptions: {}, contextProfile: controlledContextProfile('purpose-probe') })
+}))
 vi.mock('../../ai/providers', async (original) => ({
   ...(await original<Record<string, unknown>>()),
   getProviderRow: () => ({ modelCaps: '{}', models: '[]' })
 }))
 vi.mock('../../ai/embedding', () => ({ isReady: async () => false }))
-vi.mock('../../ai/retrieve', () => ({ retrieve: async () => [], similarTo: async () => [] }))
 vi.mock('../../memory', () => ({
   getMeta: (key: string) => probe.meta.get(key) ?? null,
   setMeta: (key: string, value: string) => probe.meta.set(key, value)
@@ -79,6 +91,20 @@ vi.mock('../../plan/phases', () => ({ phases: () => [] }))
 vi.mock('../../plan/schedule', () => ({ previewPathPhases: vi.fn() }))
 vi.mock('../../mistakesPrivacy', () => ({
   requireMistakeCloud: vi.fn(),
+  // This suite isolates the real gateway's purpose propagation. Actual
+  // immutable mistake/receipt ownership is covered by remedy dependency tests.
+  captureMistakeEvidence: () => ({
+    row: {
+      id: 'probe-mistake',
+      concepts: '["Controlled concept"]',
+      cause: 'understanding',
+      question: 'Controlled question',
+      causeReason: 'Purpose probe',
+      updatedAt: 1
+    },
+    graph: { artifactRef: '00000000-0000-7000-8000-000000000001', completeness: 'complete', dependencies: [] },
+    assertCurrent() {}
+  }),
   requireMistake: () => ({
     id: 'probe-mistake',
     concepts: '["Controlled concept"]',
@@ -88,18 +114,26 @@ vi.mock('../../mistakesPrivacy', () => ({
     updatedAt: 1
   })
 }))
-vi.mock('../../notes', () => ({
-  createNote: (input: unknown) => {
-    probe.notes.push(input)
-    return { id: 'probe-note' }
+vi.mock('../../notes', async (original) => {
+  const actual = await original<typeof import('../../notes')>()
+  return {
+    ...actual,
+    createNote: (...args: Parameters<typeof actual.createNote>) => {
+      probe.notes.push(args[0])
+      return actual.createNote(...args)
+    }
   }
-}))
-vi.mock('../../proposals', () => ({
-  createProposal: (input: unknown) => {
-    probe.proposals.push(input)
-    return { id: 'probe-proposal', noteId: 'probe-note' }
+})
+vi.mock('../../proposals', async (original) => {
+  const actual = await original<typeof import('../../proposals')>()
+  return {
+    ...actual,
+    createProposal: (...args: Parameters<typeof actual.createProposal>) => {
+      probe.proposals.push(args[0])
+      return actual.createProposal(...args)
+    }
   }
-}))
+})
 vi.mock('../../reflection', () => ({ createAction: vi.fn() }))
 vi.mock('../../inbox', () => ({ create: vi.fn() }))
 vi.mock('../../sources', () => ({ addUrl: vi.fn(), importContent: vi.fn() }))
@@ -110,7 +144,7 @@ vi.mock('../../discover/items', () => ({
   dailyDeliveries: () => [],
   scoreAllowed: () => true
 }))
-vi.mock('../../ai/tools', () => ({ buildTools: () => ({}) }))
+vi.mock('../../ai/tools', async (original) => ({ ...(await original<object>()), buildTools: () => ({}) }))
 vi.mock('../../ai/doTools', () => ({ BUILTIN_META: {}, buildDoTools: () => ({ tools: {}, meta: {} }), isProposalTool: () => false }))
 vi.mock('../../mcp/client', () => ({ assistantMcpTools: async () => ({ tools: {}, meta: {} }) }))
 vi.mock('../../mail/tools', () => ({ mailTools: () => ({ tools: {}, meta: {} }) }))
@@ -123,8 +157,10 @@ vi.mock('../../tasks/service', () => ({
 
 import { currentRun, withRun } from '../../agent/context'
 import { runDaily } from '../../discover/daily'
-import { path, remedy } from '../../discover/path'
+import { path, remedy, remedyWithStatus } from '../../discover/path'
 import { runTask } from '../../tasks/runner'
+import { sealTaskConfigurationEvidence } from '../../tasks/evidence'
+import { sealGoalEvidence } from '../../goalEvidence'
 import * as gateway from '../gateway'
 import { migrateSearchConnections } from '../backends/store'
 import { getSettings } from '../../settings'
@@ -148,11 +184,24 @@ const modelResult = (
 })
 
 beforeEach(async () => {
-  sqlite = new Database(':memory:')
+  probe.dir = mkdtempSync(join(tmpdir(), 'jiwei-purpose-'))
+  writeFileSync(
+    join(probe.dir, 'jiwei-config.json'),
+    JSON.stringify({ dataDir: probe.dir, vaults: [{ id: 'purpose-fixture', name: 'Fixture', path: probe.dir }] })
+  )
+  sqlite = openKnowledgeConnection(join(probe.dir, 'jiwei.db'))
   probe.sqlite = sqlite
   sqlite.loadExtension(getLoadablePath())
+  registerPayloadFunctions(sqlite)
   probe.db = drizzle(sqlite, { schema })
   migrate(probe.db, { migrationsFolder: 'resources/migrations' })
+  probe.db.transaction(() => {
+    probe
+      .db!.insert(schema.goals)
+      .values({ id: 'probe-goal', title: 'Controlled learning', description: 'Purpose probe', createdAt: 1, updatedAt: 1 })
+      .run()
+    sealGoalEvidence('probe-goal', probe.db!.select().from(schema.goals).get()!)
+  })
   probe.atSearch = []
   probe.atNetwork = []
   probe.modelPurposes = []
@@ -218,6 +267,7 @@ beforeEach(async () => {
       updatedBy: 'purpose-probe'
     })
     .run()
+  probe.db.transaction(() => sealTaskConfigurationEvidence(task.id))
   // 保留 AI SDK 的工具执行与 structured 的 withPurpose；模型替身仅提供受控返回。
   probe.model = new MockLanguageModelV4({
     doStream: async (opts) => {
@@ -309,6 +359,7 @@ afterEach(async () => {
   vi.unstubAllEnvs()
   await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())))
   sqlite.close()
+  rmSync(probe.dir, { recursive: true, force: true })
   probe.db = null
   probe.sqlite = null
 })
@@ -347,12 +398,19 @@ describe('P0 production search caller purposes', () => {
     expectPurpose('discover.path', 1, 'app')
   }, 20000)
 
-  it('mistake remedy reaches the same resources search under discover.remedy', async () => {
-    probe.entry = 'remedy'
-    expect(await remedy('probe-mistake')).toEqual([])
-    expect(probe.modelPurposes).toEqual(['discover.remedy'])
-    expectPurpose('discover.remedy', 1, 'app')
-  }, 20000)
+  it.each([
+    ['remedy', remedy, []],
+    ['remedyWithStatus', remedyWithStatus, { ids: [], searchNotice: null }]
+  ] as const)(
+    'mistake remedy reaches the same resources search under discover.remedy through %s',
+    async (_, run, expected) => {
+      probe.entry = 'remedy'
+      expect(await run('probe-mistake')).toEqual(expected)
+      expect(probe.modelPurposes).toEqual(['discover.remedy'])
+      expectPurpose('discover.remedy', 1, 'app')
+    },
+    20000
+  )
 
   it('task runner, task policy and guarded web_search execute under task', async () => {
     probe.entry = 'task'

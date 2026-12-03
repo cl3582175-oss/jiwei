@@ -43,7 +43,6 @@ export function MessageReadiness({ message }: { message: ChatMessage }) {
       await api.chat.send({
         conversationId: conversation.id,
         text: previous.content,
-        scope: conversation.scope,
         providerId: message.providerId,
         model: message.model,
         effort: message.effort ?? 'off'

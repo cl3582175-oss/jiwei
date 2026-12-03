@@ -63,3 +63,30 @@ it('projects model selection onto the chat contract instead of passing numeric m
   const result = await askInApp(page, { ...input, context: 1000000, contextSource: 'builtin', key: 'judge' } as typeof input)
   expect(result.message).toMatchObject({ id: 'original', status: 'done' })
 })
+
+it('allows a bounded long-corpus observation window without changing the chat send contract', async () => {
+  const poll = vi.spyOn(playwrightExpect, 'poll').mockImplementation(
+    (check) =>
+      ({
+        toBe: async () => {
+          expect(await check()).toBe(true)
+        }
+      }) as never
+  )
+  vi.stubGlobal('window', {
+    jiwei: {
+      chat: {
+        send: (value: unknown) => {
+          ChatSendSchema.parse(value)
+          expect(value).not.toHaveProperty('timeoutMs')
+          return { conversation: { id: 'conversation' }, assistantMessageId: 'original' }
+        },
+        messages: () => [{ id: 'original', status: 'done' }]
+      }
+    }
+  })
+  const page = { evaluate: async (fn: (value: unknown) => unknown, value: unknown) => fn(value) } as unknown as Page
+  await askInApp(page, input, undefined, 1_800_000)
+  expect(poll.mock.calls[0][1]).toMatchObject({ timeout: 1_800_000 })
+  await expect(askInApp({} as Page, input, undefined, 0)).rejects.toThrow('EVAL_WAIT_LIMIT_INVALID')
+})

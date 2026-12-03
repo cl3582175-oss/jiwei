@@ -9,15 +9,16 @@ test.skip(process.env.JIWEI_BACKUP_REAL !== '1', 'JIWEI_BACKUP_REAL=1 强制执�
 test.setTimeout(1800000)
 test.describe.configure({ mode: 'serial' })
 const folder = resolve(process.env.SHOTS_DIR ?? `.superpowers/sdd/2026-10-10-backup-and-safety/evidence/real-${Date.now()}`)
-const qfl = process.env.JIWEI_REAL_VIDEOS ?? ''
+const realVideos = process.env.JIWEI_REAL_VIDEOS
+const realPdf = process.env.JIWEI_REAL_PDF
+test.skip(!realVideos || !realPdf, 'Set JIWEI_REAL_VIDEOS and JIWEI_REAL_PDF to select the real backup corpus')
+const qfl = realVideos ? resolve(realVideos) : ''
 const videos = [
   join(qfl, 'QFL-VIDEO-043/05-审阅候选/QFL-VIDEO-043_审阅候选_v1.mp4'),
   join(qfl, 'QFL-VIDEO-041/05-审阅候选/QFL-VIDEO-041_审阅候选_v1.mp4'),
   join(qfl, 'QFL-VIDEO-045/05-审阅候选/QFL-VIDEO-045_审阅候选_v1.mp4')
 ]
-const pdf = resolve(
-  process.env.JIWEI_REAL_PDF ?? '.superpowers/sdd/2026-10-10-mistakes-and-reading/evidence/real/attention-is-all-you-need.pdf'
-)
+const pdf = realPdf ? resolve(realPdf) : ''
 const models = process.env.JIWEI_VOICE_MODELS_APPDATA
 let env: SafetyApp, code: string, original: { id: string; sourceId: string }, archive: string, restored: string
 function record(row: Record<string, unknown>): void {

@@ -1,3 +1,4 @@
+import { MediaReadingSurface } from './MediaReadingSurface'
 import { RecoveryCodeDialog } from '../recording/RecordingSecurity'
 import { TranscriptView } from '../recording/TranscriptView'
 import { LensPanel } from '../lenses/LensPanel'
@@ -400,11 +401,11 @@ export function MediaPane({ source }: { source: Source }) {
             <p className="shrink-0 px-5 py-4 text-xs text-muted">{t('recording.audioRemoved')}</p>
           ) : isVideo ? (
             <div className="flex max-h-[48%] shrink-0 items-center justify-center bg-black">
-              <video {...props} className="max-h-full w-full" data-testid="media" />
+              <MediaReadingSurface video {...props} className="max-h-full w-full" data-testid="media" />
             </div>
           ) : (
             <div className="shrink-0 px-5 pt-5">
-              <audio {...props} className="w-full" data-testid="media" />
+              <MediaReadingSurface video={false} {...props} className="w-full" data-testid="media" />
             </div>
           )}
 

@@ -1,5 +1,4 @@
 import * as Y from 'yjs'
-import { yDocToProsemirrorJSON } from '@tiptap/y-tiptap'
 import { and, asc, desc, eq, inArray, isNull, lt } from 'drizzle-orm'
 import log from 'electron-log/main'
 import { getDb } from '../db'
@@ -7,7 +6,8 @@ import { blocks, links, noteAssetBlocks, noteAssets, noteDocs, noteRevisions, no
 import { newId } from '../lib/ids'
 import { jsonToYState } from '../lib/yjson'
 import { retainAttachmentOrigins } from '../lib/attachmentOrigins'
-import { readNoteState as readState } from './noteState'
+import { retainEvidenceDependencyGraphs } from '../lib/evidenceDependencyState'
+import { decodeNoteState, readNoteState as readState } from './noteState'
 import { countWords, deriveDoc, diffBlocks, type EmbedsData } from '../lib/derive'
 import { syncCards } from './review'
 import { deviceId } from './device'
@@ -15,7 +15,7 @@ import { recordActivity } from './stats'
 import { emit } from '../events'
 import { queueNoteImages } from './noteImages'
 import { requestIndex } from './ai/indexer'
-import { DOC_FIELD, EMBEDS_FIELD, type DocJSON, type Revision, type RevisionInfo } from '@shared/types'
+import { DOC_FIELD, type DocJSON, type Revision, type RevisionInfo } from '@shared/types'
 
 // 笔记正文的持久化：
 //   写入：渲染进程推送 Yjs 增量 → 追加到 note_updates（崩溃安全）→ 定期压缩进 note_docs
@@ -50,9 +50,10 @@ export function initDoc(noteId: string): void {
 }
 
 /** 用文档 JSON 整体替换笔记正文（仅用于尚未在编辑器中打开的新笔记，如示例笔记、导入） */
-export function replaceDoc(noteId: string, doc: DocJSON, embeds?: EmbedsData): void {
+export function replaceDoc(noteId: string, doc: DocJSON, embeds?: EmbedsData, afterCommit?: (effect: () => void) => void): void {
   const db = getDb()
-  const state = retainAttachmentOrigins(readState(noteId), jsonToYState(doc, embeds))
+  const previous = readState(noteId),
+    state = retainEvidenceDependencyGraphs(previous, retainAttachmentOrigins(previous, jsonToYState(doc, embeds)))
   db.transaction((tx) => {
     tx.delete(noteUpdates).where(eq(noteUpdates.noteId, noteId)).run()
     tx.insert(noteDocs)
@@ -60,7 +61,7 @@ export function replaceDoc(noteId: string, doc: DocJSON, embeds?: EmbedsData): v
       .onConflictDoUpdate({ target: noteDocs.noteId, set: { state: Buffer.from(state), updatedAt: Date.now() } })
       .run()
   })
-  derive(noteId)
+  derive(noteId, afterCommit)
 }
 
 export function loadDoc(noteId: string): Uint8Array {
@@ -73,32 +74,31 @@ export function stateToJSON(state: Uint8Array): DocJSON {
 
 /** Yjs 状态 → 文档 JSON + 富内容块数据 */
 export function stateToContent(state: Uint8Array): { doc: DocJSON; embeds: EmbedsData } {
-  const ydoc = new Y.Doc()
-  Y.applyUpdate(ydoc, state)
-  const doc = yDocToProsemirrorJSON(ydoc, DOC_FIELD) as DocJSON
-  const embeds = ydoc.getMap(EMBEDS_FIELD).toJSON() as EmbedsData
-  ydoc.destroy()
-  return { doc, embeds }
+  return decodeNoteState(state)
 }
 
-export function pushUpdate(noteId: string, update: Uint8Array): void {
+export function pushUpdate(noteId: string, update: Uint8Array, afterCommit?: (effect: () => void) => void): void {
   const db = getDb()
   db.insert(noteUpdates)
     .values({ noteId, update: Buffer.from(update), createdAt: Date.now() })
     .run()
-  const t = timers.get(noteId)
-  if (t) clearTimeout(t)
-  timers.set(
-    noteId,
-    setTimeout(() => {
-      timers.delete(noteId)
-      try {
-        derive(noteId)
-      } catch (e) {
-        log.error('[docs] derive failed', noteId, e)
-      }
-    }, DERIVE_DELAY)
-  )
+  const schedule = () => {
+    const t = timers.get(noteId)
+    if (t) clearTimeout(t)
+    timers.set(
+      noteId,
+      setTimeout(() => {
+        timers.delete(noteId)
+        try {
+          derive(noteId)
+        } catch (e) {
+          log.error('[docs] derive failed', noteId, e)
+        }
+      }, DERIVE_DELAY)
+    )
+  }
+  if (afterCommit) afterCommit(schedule)
+  else schedule()
 }
 
 /**
@@ -174,7 +174,7 @@ function compact(noteId: string, state: Uint8Array): void {
   })
 }
 
-export function derive(noteId: string): void {
+export function derive(noteId: string, afterCommit?: (effect: () => void) => void): void {
   const db = getDb()
   const note = db.select().from(notes).where(eq(notes.id, noteId)).get()
   if (!note) return
@@ -287,11 +287,16 @@ export function derive(noteId: string): void {
     if (delta > 0) recordActivity('words', delta)
     maybeAutoRevision(noteId, state, note.title, countWords(d.plainText))
   }
-  emit('notes:changed', { ids: [noteId] })
-  requestIndex()
-  queueNoteImages()
+  const notify = () => {
+    emit('notes:changed', { ids: [noteId] })
+    requestIndex()
+    queueNoteImages()
+  }
+  if (afterCommit) afterCommit(notify)
+  else notify()
   // 线索行 ↔ 复习卡片
-  if (diff.inserted.length || diff.changed.length || diff.revived.length || diff.moved.length || diff.removedIds.length) syncCards(noteId)
+  if (diff.inserted.length || diff.changed.length || diff.revived.length || diff.moved.length || diff.removedIds.length)
+    syncCards(noteId, afterCommit)
 }
 
 function maybeAutoRevision(noteId: string, state: Uint8Array, title: string, wordCount: number): void {

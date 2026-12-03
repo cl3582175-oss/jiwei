@@ -1,11 +1,11 @@
-import { GoalListInput, readGoalMetadata } from './goalReadData'
+import { GoalListInput, readGoalMetadata, readGoalSummaries } from './goalReadData'
 import { ActionListInput, readActions, MistakeListInput, readMistakes } from './readData'
 import { tool, type ToolSet } from 'ai'
 import { z } from 'zod'
 import { InboxCreateSchema } from '@shared/inbox'
 import type { DocNode } from '@shared/types'
-import { createAction, listActions, updateAction } from '../reflection'
-import { goalProgress, listGoals, saveGoal } from '../progress'
+import { createAction, updateAction } from '../reflection'
+import { saveGoal } from '../progress'
 import * as inbox from '../inbox'
 import { createNote, getNote } from '../notes'
 import { replaceDoc } from '../docs'
@@ -19,6 +19,13 @@ import * as plan from '../plan/calendar'
 import { mailTools } from '../mail/tools'
 import { getDb } from '../../db'
 import { protectNoteAttachments } from '../attachmentDerived'
+import { createNoteFromReadSession, type RequestReadSession } from './requestReadSession'
+import type { EvidenceDependencyGraph } from '@shared/ragCore'
+import { captureActionEvidence, type ActionEvidenceInput } from '../actionEvidence'
+import { newId } from '../../lib/ids'
+import { mergeEvidenceDependencies } from './evidenceDependencies'
+import type { MistakeEvidenceInput } from '../mistakesPrivacy'
+import { createPlanInputScope } from '../plan/inputs'
 
 // 助手“办事”（v0.7）：跨模块的读与写。写入工具执行前在对话中弹出确认卡片（wrap.ts），
 // 卡片上的文字由 describe 生成，写清楚要做什么，而不是工具名和参数。
@@ -60,7 +67,21 @@ const SUBJECT_ZH: Record<string, string> = { math: '数学', physics: '物理', 
 
 export function buildDoTools(
   zh: boolean,
-  privacy?: { sourceIds: string[]; privateAttachments: boolean; notesOnly?: boolean }
+  privacy?: {
+    sourceIds: string[]
+    privateAttachments: boolean
+    notesOnly?: boolean
+    readSession?: RequestReadSession
+    evidenceDependencies?: () => EvidenceDependencyGraph
+    conversationId?: string | null
+    onActionEvidence?(input: ActionEvidenceInput): void
+    retainActionEvidence?(input: ActionEvidenceInput): ActionEvidenceInput
+    onMistakeEvidence?(input: MistakeEvidenceInput): void
+    onPlanEvidence?(input: { graph: EvidenceDependencyGraph; assertCurrent(): void }): void
+    onExternalInput?(input: { graph: EvidenceDependencyGraph; assertCurrent(): void }): void
+    assertContextCurrent?(): void
+    onActionCompleted?(id: string): void
+  }
 ): { tools: ToolSet; meta: Record<string, ToolMeta> } {
   const tools: ToolSet = {
     task_create: tool({
@@ -69,7 +90,7 @@ export function buildDoTools(
         : 'Create an AI task after confirming its trigger, instruction, tools and outputs.',
       inputSchema: TaskSave.omit({ id: true }),
       execute: async (input) => {
-        const task = await saveTask(input)
+        const task = await saveTask(input, privacy?.evidenceDependencies?.() ?? mergeEvidenceDependencies(newId(), [null]))
         return zh ? `已创建 AI 任务（${task.id}）。` : `AI task created (${task.id}).`
       }
     }),
@@ -78,13 +99,29 @@ export function buildDoTools(
         ? '查询某段时间的日程与复习负荷；可指定方向。排计划需到方向详情的排计划按钮预览。'
         : 'Read calendar and review load for a time range, optionally for a direction. Scheduling requires the preview in Directions.',
       inputSchema: EventRange.extend({ goalId: z.string().optional() }),
-      execute: async ({ startAt, endAt, goalId }) =>
-        JSON.stringify({
-          goalId,
-          guidance: zh ? '在方向详情点“排计划”，预览后确认写入。' : 'Open the direction and choose Schedule a plan; confirm the preview.',
-          events: plan.events({ startAt, endAt }).filter((e) => !goalId || e.goalId === goalId),
-          forecast: plan.forecast(Math.min(366, Math.max(1, Math.ceil((endAt - Date.now()) / 86400000))))
-        })
+      execute: async ({ startAt, endAt, goalId }) => {
+        const scope = createPlanInputScope(),
+          events = plan
+            .events({ startAt, endAt })
+            .filter((event) => !goalId || event.goalId === goalId)
+            .flatMap((event) => {
+              const admitted = scope.event(event, (action) => {
+                if (privacy?.retainActionEvidence) return privacy.retainActionEvidence(action)
+                privacy?.onActionEvidence?.(action)
+                return action
+              })
+              return admitted ? [admitted] : []
+            })
+        const value = {
+            goalId,
+            guidance: zh ? '在方向详情点“排计划”，预览后确认写入。' : 'Open the direction and choose Schedule a plan; confirm the preview.',
+            events,
+            forecast: scope.forecast(Math.min(366, Math.max(1, Math.ceil((endAt - Date.now()) / 86400000))), Date.now())
+          },
+          captured = scope.finish(value)
+        privacy?.onPlanEvidence?.(captured)
+        return JSON.stringify({ ...value, omittedInputs: captured.omittedInputs, omittedActionInputs: captured.omittedInputs })
+      }
     }),
     plan_event_create: tool({
       description: zh ? '用户确认后在日历上新建日程。' : 'Create a calendar event after the user confirms.',
@@ -96,7 +133,11 @@ export function buildDoTools(
         goalId: z.string().nullable().optional()
       }),
       execute: async (input) => {
-        const e = plan.eventSave(input)
+        privacy?.assertContextCurrent?.()
+        const e = plan.eventSave(input, {
+          inputOrigin: 'ai',
+          graph: privacy?.evidenceDependencies?.() ?? mergeEvidenceDependencies(newId(), [null])
+        })
         return zh ? `已创建日程（${e.id}）。` : `Event created (${e.id}).`
       }
     }),
@@ -106,9 +147,14 @@ export function buildDoTools(
         : 'List actions (default open); optional status/goalId/dateRange/dateField createdAt/doneAt/dueAt (epoch ms, exclusive endAt). includeMetadata returns completion, owner, note links. limit/offset pagination.',
       inputSchema: ActionListInput,
       execute: async (input) => {
-        const result = readActions(input)
+        const result = readActions(input, { conversationId: privacy?.conversationId, onEvidence: privacy?.onActionEvidence })
         if (input.includeMetadata) return JSON.stringify({ ...result, missingHistory: ['reply history', 'past ownership snapshots'] })
         const list = result.items
+        if (!list.length)
+          if (result.omittedInputs)
+            return zh
+              ? '部分行动项的来源不可确认或权限受限，已省略；当前没有可用的匹配行动项。'
+              : 'Some action inputs have unavailable provenance or permissions and were omitted; no admitted actions match.'
         if (!list.length)
           return input.status === 'open'
             ? zh
@@ -117,10 +163,17 @@ export function buildDoTools(
             : zh
               ? '没有符合条件的行动项。'
               : 'No matching actions.'
-        return list
+        const text = list
           .slice(0, 50)
           .map((a) => `${a.id} · ${a.title}${a.dueAt ? ` · ${zh ? '截止' : 'due'} ${localDate(new Date(a.dueAt))}` : ''}`)
           .join('\n')
+        return result.omittedInputs
+          ? text +
+              '\n' +
+              (zh
+                ? '部分行动项的来源不可确认或权限受限，已省略。'
+                : 'Some action inputs have unavailable provenance or permissions and were omitted.')
+          : text
       }
     }),
     goals_list: tool({
@@ -129,18 +182,22 @@ export function buildDoTools(
         : 'List goals with mastery and days left. includeMetadata:true adds stored phases/milestones/current progress; no past goal snapshots. Dates alone are plans. limit/offset pagination; nested coverage and next provide continuation arguments for this same tool.',
       inputSchema: GoalListInput,
       execute: async (input) => {
-        if (input.includeMetadata) return JSON.stringify(readGoalMetadata(input))
-        const goals = listGoals().filter((g) => g.status === 'active')
-        if (!goals.length) return zh ? '还没有进行中的方向。' : 'No active goals.'
-        return goals
-          .map((g) => {
-            const p = goalProgress(g.id)
+        const privacyScope = { onEvidence: privacy?.onPlanEvidence }
+        if (input.includeMetadata) return JSON.stringify(readGoalMetadata(input, privacyScope))
+        const result = readGoalSummaries(privacyScope),
+          omitted = zh
+            ? '部分方向或进度输入的来源不可确认或权限受限，已省略；统计仅覆盖可用输入。'
+            : 'Some goal or progress inputs have unavailable provenance or permissions and were omitted; statistics cover admitted inputs only.'
+        if (!result.items.length) return result.omittedInputs ? omitted : zh ? '还没有进行中的方向。' : 'No active goals.'
+        const text = result.items
+          .map(({ goal: g, progress: p }) => {
             const pct = p.cards ? Math.round(p.mastered * 100) : null
             return zh
               ? `${g.id} · ${g.title}${g.targetAt ? ` · 截止 ${localDate(new Date(g.targetAt))}（还剩 ${p.daysLeft ?? '?'} 天）` : ''} · 笔记 ${p.notes} 篇 · ${pct === null ? '还没有复习卡片' : `掌握 ${pct}%`}`
               : `${g.id} · ${g.title}${g.targetAt ? ` · due ${localDate(new Date(g.targetAt))} (${p.daysLeft ?? '?'} days left)` : ''} · ${p.notes} notes · ${pct === null ? 'no cards' : `${pct}% mastered`}`
           })
           .join('\n')
+        return result.omittedInputs ? text + '\n' + omitted : text
       }
     }),
     mistakes_list: tool({
@@ -149,15 +206,19 @@ export function buildDoTools(
         : 'List mistakes (subject, concepts, cause, question, answer). Filter by subject/concept/days/dateRange (epoch ms, exclusive endAt). includeMetadata returns IDs, note links and current FSRS mastery projection; mastery mastered/unmastered/unknown. questionLimit up to 12000; limit/offset pagination.',
       inputSchema: MistakeListInput,
       execute: async (input) => {
-        const result = readMistakes(input)
+        const result = readMistakes(input, { onEvidence: privacy?.onMistakeEvidence })
         if (input.includeMetadata) return JSON.stringify(result)
-        if (!result.items.length) return zh ? '没有符合条件的错题。' : 'No matching mistakes.'
-        return result.items
+        const omitted = zh
+          ? '部分错题的来源不可确认或权限受限，已省略。'
+          : 'Some mistake inputs have unavailable provenance or permissions and were omitted.'
+        if (!result.items.length) return result.omittedInputs ? omitted : zh ? '没有符合条件的错题。' : 'No matching mistakes.'
+        const text = result.items
           .map((m, i) => {
             const head = `${i + 1}. [${zh ? (SUBJECT_ZH[m.subject] ?? m.subject) : m.subject}] ${m.concepts.join('、') || '—'} · ${localDate(new Date(m.createdAt))}`
             return `${head}\n${zh ? '题目' : 'Q'}：${m.question}${m.questionTruncated ? `… [truncated; mistakes_list includeMetadata, questionLimit:12000; id:${m.id}]` : ''}\n${zh ? '正确答案' : 'Answer'}：${m.correctAnswer || '—'}${m.causeReason ? `\n${zh ? '错因' : 'Cause'}：${m.causeReason}` : ''}`
           })
           .join('\n\n')
+        return result.omittedInputs ? text + '\n' + omitted : text
       }
     }),
     action_create: tool({
@@ -166,7 +227,10 @@ export function buildDoTools(
         : 'Create an action item, optionally with a due date. Created after the user confirms.',
       inputSchema: z.object({ title: z.string().min(1).max(200), due: DateStr.optional() }),
       execute: async ({ title, due }) => {
-        const a = createAction(title.trim(), due ? atNoon(due) : null)
+        const a = createAction(title.trim(), due ? atNoon(due) : null, null, {
+          inputOrigin: 'ai',
+          evidenceDependencies: privacy?.evidenceDependencies?.()
+        })
         return zh ? `已创建行动项（${a.id}）。` : `Action created (${a.id}).`
       }
     }),
@@ -174,7 +238,17 @@ export function buildDoTools(
       description: zh ? '把一个行动项标记为完成（先用 actions_list 找到 ID）。' : 'Mark an action as done (find its ID with actions_list).',
       inputSchema: z.object({ actionId: z.string().max(64) }),
       execute: async ({ actionId }) => {
-        updateAction(actionId, { status: 'done' })
+        const effects: (() => void)[] = []
+        getDb().transaction(() => {
+          privacy?.assertContextCurrent?.()
+          const captured = captureActionEvidence(actionId, privacy?.conversationId ?? null)
+          if (!captured) throw new Error('ACTION_INPUT_UNAVAILABLE')
+          privacy?.onActionEvidence?.(captured)
+          captured.assertCurrent()
+          updateAction(actionId, { status: 'done' }, (effect) => effects.push(effect))
+        })
+        effects.forEach((effect) => effect())
+        privacy?.onActionCompleted?.(actionId)
         return zh ? '已标记完成。' : 'Marked done.'
       }
     }),
@@ -184,7 +258,10 @@ export function buildDoTools(
         : 'Create a learning goal with an optional deadline.',
       inputSchema: z.object({ title: z.string().min(1).max(200), due: DateStr.optional(), description: z.string().max(1000).optional() }),
       execute: async ({ title, due, description }) => {
-        const g = saveGoal({ title: title.trim(), targetAt: due ? atNoon(due) : null, description: description ?? null })
+        const g = saveGoal(
+          { title: title.trim(), targetAt: due ? atNoon(due) : null, description: description ?? null },
+          privacy?.evidenceDependencies?.() ?? mergeEvidenceDependencies(newId(), [null])
+        )
         return zh ? `已创建方向（${g.id}）。` : `Goal created (${g.id}).`
       }
     }),
@@ -192,7 +269,10 @@ export function buildDoTools(
       description: zh ? '把一段文字放进收件箱，稍后整理进笔记。' : 'Put a piece of text into the inbox for later sorting.',
       inputSchema: z.object({ text: z.string().min(1).max(4000) }),
       execute: async ({ text }) => {
-        const item = inbox.create(InboxCreateSchema.parse({ kind: 'text', text, origin: { app: zh ? '积微助手' : 'Jiwei Assistant' } }))
+        const item = inbox.create(InboxCreateSchema.parse({ kind: 'text', text, origin: { app: zh ? '积微助手' : 'Jiwei Assistant' } }), {
+          inputOrigin: 'ai',
+          evidenceDependencies: privacy?.evidenceDependencies?.()
+        })
         return zh ? `已放进收件箱（${item.id}）。` : `Added to inbox (${item.id}).`
       }
     }),
@@ -209,11 +289,6 @@ export function buildDoTools(
         summary: z.string().max(4000).optional()
       }),
       execute: async ({ title, rows, summary }) => {
-        const note = getDb().transaction(() => {
-          const note = createNote({ title: bare(title) })
-          if (privacy?.sourceIds.length) protectNoteAttachments(note.id, privacy.sourceIds)
-          return note
-        })
         const para: DocNode = { type: 'paragraph' }
         const md = (x: string): DocNode[] => markdownToNodes(unescapeNewlines(x))
         const content: DocNode[] = rows.map((r) => ({
@@ -224,13 +299,26 @@ export function buildDoTools(
           ]
         }))
         content.push({ type: 'cornellSummary', content: summary?.trim() ? md(summary) : [para] })
-        replaceDoc(note.id, { type: 'doc', content })
+        const doc = { type: 'doc', content }
+        const note = privacy?.readSession
+          ? await createNoteFromReadSession(privacy.readSession, {
+              title: bare(title),
+              doc,
+              sourceIds: privacy.sourceIds,
+              evidenceDependencies: privacy.evidenceDependencies?.()
+            })
+          : getDb().transaction(() => {
+              const created = createNote({ title: bare(title) })
+              if (privacy?.sourceIds.length) protectNoteAttachments(created.id, privacy.sourceIds)
+              replaceDoc(created.id, doc)
+              return created
+            })
         return zh ? `已新建笔记《${getNote(note.id)?.title ?? title}》（${note.id}）。` : `Note created (${note.id}).`
       }
     })
   }
 
-  const mail = mailTools(zh)
+  const mail = mailTools(zh, privacy?.onExternalInput)
   Object.assign(tools, mail.tools)
   const meta: Record<string, ToolMeta> = {
     ...mail.meta,
@@ -267,7 +355,9 @@ export function buildDoTools(
       level: 'write',
       confirm: true,
       describe: (i) => {
-        const a = listActions('open').find((x) => x.id === i.actionId)
+        const captured = captureActionEvidence(String(i.actionId ?? ''), privacy?.conversationId ?? null)
+        if (captured) privacy?.onActionEvidence?.(captured)
+        const a = captured?.value
         return {
           title: zh ? `把行动项「${cut(a?.title ?? String(i.actionId ?? ''), 60)}」标记为完成` : `Mark “${cut(a?.title ?? '', 60)}” done`
         }
@@ -326,12 +416,18 @@ export function buildDoTools(
 
 /** 现有内置工具的级别：改笔记与记住偏好本身是提案，网页内容不可信 */
 export const BUILTIN_META: Record<string, ToolMeta> = {
+  knowledge_search: { level: 'read', untrusted: true, preserveDataResult: true },
+  source_read: { level: 'read', untrusted: true, preserveDataResult: true },
+  note_read: { level: 'read', untrusted: true, preserveDataResult: true },
   note_find: { level: 'read', untrusted: true },
   note_image_view: { level: 'read', untrusted: true },
+  today_overview: { level: 'read', untrusted: true, preserveDataResult: true },
+  memory_search: { level: 'read', untrusted: true, preserveDataResult: true },
   memory_remember: { level: 'write', proposal: true },
   browser_read_page: { level: 'read', untrusted: true },
   browser_find: { level: 'read', untrusted: true },
   browser_links: { level: 'read', untrusted: true },
+  browser_tabs: { level: 'read', untrusted: true, preserveDataResult: true },
   browser_open: { level: 'read' }
 }
 export const isProposalTool = (name: string): boolean =>

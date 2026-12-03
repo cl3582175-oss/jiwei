@@ -20,7 +20,13 @@ export default defineConfig({
     resolve: { alias: shared },
     build: {
       rollupOptions: {
-        input: { index: resolve('src/main/index.ts'), worker: resolve('src/worker/index.ts') }
+        input: {
+          index: resolve('src/main/index.ts'),
+          worker: resolve('src/worker/index.ts'),
+          backupStorage: resolve('src/worker/backupStorage.ts'),
+          healthReader: resolve('src/worker/healthReader.ts'),
+          documentNative: resolve('src/worker/documentNative.ts')
+        }
       }
     }
   },

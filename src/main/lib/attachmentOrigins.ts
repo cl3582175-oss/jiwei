@@ -1,14 +1,18 @@
 import * as Y from 'yjs'
 
 const FIELD = 'attachmentSourceIds'
+export function attachmentOriginsIn(doc: Y.Doc): string[] {
+  return doc
+    .getArray<string>(FIELD)
+    .toArray()
+    .filter((id) => typeof id === 'string')
+}
+
 export function attachmentOrigins(state: Uint8Array): string[] {
   const doc = new Y.Doc()
   try {
     Y.applyUpdate(doc, state)
-    return doc
-      .getArray<string>(FIELD)
-      .toArray()
-      .filter((id) => typeof id === 'string')
+    return attachmentOriginsIn(doc)
   } finally {
     doc.destroy()
   }

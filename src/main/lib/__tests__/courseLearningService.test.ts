@@ -17,14 +17,16 @@ const state = vi.hoisted(() => ({
     video: { currentTime: number } | null
   } | null,
   sensitive: false,
-  sequence: 0,
   structured: vi.fn<(input: { prompt: string; schema: { parse: (value: unknown) => unknown } }) => Promise<unknown>>(),
   proposal: vi.fn<(input: ProposalInput) => { id: string }>(),
-  createNote: vi.fn<() => { id: string }>(),
+  createNote: vi.fn<(input?: { title?: string }) => { id: string }>(),
   courseSource: vi.fn<() => Promise<string>>()
 }))
 
-vi.mock('../../db', () => ({ getDb: () => ({ select: () => ({ from: () => ({ where: () => ({ get: () => state.source }) }) }) }) }))
+vi.mock('../../db', () => ({
+  getSqlite: () => null,
+  getDb: () => ({ select: () => ({ from: () => ({ where: () => ({ get: () => state.source }) }) }) })
+}))
 vi.mock('../../services/segments', () => ({ listSegments: () => state.segments }))
 vi.mock('../../services/notes', () => ({ getNote: () => state.note, createNote: state.createNote }))
 vi.mock('../../services/docs', () => ({ loadDoc: () => new Uint8Array(), stateToJSON: () => state.doc }))
@@ -35,7 +37,33 @@ vi.mock('../../services/settings', () => ({
 vi.mock('../../services/ai/structured', () => ({ structured: state.structured, quickModel: (_provider: string, model: string) => model }))
 vi.mock('../../services/browser/course', () => ({ courseSource: state.courseSource }))
 vi.mock('../../services/browser/manager', () => ({ getTab: () => state.tab, isSensitive: () => state.sensitive }))
-vi.mock('../ids', () => ({ newId: () => `question-${++state.sequence}` }))
+vi.mock('../../services/attachmentsAccess', () => ({
+  canReadSource: () => true,
+  hasPrivateAttachmentHistory: () => {
+    throw new Error('UNEXPECTED_FEEDBACK_PRIVATE_HISTORY_IN_COURSE_HOST')
+  }
+}))
+vi.mock('../../services/notePrivacy', () => ({ canUseNote: () => true }))
+// These legacy cases isolate time/media and verbatim-note behavior. The real
+// SQLite authorization, receipt and transaction boundaries are exercised by
+// services/__tests__/courseDependencies.test.ts, without these UI substitutes.
+vi.mock('../../services/browser/courseEvidence', async (original) => {
+  const actual = await original<typeof import('../../services/browser/courseEvidence')>(),
+    { newId } = await import('../ids')
+  return {
+    ...actual,
+    captureCourseEvidence: () => ({
+      assertCurrent() {},
+      graph: () => ({ artifactRef: newId(), completeness: 'complete', dependencies: [] })
+    }),
+    commitCourseProposal: (...args: Parameters<typeof actual.commitCourseProposal>) => {
+      const [noteId, title, proposal, , , guard] = args
+      guard()
+      const target = noteId ?? state.createNote({ title }).id
+      return { noteId: target, proposalId: state.proposal({ ...proposal, noteId: target }).id }
+    }
+  }
+})
 
 import { checkCourseAnswer, makeCourseQuiz, organizeCourse, reviewCourseQuiz } from '../../services/browser/courseLearning'
 

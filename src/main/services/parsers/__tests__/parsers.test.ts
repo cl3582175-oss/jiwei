@@ -4,6 +4,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import JSZip from 'jszip'
 import { xlsxFixture, pptxFixture } from './fixtures'
+import { v7 as uuidv7 } from 'uuid'
+import { documentSourceIR } from '../sourceIR'
+import { nativeHash } from '../nativeDocument'
 
 const dirs: string[] = []
 async function file(name: string, data: string | Uint8Array): Promise<string> {
@@ -113,6 +116,46 @@ it('pptx 数字排序让 slide10 位于 slide9 后，不能词典序', async () 
   expect(result[8].text).toContain('标题 9')
   expect(result[9].text).toContain('标题 10')
 })
+
+it.each([true, false])(
+  'keeps the actual notes XML path and only adds its relationship-owned slide when presentation order is known (%s)',
+  async (ordered) => {
+    const zip = await JSZip.loadAsync(await pptxFixture(2))
+    if (ordered) {
+      zip.file(
+        'ppt/presentation.xml',
+        '<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId id="257" r:id="second"/><p:sldId id="256" r:id="first"/></p:sldIdLst></p:presentation>'
+      )
+      zip.file(
+        'ppt/_rels/presentation.xml.rels',
+        '<Relationships><Relationship Id="first" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/><Relationship Id="second" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>'
+      )
+    }
+    const bytes = await zip.generateAsync({ type: 'nodebuffer' }),
+      { parsePptx } = await import('../pptx'),
+      parsed = await parsePptx(await file('notes-order.pptx', bytes), { nativeArtifact: true, documentStructure: true }),
+      ir = documentSourceIR(parsed.nativeArtifact, {
+        rootRef: { vaultId: 'vault', entityType: 'source', entityId: 'presentation' },
+        snapshotHash: nativeHash(bytes),
+        revisionId: uuidv7(),
+        parserProfileId: uuidv7()
+      })
+    for (const [text, part, slide] of [
+      ['备注 2', 'ppt/notesSlides/notesSlide1.xml', 1],
+      ['备注 1', 'ppt/notesSlides/notesSlide2.xml', 2]
+    ] as const) {
+      const node = ir.nodes.find((node) => node.text === text)!
+      expect(node.nativeRefs.some((ref) => ref.location.kind === 'field' && ref.location.fieldPath[0] === part)).toBe(true)
+      const locations = node.nativeRefs.filter((ref) => ref.location.kind === 'slide').map((ref) => ref.location)
+      expect(locations).toHaveLength(ordered ? 1 : 0)
+      if (ordered) {
+        expect(locations[0]).toMatchObject({ kind: 'slide', slide, precision: 'unit', validationStatus: 'verified' })
+        expect(locations[0]).not.toHaveProperty('shapeId')
+        expect(locations[0]).not.toHaveProperty('bbox')
+      }
+    }
+  }
+)
 
 it('代码每120行一段保留缩进，语言围栏与行定位不丢失', async () => {
   const { parseCode } = await import('../code')

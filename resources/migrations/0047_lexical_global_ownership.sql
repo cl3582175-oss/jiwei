@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX `lexical_index_entries_fts_global` ON `lexical_index_entries` (`fts_rowid`);

@@ -11,6 +11,7 @@ import {
   ModelOutputTruncated,
   type ModelRequestOptions
 } from './request'
+import { ModelBudgetError, contextLimitFromError } from './modelContext'
 
 // 后台小任务（记忆整理、技能偏好归纳）的结构化输出。
 // 首选“强制调用一个提交工具”——各家服务商都支持函数调用（DeepSeek、OpenAI 兼容、Claude、Gemini），
@@ -48,7 +49,14 @@ async function run<T>(opts: ModelRequestOptions & { schema: z.ZodType<T> }): Pro
     throw new Error('No tool call in model output')
   } catch (e) {
     logModelFailure('structured', request.diagnostics('tool'), request.state.last)
-    if (opts.signal?.aborted || e instanceof ModelOutputTruncated || isUnsupportedOutputParameter(e)) throw e
+    if (
+      opts.signal?.aborted ||
+      e instanceof ModelOutputTruncated ||
+      e instanceof ModelBudgetError ||
+      contextLimitFromError(e) ||
+      isUnsupportedOutputParameter(e)
+    )
+      throw e
   }
   opts.guard?.()
   try {

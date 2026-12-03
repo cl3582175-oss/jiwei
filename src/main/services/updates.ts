@@ -15,7 +15,7 @@ import { getStartupUpgrade } from '../db'
 import { download, probeMirrors } from './download'
 import { verifyUpdateSha512 } from '../lib/updateIntegrity'
 import { GitHubMirrorProvider } from '../lib/githubMirrorProvider'
-import { requestRendererFlush } from '../lifecycle'
+import { requestRendererFlush, requestRendererSessionEnd } from '../lifecycle'
 import { flushAll } from './docs'
 
 const { MacUpdater, NsisUpdater, AppImageUpdater } = electronUpdater
@@ -348,6 +348,7 @@ export async function installUpdate(): Promise<void> {
     }
     if (owner !== generation) return
     if (testing()) return
+    await requestRendererSessionEnd('restart')
     await requestRendererFlush()
     flushAll()
     if (owner !== generation) return
@@ -359,6 +360,7 @@ export async function installUpdate(): Promise<void> {
     app.quit()
   } else if (state.mode === 'automatic' && selectedUpdater) {
     if (testing()) return
+    await requestRendererSessionEnd('restart')
     await requestRendererFlush()
     flushAll()
     if (owner !== generation) return

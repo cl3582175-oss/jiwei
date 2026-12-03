@@ -1,7 +1,9 @@
+import type { RequestReadSession } from '../ai/requestReadSession'
 import { tool, type ToolSet } from 'ai'
 import { z } from 'zod'
 import { TASK_READ_TOOLS, type TaskToolInfo } from '@shared/tasks'
-import { buildTools } from '../ai/tools'
+import { buildTools, includeActionEvidence, includeMistakeEvidence, type AgentSession } from '../ai/tools'
+import { newId } from '../../lib/ids'
 import { BUILTIN_META, buildDoTools, isProposalTool } from '../ai/doTools'
 import { assistantMcpTools } from '../mcp/client'
 import { fetchWebText } from '../webText'
@@ -11,16 +13,22 @@ import { mailTools } from '../mail/tools'
 import { hasWebBackend, searchWeb } from '../retrieval/gateway'
 import { checkBudget } from '../agent/usage'
 
-export async function taskToolCatalog(model = ''): Promise<{ tools: ToolSet; meta: Record<string, ToolMeta>; info: TaskToolInfo[] }> {
+export async function taskToolCatalog(
+  model = '',
+  readSession?: RequestReadSession,
+  messageId = newId(),
+  selectedTools?: readonly string[]
+): Promise<{ tools: ToolSet; meta: Record<string, ToolMeta>; info: TaskToolInfo[]; session: AgentSession }> {
   const zh = getSettings().language.startsWith('zh'),
-    built = buildTools({
+    session: AgentSession = {
+      readSession,
       zh,
       model,
       tier: 'basic',
       scope: { type: 'all' },
       incognito: true,
       conversationId: '',
-      messageId: '',
+      messageId,
       hits: [],
       skills: [],
       web: {
@@ -31,11 +39,19 @@ export async function taskToolCatalog(model = ''): Promise<{ tools: ToolSet; met
         pageGuards: new Map(),
         userText: ''
       }
-    }),
-    doing = buildDoTools(zh)
+    },
+    built = buildTools(session),
+    doing = buildDoTools(zh, {
+      sourceIds: [],
+      privateAttachments: false,
+      onActionEvidence: (input) => includeActionEvidence(session, input),
+      onMistakeEvidence: (input) => includeMistakeEvidence(session, input)
+    })
   const tools: ToolSet = {},
     meta: Record<string, ToolMeta> = {}
-  const mail = mailTools(zh)
+  const mail = mailTools(zh, (input) => {
+    ;(session.contextInputs ??= []).push(input)
+  })
   Object.assign(tools, mail.tools)
   Object.assign(meta, mail.meta)
   for (const name of TASK_READ_TOOLS) {
@@ -78,7 +94,14 @@ export async function taskToolCatalog(model = ''): Promise<{ tools: ToolSet; met
   // 笔记和知识库也可能包含用户摘录的外部内容；后台运行从读取后使用更严格的污点策略。
   for (const name of ['knowledge_search', 'source_read', 'note_read', 'note_find'])
     if (meta[name]) meta[name] = { ...meta[name], untrusted: true }
-  const mcp = await assistantMcpTools(zh, { readOnly: true, direct: true })
+  const mcp = await assistantMcpTools(zh, {
+    readOnly: true,
+    direct: true,
+    selectedTools,
+    onInput: (capture) => {
+      ;(session.contextInputs ??= []).push(capture)
+    }
+  })
   Object.assign(tools, mcp.tools)
   Object.assign(meta, mcp.meta)
   const info = Object.keys(tools).map((name): TaskToolInfo => ({
@@ -102,5 +125,5 @@ export async function taskToolCatalog(model = ''): Promise<{ tools: ToolSet; met
           : 'Per-call approval is required; background calls are skipped.'
         : undefined
   }))
-  return { tools, meta, info }
+  return { tools, meta, info, session }
 }

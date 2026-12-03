@@ -48,6 +48,8 @@ export const spendZh = {
     cached: '输入（命中缓存）',
     cachedHint: '不填则按输入价计',
     output: '输出',
+    embeddingTokenizer: '每次远端分词费用上限',
+    embeddingTokenizerHint: '服务商明确免费时填 0',
     currency: '标价币种',
     source: {
       custom: '你填写的价格',
@@ -124,7 +126,12 @@ export const spendZh = {
     purposeOther: '其他'
   },
   subPurposes: {
-    discover_queries: '发现查询', discover_score: '精选打分', discover_path: '学习路径', discover_remedy: '错题补救', discover_podcast: '学习播客', discover_daily: '每日精选',
+    discover_queries: '发现查询',
+    discover_score: '精选打分',
+    discover_path: '学习路径',
+    discover_remedy: '错题补救',
+    discover_podcast: '学习播客',
+    discover_daily: '每日精选',
     plan_schedule: 'AI 排期',
     task: 'AI 任务',
     task_parse: '解析 AI 任务',
@@ -187,6 +194,8 @@ export const spendEn: typeof spendZh = {
     cached: 'Input (cache hit)',
     cachedHint: 'Uses the input price if empty',
     output: 'Output',
+    embeddingTokenizer: 'Cost limit per remote tokenization request',
+    embeddingTokenizerHint: 'Enter 0 when the provider confirms it is free',
     currency: 'Currency',
     source: {
       custom: 'Your price',
@@ -272,7 +281,12 @@ export const spendEn: typeof spendZh = {
     purposeOther: 'Other'
   },
   subPurposes: {
-    discover_queries: 'Discovery queries', discover_score: 'Pick scoring', discover_path: 'Learning path', discover_remedy: 'Mistake remedy', discover_podcast: 'Learning podcast', discover_daily: 'Daily picks',
+    discover_queries: 'Discovery queries',
+    discover_score: 'Pick scoring',
+    discover_path: 'Learning path',
+    discover_remedy: 'Mistake remedy',
+    discover_podcast: 'Learning podcast',
+    discover_daily: 'Daily picks',
     plan_schedule: 'AI scheduling',
     task: 'AI task',
     task_parse: 'AI task parsing',

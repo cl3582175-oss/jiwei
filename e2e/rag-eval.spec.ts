@@ -52,7 +52,7 @@ test.beforeAll(async () => {
   if (!corpusDir) throw new Error('缺少 JIWEI_RAG_CORPUS')
   outsideRepo(evalDir)
   outsideRepo(corpusDir)
-  // 名字避开全局 cleanTemp 的 jiwei-* 清理规则，保留相同临时库供回答层评测。
+  // 保留同一个隔离语料库，供后续回答评测复用。
   directory = process.env.JIWEI_RAG_USER_DATA_DIR ?? mkdtempSync(join(tmpdir(), 'rag-v0145-eval-'))
   if (!resolve(directory).startsWith(resolve(tmpdir()) + '/')) throw new Error('评测只能使用临时 user-data-dir')
   mkdirSync(directory, { recursive: true })

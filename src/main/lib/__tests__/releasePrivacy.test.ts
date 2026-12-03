@@ -44,6 +44,14 @@ it('rejects a packed local Spec Kit pointer', async () => {
   expect(() => inspectArchive(path)).toThrow(/private-development-file/)
 })
 
+it.each(['eval/rag/questions.json', 'playwright.rag-eval.config.ts', 'resources/parsers/docling/tests/admission_probe.py'])(
+  'rejects development-only file %s in the packaged app',
+  async (name) => {
+    const path = await archive({ [name]: 'development fixture' })
+    expect(() => inspectArchive(path)).toThrow(/private-development-file/)
+  }
+)
+
 it('rejects a credential in compiled code without including its value in diagnostics', async () => {
   const secret = 'gh' + 'p_' + 'x'.repeat(36)
   const path = await archive({ 'out/main/index.js': JSON.stringify(secret) })

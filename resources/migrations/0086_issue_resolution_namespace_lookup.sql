@@ -1,0 +1,1 @@
+CREATE INDEX `derived_payloads_issue_resolution_idx` ON `derived_payloads` (`id`) WHERE json_extract("derived_payloads"."scope_key", '$[0]') = 'artifact' AND json_extract("derived_payloads"."scope_key", '$[1]') GLOB 'issue_resolution:?*';

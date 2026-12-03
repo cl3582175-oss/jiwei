@@ -1,10 +1,13 @@
 import { beforeEach, vi } from 'vitest'
 import { MockLanguageModelV4 } from 'ai/test'
 import type { LanguageModelV4StreamPart } from '@ai-sdk/provider'
+import { controlledContextProfile } from './contextBudgetFixture'
 
-const f = vi.hoisted(() => ({ model: null as MockLanguageModelV4 | null, learned: undefined as number | undefined }))
+const f = vi.hoisted(() => ({ model: null as MockLanguageModelV4 | null, learned: undefined as number | undefined, context: 1_000_000 }))
 export { f }
-vi.mock('../model', () => ({ buildModel: () => ({ model: f.model!, maxOutputTokens: 8192 }) }))
+vi.mock('../model', () => ({
+  buildModel: () => ({ model: f.model!, maxOutputTokens: 8192, contextProfile: controlledContextProfile('controlled', f.context) })
+}))
 vi.mock('../providers', () => ({
   getProviderRow: () => ({ modelCaps: JSON.stringify(f.learned ? { controlled: { learnedMaxOutput: f.learned } } : {}) }),
   learnOutputLimit: (_id: string, _model: string, limit: number) => {
@@ -33,4 +36,5 @@ export const success: LanguageModelV4StreamPart[] = [
 export const args = () => ({ providerId: 'controlled', model: 'controlled', system: 'Return a result', prompt: 'Controlled input' })
 beforeEach(() => {
   f.learned = undefined
+  f.context = 1_000_000
 })

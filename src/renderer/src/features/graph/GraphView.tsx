@@ -13,12 +13,13 @@ import { useApp } from '@/store/app'
 import { FloatingPanel } from '@/components/FloatingPanel'
 import { mix, useTokens } from '@/features/visuals/tokens'
 import { STATUS_ORDER, statusColor } from '../review/MasteryView'
-import { FAMILIES, categoryColors, convexHull, degrees, edgeStyle, hubs, neighborhood, nodeSize } from './model'
+import { FAMILIES, categoryColors, convexHull, degrees, edgeStyle, hubs, neighborhood, nodeSize, qualityEmphasis } from './model'
 import { NodePanel } from './NodePanel'
 import { RelationList } from './RelationList'
 import { LearningPath } from './LearningPath'
 import { DiscoverPanel } from './DiscoverPanel'
 import { relationOptions } from './NodePanel'
+import { GraphQualityWorkspace, type QualityGraphRender } from './GraphQualityWorkspace'
 
 // 知识结构图（v0.5.1，v0.14.2 改版）：sigma.js（WebGL）渲染，graphology 存图，ForceAtlas2 在 Web Worker 中布局。
 // 改版要点：分类用分类色并聚成带底色的区域，节点大小看连接数，连线按关系家族编码（前置、推理、对比……有方向的画箭头），
@@ -36,10 +37,28 @@ function openNode(key: string): void {
 }
 
 export function GraphView() {
+  const [quality, setQuality] = useState(false),
+    focus = useApp((s) => s.graphFocus)
+  return quality ? (
+    <GraphQualityWorkspace
+      focusKey={focus}
+      onExit={() => setQuality(false)}
+      onFocus={(ref) => useApp.getState().setGraphFocus(`${ref.entityType}:${ref.entityId}`)}
+      renderGraph={(projection) => <GraphMap quality={projection} onQuality={() => setQuality(false)} />}
+    />
+  ) : (
+    <GraphMap onQuality={() => setQuality(true)} />
+  )
+}
+
+function GraphMap({ quality, onQuality }: { quality?: QualityGraphRender; onQuality: () => void }) {
   const { t } = useTranslation()
   const c = useTokens()
-  const focus = useApp((s) => s.graphFocus)
-  const { data: g, refetch } = useQuery({ queryKey: ['graph'], queryFn: () => api.graph.data(), staleTime: 0 })
+  const requestedFocus = useApp((s) => s.graphFocus),
+    focus = quality ? quality.focusKey : requestedFocus
+  const legacy = useQuery({ queryKey: ['graph'], queryFn: () => api.graph.data(), staleTime: 0, enabled: !quality })
+  const g = quality ? quality.graph : legacy.data,
+    refetch = quality ? quality.onReload : legacy.refetch
   const [colorBy, setColorBy] = useState<ColorBy>('category')
   const [view, setView] = useState<'map' | 'path' | 'list'>('map')
   const [discover, setDiscover] = useState(false)
@@ -48,7 +67,12 @@ export function GraphView() {
   const [playing, setPlaying] = useState(false)
   // Shift + 拖动连线（v0.14.3）：松开在另一篇笔记上时选关系类型
   const [connect, setConnect] = useState<{ from: string; to: string; x: number; y: number } | null>(null)
-  const [depth, setDepth] = useState(2)
+  const [localDepth, setLocalDepth] = useState(2),
+    depth = quality ? quality.depth : localDepth,
+    setDepth = (value: number) => {
+      setLocalDepth(value)
+      quality?.onDepthChange(value)
+    }
   const [hiddenCats, setHiddenCats] = useState<Set<string>>(new Set())
   const [hiddenFams, setHiddenFams] = useState<Set<string>>(new Set())
   const [q, setQ] = useState('')
@@ -150,12 +174,22 @@ export function GraphView() {
             : n.categoryId
               ? (catColor.get(n.categoryId) ?? c.subtle)
               : mix(c.subtle, c.surface, 0.8)
+      const qualityNode = quality?.metadata.find((item) => item.key === n.key),
+        emphasis = qualityEmphasis(qualityNode, quality?.layers ?? []),
+        qualityColor =
+          emphasis === 'conflict'
+            ? c.viz[3]
+            : emphasis === 'pending'
+              ? c.viz[1]
+              : qualityNode && quality?.layers.includes('learning') && qualityNode.learning.value
+                ? statusColor(qualityNode.learning.value, c)
+                : null
       graph.addNode(n.key, {
         label: n.title || t('common.untitled'),
         x: saved?.x ?? anchor.x + Math.cos(i) * 4 + Math.random(),
         y: saved?.y ?? anchor.y + Math.sin(i) * 4 + Math.random(),
         size: nodeSize(n, deg.get(n.key) ?? 0),
-        color,
+        color: qualityColor ?? color,
         nodeType: n.type,
         hub: hubSet.has(n.key),
         stale: n.status === 'outdated' || n.status === 'disputed',
@@ -394,7 +428,7 @@ export function GraphView() {
     })
     renderer.on('downNode', (e) => {
       const original = e.event.original as MouseEvent
-      if (!original.shiftKey || !e.node.startsWith('note:')) return
+      if (quality || !original.shiftKey || !e.node.startsWith('note:')) return
       dragging = e.node
       e.preventSigmaDefault()
     })
@@ -422,7 +456,8 @@ export function GraphView() {
     renderer.getMouseCaptor().on('mouseup', () => window.setTimeout(endDrag, 0))
     renderer.on('doubleClickNode', (e) => {
       e.preventSigmaDefault()
-      openNode(e.node)
+      if (quality) quality.onOpenNode(e.node)
+      else openNode(e.node)
     })
     renderer.on('clickStage', () => setSelected(null))
 
@@ -464,7 +499,7 @@ export function GraphView() {
       renderer.kill()
       sigmaRef.current = null
     }
-  }, [g, view, shown, shownEdges, colorBy, c, catColor, deg, hubSet, byKey, t])
+  }, [g, view, shown, shownEdges, colorBy, c, catColor, deg, hubSet, byKey, t, quality])
 
   useEffect(() => {
     sigmaRef.current?.refresh({ skipIndexation: true })
@@ -530,28 +565,42 @@ export function GraphView() {
           {t('graph.count', { notes: notesN, sources: shown.length - notesN, edges: shownEdges.length })}
         </span>
         <div className="flex-1" />
-        <button
-          onClick={() => {
-            setDiscover(!discover)
-            setSelected(null)
-          }}
-          aria-pressed={discover}
-          data-testid="graph-discover-toggle"
-          className={cn(
-            'no-drag inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition-colors',
-            discover ? 'bg-accent-soft text-accent' : 'text-muted hover:bg-surface-hover hover:text-fg'
-          )}
-        >
-          <Sparkles className="size-3.5" />
-          {t('graph.discover.title')}
-          {suggestions > 0 && <span className="rounded-full bg-emph px-1.5 text-2xs leading-4 text-white">{suggestions}</span>}
-        </button>
-        {view === 'map' && tabs('colorBy', ['category', 'mastery'], colorBy, setColorBy)}
-        {tabs('view', ['map', 'path', 'list'], view, setView)}
+        {!quality && (
+          <button
+            data-testid="graph-quality-toggle"
+            onClick={onQuality}
+            className="no-drag rounded-lg px-2.5 py-1 text-xs text-muted hover:bg-surface-hover hover:text-fg"
+          >
+            {t('graph.qualityLayers', { defaultValue: 'Quality layers' })}
+          </button>
+        )}
+        {!quality && (
+          <button
+            onClick={() => {
+              setDiscover(!discover)
+              setSelected(null)
+            }}
+            aria-pressed={discover}
+            data-testid="graph-discover-toggle"
+            className={cn(
+              'no-drag inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition-colors',
+              discover ? 'bg-accent-soft text-accent' : 'text-muted hover:bg-surface-hover hover:text-fg'
+            )}
+          >
+            <Sparkles className="size-3.5" />
+            {t('graph.discover.title')}
+            {suggestions > 0 && <span className="rounded-full bg-emph px-1.5 text-2xs leading-4 text-white">{suggestions}</span>}
+          </button>
+        )}
+        {view === 'map' && !quality && tabs('colorBy', ['category', 'mastery'], colorBy, setColorBy)}
+        {tabs('view', quality ? ['map', 'list'] : ['map', 'path', 'list'], view, setView)}
       </header>
+      {quality?.controls}
       <div className="relative min-h-0 flex-1 overflow-hidden">
         {g && !g.nodes.length ? (
-          <p className="absolute inset-0 grid place-items-center px-8 text-center text-sm text-muted">{t('graph.empty')}</p>
+          <p className="absolute inset-0 grid place-items-center px-8 text-center text-sm text-muted">
+            {t(quality ? 'graph.qualityEmpty' : 'graph.empty')}
+          </p>
         ) : view === 'list' ? (
           <RelationList nodes={shown} edges={shownEdges} c={c} onSelect={goTo} />
         ) : view === 'path' ? (
@@ -584,7 +633,9 @@ export function GraphView() {
                     className="size-2 rounded-full"
                     style={{ background: hoverNode.categoryId ? catColor.get(hoverNode.categoryId) : c.subtle }}
                   />
-                  {g?.categories.find((cat) => cat.id === hoverNode.categoryId)?.name ?? t('graph.legend.uncategorized')}
+                  {quality
+                    ? t('graph.qualityCategoryNotRead')
+                    : (g?.categories.find((cat) => cat.id === hoverNode.categoryId)?.name ?? t('graph.legend.uncategorized'))}
                 </span>
               )}
               {hoverNode.mastery && (
@@ -640,7 +691,7 @@ export function GraphView() {
                   {t('graph.localOf', { title: focusNode.title || t('common.untitled') })}
                 </span>
                 <button
-                  aria-label={t('graph.showAll')}
+                  aria-label={quality ? t('graph.defaultQualityCenter', { defaultValue: 'Choose default center' }) : t('graph.showAll')}
                   onClick={() => useApp.getState().setGraphFocus(null)}
                   className="text-subtle hover:text-fg"
                 >
@@ -669,36 +720,38 @@ export function GraphView() {
             className="paper absolute bottom-4 left-4 max-w-[min(600px,60%)] rounded-xl px-3.5 py-3 text-2xs text-muted shadow-[var(--shadow-1)]"
             data-testid="graph-legend"
           >
-            <div className="flex flex-wrap items-center gap-x-1 gap-y-1">
-              <span className="mr-1 font-medium text-subtle">
-                {t(colorBy === 'mastery' ? 'graph.legend.mastery' : 'graph.legend.categories')}
-              </span>
-              {colorBy === 'mastery'
-                ? (STATUS_ORDER as MasteryStatus[]).map((s) => (
-                    <span key={s} className="inline-flex items-center gap-1.5 px-1.5 py-0.5">
-                      <span className="size-2 rounded-full" style={{ background: statusColor(s, c) }} />
-                      {t(`mastery.status.${s}`)}
-                    </span>
-                  ))
-                : [
-                    ...g.categories.map((cat) => [cat.id, cat.name, catColor.get(cat.id) ?? c.subtle] as const),
-                    [NONE, t('graph.legend.uncategorized'), mix(c.subtle, c.surface, 0.8)] as const
-                  ].map(([id, name, color]) => (
-                    <button
-                      key={id}
-                      aria-pressed={!hiddenCats.has(id)}
-                      title={t('graph.legend.toggle')}
-                      onClick={() => toggle(hiddenCats, setHiddenCats, id)}
-                      className={cn(
-                        'inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 hover:bg-surface-hover',
-                        hiddenCats.has(id) && 'line-through opacity-40'
-                      )}
-                    >
-                      <span className="size-2 rounded-full" style={{ background: color }} />
-                      {name}
-                    </button>
-                  ))}
-            </div>
+            {!quality && (
+              <div className="flex flex-wrap items-center gap-x-1 gap-y-1">
+                <span className="mr-1 font-medium text-subtle">
+                  {t(colorBy === 'mastery' ? 'graph.legend.mastery' : 'graph.legend.categories')}
+                </span>
+                {colorBy === 'mastery'
+                  ? (STATUS_ORDER as MasteryStatus[]).map((s) => (
+                      <span key={s} className="inline-flex items-center gap-1.5 px-1.5 py-0.5">
+                        <span className="size-2 rounded-full" style={{ background: statusColor(s, c) }} />
+                        {t(`mastery.status.${s}`)}
+                      </span>
+                    ))
+                  : [
+                      ...g.categories.map((cat) => [cat.id, cat.name, catColor.get(cat.id) ?? c.subtle] as const),
+                      [NONE, t('graph.legend.uncategorized'), mix(c.subtle, c.surface, 0.8)] as const
+                    ].map(([id, name, color]) => (
+                      <button
+                        key={id}
+                        aria-pressed={!hiddenCats.has(id)}
+                        title={t('graph.legend.toggle')}
+                        onClick={() => toggle(hiddenCats, setHiddenCats, id)}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 hover:bg-surface-hover',
+                          hiddenCats.has(id) && 'line-through opacity-40'
+                        )}
+                      >
+                        <span className="size-2 rounded-full" style={{ background: color }} />
+                        {name}
+                      </button>
+                    ))}
+              </div>
+            )}
             <div className="mt-1.5 flex flex-wrap items-center gap-x-1 gap-y-1">
               <span className="mr-1 font-medium text-subtle">{t('graph.legend.relations')}</span>
               {FAMILIES.map((f) => (
@@ -856,7 +909,7 @@ export function GraphView() {
             </button>
           </div>
         )}
-        {discover && !selectedNode && g && (
+        {!quality && discover && !selectedNode && g && (
           <DiscoverPanel
             graph={g}
             c={c}
@@ -866,21 +919,25 @@ export function GraphView() {
             onChanged={() => void refetch()}
           />
         )}
-        {selectedNode && g && (
-          <NodePanel
-            node={selectedNode}
-            graph={g}
-            edges={g.edges}
-            c={c}
-            catColor={catColor}
-            hub={hubSet.has(selectedNode.key)}
-            onOpen={() => openNode(selectedNode.key)}
-            onFocus={() => useApp.getState().setGraphFocus(selectedNode.key)}
-            onSelect={goTo}
-            onClose={() => setSelected(null)}
-            onChanged={() => void refetch()}
-          />
-        )}
+        {selectedNode &&
+          g &&
+          (quality ? (
+            quality.renderSelection(selectedNode, () => setSelected(null))
+          ) : (
+            <NodePanel
+              node={selectedNode}
+              graph={g}
+              edges={g.edges}
+              c={c}
+              catColor={catColor}
+              hub={hubSet.has(selectedNode.key)}
+              onOpen={() => openNode(selectedNode.key)}
+              onFocus={() => useApp.getState().setGraphFocus(selectedNode.key)}
+              onSelect={goTo}
+              onClose={() => setSelected(null)}
+              onChanged={() => void refetch()}
+            />
+          ))}
       </div>
     </FloatingPanel>
   )

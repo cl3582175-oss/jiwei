@@ -15,6 +15,7 @@ import {
   type ArticlePart,
   type SlidePart,
   type Work,
+  type WorkGatherResult,
   type WorkCreate,
   type WorkExport,
   type WorkMaterial,
@@ -31,14 +32,16 @@ import { LOCAL_VOICES } from '@shared/discover'
 import { localSpeechReady } from '../discover/localSpeech'
 import { ttsProviders } from '../discover/tts'
 import type { z } from 'zod'
-import { getDb } from '../../db'
+import { getDb, getSqlite } from '../../db'
 import { cards, goals, notes, sources, workSources, works } from '../../db/schema'
 import { newId } from '../../lib/ids'
 import { tr } from '../../lib/messages'
-import { emit } from '../../events'
+import { emit, onMainEvent } from '../../events'
 import { deviceId } from '../device'
 import { getSettings } from '../settings'
-import { retrieve } from '../ai/retrieve'
+import { retrieve, requireKnowledgeSearchResult } from '../ai/retrieve'
+import { currentRepresentationVault } from '../ai/requestReader'
+import { createRequestReadSession } from '../ai/requestReadSession'
 import { structured, quickModel } from '../ai/structured'
 import { withRun } from '../agent/context'
 import { checkBudget, perRunLimit } from '../agent/usage'
@@ -234,38 +237,74 @@ export function recordExport(id: string, e: WorkExport): void {
 /* ——— 素材 ——— */
 
 /** 按选题检索素材（只含允许给 AI 的内容），追加到作品（已有的不重复） */
-export async function gatherMaterials(id: string, query?: string): Promise<Work> {
+export async function gatherMaterials(id: string, query?: string): Promise<WorkGatherResult> {
   const r = row(id)
   const q = (query ?? `${r.title}\n${r.topic}`).trim()
   if (!q) throw new Error(tr('先写下选题', 'Write a topic first'))
-  const hits = await retrieve(q.slice(0, 1500), { type: 'all' }, 12)
-  const existing = materials(id)
-  const seen = new Set(existing.map((m) => m.ownerId))
-  let n = existing.length
-  const now = Date.now()
-  for (const h of hits) {
-    if (seen.has(h.ownerId) || n >= MAX_MATERIALS) continue
-    seen.add(h.ownerId)
-    getDb()
-      .insert(workSources)
-      .values({
-        id: newId(),
-        workId: id,
-        ref: materialRef(n),
-        refType: h.parentType,
-        refId: h.parentId,
-        ownerId: h.ownerId,
-        title: h.title,
-        excerpt: h.text.slice(0, 900),
-        position: n,
-        createdAt: now,
-        updatedAt: now,
-        updatedBy: deviceId()
-      })
-      .run()
-    n++
+  const opened = currentRepresentationVault(),
+    snapshot = JSON.stringify(r)
+  const controller = new AbortController()
+  const reader = createRequestReadSession(
+    opened,
+    {
+      requestedHardScope: null,
+      conversationId: null,
+      purpose: 'semantic_judgment',
+      sink: { type: 'local' },
+      queryEmbeddingSink: null,
+      constraints: [],
+      currentSupplements: []
+    },
+    { signal: controller.signal }
+  )
+  const guard = () => {
+    reader.assertCurrent()
+    if (getSqlite() !== opened.connection || JSON.stringify(row(id)) !== snapshot) throw new Error('WORK_INPUT_CHANGED')
   }
-  return patch(id, { stage: r.stage === 'topic' || r.stage === 'materials' ? 'materials' : r.stage })
+  const stopOwner = onMainEvent('works:changed', () => {
+    try {
+      guard()
+    } catch {
+      controller.abort()
+    }
+  })
+  try {
+    guard()
+    const result = await retrieve(q, { type: 'all' }, 12, {}, null, undefined, { readSession: reader })
+    guard()
+    const { hits, searchNotice } = requireKnowledgeSearchResult(result)
+    const existing = materials(id)
+    const seen = new Set(existing.map((m) => m.ownerId))
+    let n = existing.length
+    const now = Date.now()
+    for (const h of hits) {
+      if (seen.has(h.ownerId) || n >= MAX_MATERIALS) continue
+      seen.add(h.ownerId)
+      getDb()
+        .insert(workSources)
+        .values({
+          id: newId(),
+          workId: id,
+          ref: materialRef(n),
+          refType: h.parentType,
+          refId: h.parentId,
+          ownerId: h.ownerId,
+          title: h.title,
+          excerpt: h.text.slice(0, 900),
+          position: n,
+          createdAt: now,
+          updatedAt: now,
+          updatedBy: deviceId()
+        })
+        .run()
+      n++
+    }
+    guard()
+    return { ...patch(id, { stage: r.stage === 'topic' || r.stage === 'materials' ? 'materials' : r.stage }), searchNotice }
+  } finally {
+    stopOwner()
+    reader.release()
+  }
 }
 
 export function removeMaterial(workId: string, materialId: string): Work {

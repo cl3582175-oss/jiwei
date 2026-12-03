@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 1,
+  "runtimeArchive": {
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260807/cpython-3.12.13%2B20260807-aarch64-apple-darwin-install_only_stripped.tar.gz",
+    "bytes": 25008370,
+    "sha256": "25baa97c65b3f0aa90e21131b4f9e80aef8899e8144006db8a9d2c1ab9e807e3",
+    "verified": true
+  },
+  "metadataArchive": {
+    "bytes": 54700913,
+    "sha256": "4997e7fc7b2c765d24541e21c56d371b984472f7011d4957c7564358ac217998",
+    "verified": true
+  },
+  "notices": [
+    {
+      "path": "cpython/LICENSE.bzip2.txt",
+      "sha256": "1f38bbc7caacafd65169276d759c0d88c991b753b643ce35d0e45ea1971dd441",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.bzip2.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.libffi.txt",
+      "sha256": "deaf3a42effb551a5b140fa9afefed183a27f1341c6d1bf430d106a5e6931fc0",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.libffi.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.ncurses.txt",
+      "sha256": "87a4c4442337b8968ef956031c406b74f9cb7149b7ba87311bdaba534816201c",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.ncurses.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.mpdecimal.txt",
+      "sha256": "669512af7219f58be03a398766d7c9da11a3b3df9d3f05cb74c5ceca25c8da3b",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.mpdecimal.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.expat.txt",
+      "sha256": "122f2c27000472a201d337b9b31f7eb2b52d091b02857061a8880371612d9534",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.expat.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.openssl-1.1.txt",
+      "sha256": "9c04cce50c4989d5601dd8b07f6ab922c40388b66ac736c9007cb1ed9d9dd560",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.openssl-1.1.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.openssl-3.txt",
+      "sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.openssl-3.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.liblzma.txt",
+      "sha256": "9a4062de0a2c388a98cf35a35d348b62fa97c838a71c3c28ee1a2d7d0a565b02",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.liblzma.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.sqlite.txt",
+      "sha256": "38bef3d28b24f145ea293bd3b6eb4b20396982abc8303128fb493986ea5bc719",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.sqlite.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.tcl.txt",
+      "sha256": "c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.tcl.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.libuuid.txt",
+      "sha256": "122ee1f7e258f2c3c0e538a75c037684f420454bf3850ddc74ce750bbf5fe86b",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.libuuid.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.libedit.txt",
+      "sha256": "29cea33c32bbc9785142386377915612a2fa786482c46843383384aded2e09b1",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.libedit.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.zlib.txt",
+      "sha256": "818922b2620f12801a12bf78e399644a30990e66824abd8ca8ec24d451d6f92c",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.zlib.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "cpython/LICENSE.cpython.txt",
+      "sha256": "86e61415828a8b5b06ec8d024e6f086ce155a8b85fd0c419c0ba4dc004e74fdd",
+      "source": "cpython-pgo+lto-full-20260807:licenses/LICENSE.cpython.txt",
+      "origin": "verified-full-archive"
+    },
+    {
+      "path": "flatbuffers-LICENSE",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "source": "https://raw.githubusercontent.com/google/flatbuffers/7e163021e59cca4f8e1e35a7c828b5c6b7915953/LICENSE",
+      "origin": "supplemental-upstream-source-notice"
+    },
+    {
+      "path": "latex2mathml-LICENSE",
+      "sha256": "4ac1e1da07f6b343d54191c5e1716840534e08591b3f9eaec90d6800cdc47543",
+      "source": "https://raw.githubusercontent.com/roniemartinez/latex2mathml/fb724a91658cf41d2fad0192da0845b05446f208/LICENSE",
+      "origin": "supplemental-upstream-source-notice"
+    },
+    {
+      "path": "cpython/zlib-ng-upstream-LICENSE.md",
+      "sha256": "6c9f0d975b41afaa34d22f55bb8986ce69e5cb7ad327cb2b28820cd425edf5ee",
+      "source": "https://raw.githubusercontent.com/python/cpython-source-deps/zlib-ng-2.2.4/LICENSE.md",
+      "origin": "supplemental-upstream-source-notice"
+    },
+    {
+      "path": "tokenizers-LICENSE",
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+      "source": "https://raw.githubusercontent.com/huggingface/tokenizers/301277072263fb3830eb66eec7e47adadf76f1dc/LICENSE",
+      "origin": "supplemental-upstream-source-notice"
+    },
+    {
+      "path": "CDLA-Permissive-2.0.txt",
+      "sha256": "4531a67d443284d93ffed0803df5b10634aff21c3d77e381f2d48af01d875868",
+      "source": "https://cdla.dev/permissive-2-0/",
+      "origin": "supplemental-model-license-text"
+    },
+    {
+      "path": "cpython/PYTHON.json",
+      "sha256": "72c28528bd335be8bf53a7a3ca70be53b50167f6d6c7259d1c8256fc57fad111",
+      "storedSha256": "e2dbfca2d466869e38a0ad1098e53bdfcf0ab84ebaa09bab744bcad6c845f5f9",
+      "storedBytes": 92486,
+      "formatTransformation": {
+        "kind": "json-whitespace-only",
+        "upstreamBytes": 115979,
+        "upstreamSerialization": "UTF-8 JSON, four-space indentation, source key order, no trailing newline",
+        "storedSerialization": "UTF-8 JSON with repository formatting and a trailing newline",
+        "verification": "Parsing the stored JSON and serializing with json.dumps(value, indent=4, ensure_ascii=False), without a trailing newline, reproduces the upstream sha256."
+      },
+      "source": "cpython-pgo+lto-full-20260807:PYTHON.json",
+      "origin": "verified-full-archive-metadata"
+    }
+  ],
+  "scope": "local-component-evidence-not-legal-signature-or-distribution-approval",
+  "notes": [
+    "Full selected runtime retained. No local libpython or sysconfig transformations are used.",
+    "BUILD and EXTERNALLY-MANAGED are explicit generated management metadata, not upstream archive members.",
+    "PYTHON.json zlib references system linkage; upstream zlib-ng notice supplements an absent archive notice and does not establish an embedded zlib-ng library.",
+    "Notice sha256 values identify upstream bytes. An optional storedSha256 identifies reformatted repository metadata only; it does not replace the upstream hash or an immutable component inventory entry.",
+    "The selected site-packages replaces base pip tree with exactly the 106-distribution lock; each retained package includes its upstream supplied notices/SBOM.",
+    "Tokenizers SBOM linkage and complete third-party obligations remain distribution review gates."
+  ]
+}

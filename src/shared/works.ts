@@ -268,6 +268,8 @@ export interface Work {
   materials: WorkMaterial[]
 }
 
+export type WorkGatherResult = Work & { searchNotice: string | null }
+
 export const WorkCreateSchema = z.object({
   templateId: z.string().max(257).optional(),
   type: z.enum(WORK_TYPES),

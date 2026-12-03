@@ -153,6 +153,9 @@ describe('search backend state and upgrade', () => {
     setSettings({ retrieval: { dailyLimit: 25 } })
     expect(getSettings().retrieval).toEqual({
       cloudReader: false,
+      detailedTraces: false,
+      modelQueryRewrite: false,
+      modelAnswerSupport: false,
       autoUpgrade: true,
       mode: 'auto',
       preferZh: null,
@@ -162,6 +165,14 @@ describe('search backend state and upgrade', () => {
       dailyLimit: 25,
       trustedSites: ['example.org'],
       lowTrustSites: []
+    })
+    setSettings({ retrieval: { detailedTraces: true, modelQueryRewrite: true, modelAnswerSupport: true } })
+    setSettings({ retrieval: { dailyLimit: 26 } })
+    expect(getSettings().retrieval).toMatchObject({
+      detailedTraces: true,
+      modelQueryRewrite: true,
+      modelAnswerSupport: true,
+      dailyLimit: 26
     })
   })
 })

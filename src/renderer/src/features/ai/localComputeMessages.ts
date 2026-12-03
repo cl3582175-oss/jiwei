@@ -26,7 +26,31 @@ export const localComputeZh = {
   retryStopped: '连续下载失败，已停止自动重试。可在网络恢复后手动重试。',
   benchmarkPending: '首次使用本地向量模型时检测 GPU 速度；未安装向量模型时暂缓检测。',
   benchmarkCpu: '本机 GPU 的速度检测慢于 CPU，自动使用 CPU。',
-  benchmarkFailed: 'GPU 速度检测未完成，可重新检测。'
+  benchmarkFailed: 'GPU 速度检测未完成，可重新检测。',
+  reranker: {
+    title: '本地 BGE 重排',
+    digest: '校准报告提供方给出的 SHA-256',
+    choose: '选择模型和报告并启用',
+    retry: '重新验证已选文件',
+    disable: '停用重排',
+    saveFailed: '更新重排设置失败，请重试。',
+    state: {
+      off: '已关闭。启用需要本机的 BGE 模型和已审核的校准报告。',
+      loading: '正在准备本地重排。可以继续使用检索。',
+      ready: '已启用。本机将对符合条件的检索结果重排。',
+      unsupported: '此模型需要 Apple 芯片和 Metal。',
+      readFailed: '读取重排状态失败。'
+    },
+    problem: {
+      cpu: '当前仅使用 CPU。切换到自动模式可启用重排。',
+      runtime: '需要可用的 Metal 运行时。检索目前使用基础排序。',
+      calibration: '校准报告与摘要或运行时不匹配，请核对后重试。',
+      model: '模型文件与支持的 BGE 版本不匹配。',
+      changed: '模型、报告或运行时文件已变化。请重新验证文件。',
+      storage: '无法保存重排设置，请核对可用磁盘空间后重试。',
+      startup: '本地重排无法启动。检索目前使用基础排序。'
+    }
+  }
 }
 export const localComputeEn = {
   title: 'Local model compute',
@@ -56,5 +80,29 @@ export const localComputeEn = {
   retryStopped: 'Automatic retries stopped after repeated failures. Retry manually when the connection is restored.',
   benchmarkPending: 'GPU speed is checked on first use of local embeddings; the check waits if the embedding model is not installed.',
   benchmarkCpu: 'The GPU speed check was slower than the CPU. CPU is selected automatically.',
-  benchmarkFailed: 'The GPU speed check did not finish. You can detect again.'
+  benchmarkFailed: 'The GPU speed check did not finish. You can detect again.',
+  reranker: {
+    title: 'Local BGE reranking',
+    digest: 'SHA-256 from the calibration report publisher',
+    choose: 'Choose model and report to enable',
+    retry: 'Verify selected files again',
+    disable: 'Turn off reranking',
+    saveFailed: 'Could not update reranking settings. Try again.',
+    state: {
+      off: 'Off. To enable reranking, select a local BGE model and a reviewed calibration report.',
+      loading: 'Preparing local reranking. You can keep searching.',
+      ready: 'On. Eligible search results are reranked on this device.',
+      unsupported: 'This model requires Apple silicon and Metal.',
+      readFailed: 'Could not read reranking status.'
+    },
+    problem: {
+      cpu: 'CPU-only mode is active. Switch to Automatic to use reranking.',
+      runtime: 'A working Metal runtime is required. Search is using its base ranking.',
+      calibration: 'The calibration report does not match the digest or runtime. Check the report and try again.',
+      model: 'The model file does not match the supported BGE version.',
+      changed: 'The model, report, or runtime file changed. Verify the files again.',
+      storage: 'Could not save reranking settings. Check available disk space and try again.',
+      startup: 'The local reranker could not start. Search is using its base ranking.'
+    }
+  }
 }

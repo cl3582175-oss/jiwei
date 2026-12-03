@@ -1,13 +1,10 @@
 import { asExternalData } from '../agent/wrap'
 import { and, eq, inArray, isNull } from 'drizzle-orm'
-import { readFile } from 'node:fs/promises'
 import { extname } from 'node:path'
-import { getDb, getSqlite } from '../../db'
-import { assets, conversationAttachments as refs, sources } from '../../db/schema'
+import { getDb } from '../../db'
+import { conversationAttachments as refs } from '../../db/schema'
 import { conversationAttachments } from '../attachments'
 import { canReadSource } from '../attachmentsAccess'
-import { assetPath } from '../assets'
-import { listSegments } from '../segments'
 import type { Attachment } from '@shared/types'
 import type { UiMode } from '@shared/ui/promptCatalog'
 import type { KnowledgeHit } from './retrieve'
@@ -28,7 +25,10 @@ export interface AttachmentTurn {
 }
 
 export { tablePreview } from '../../lib/attachmentText'
-import { tablePreview } from '../../lib/attachmentText'
+import type { RequestReadSession } from './requestReadSession'
+import { contextRootInDomain, contextView, selectedTextReady } from './selectedContext'
+import { selectedSourceImage } from './selectedImage'
+import { attachmentPreview } from './attachmentPreview'
 
 const states = (a: Attachment, zh: boolean): string =>
   // 文字层已可用、只剩图表识别时如实说明，避免模型把文字版 PDF 当作扫描件
@@ -50,10 +50,15 @@ export async function prepareAttachmentTurn(
   text: string,
   zh: boolean,
   uiMode: UiMode,
-  vision: boolean
+  vision: boolean,
+  reader: RequestReadSession,
+  onMetadata?: (type: 'note' | 'source', id: string, metadata: unknown) => void
 ): Promise<AttachmentTurn> {
   const items = conversationAttachments(conversationId).filter(
-    (a) => !a.deleted && (a.sourceId.startsWith('note:') ? !a.error : canReadSource(a.sourceId, conversationId))
+    (a) =>
+      !a.deleted &&
+      (a.sourceId.startsWith('note:') ? !a.error : canReadSource(a.sourceId, conversationId)) &&
+      contextRootInDomain(reader, a.sourceId.startsWith('note:') ? 'note' : 'source', a.sourceId.replace(/^note:/, ''))
   )
   const turn: AttachmentTurn = {
     section: '',
@@ -63,15 +68,22 @@ export async function prepareAttachmentTurn(
     sourceIds: items.filter((a) => !a.sourceId.startsWith('note:')).map((a) => a.sourceId)
   }
   if (!items.length) return turn
-  const db = getDb(),
-    sizes = new Map(
-      items.map((a) => [
+  const db = getDb()
+  const views = new Map(
+    items.map((a) => [
+      a.sourceId,
+      contextView(reader, a.sourceId.startsWith('note:') ? 'note' : 'source', a.sourceId.replace(/^note:/, ''))
+    ])
+  )
+  const sizes = new Map(
+    items.map((a) => {
+      const units = views.get(a.sourceId)?.units ?? []
+      return [
         a.sourceId,
-        getSqlite()
-          .prepare('SELECT count(*) AS n, coalesce(sum(length(text)),0) AS chars FROM source_segments WHERE source_id=?')
-          .get(a.sourceId) as { n: number; chars: number }
-      ])
-    )
+        { n: units.filter((unit) => unit.text !== null).length, chars: units.reduce((sum, unit) => sum + (unit.text?.length ?? 0), 0) }
+      ]
+    })
+  )
   const shorts = items.filter(
     (a) => a.status === 'ready' && a.kind !== 'image' && !a.sourceId.startsWith('note:') && sizes.get(a.sourceId)!.chars <= 12000
   )
@@ -81,9 +93,10 @@ export async function prepareAttachmentTurn(
   for (const [i, a] of items.entries()) {
     if (a.sourceId.startsWith('note:')) {
       lines.push(`- 《${a.name}》${zh ? '资料库笔记，用 note_read 读取' : 'Library note; use note_read'}；noteId=${a.sourceId.slice(5)}`)
+      onMetadata?.('note', a.sourceId.slice(5), { name: a.name })
       continue
     }
-    const row = db.select().from(sources).where(eq(sources.id, a.sourceId)).get()!
+    const view = views.get(a.sourceId)
     const ref = db
       .select()
       .from(refs)
@@ -92,48 +105,35 @@ export async function prepareAttachmentTurn(
     const size = sizes.get(a.sourceId)!,
       table = ['xlsx', 'csv'].includes(extname(a.name).slice(1).toLowerCase())
     lines.push(
-      `- 《${a.name}》（${states(a, zh)}，${size.n} ${zh ? '段' : 'segments'}，${zh ? '约' : '~'} ${size.chars} ${zh ? '字' : 'characters'}）${zh ? '编号' : 'ID'} A${i + 1}；sourceId=${a.sourceId}`
+      `- 《${a.name}》（${states(a, zh)}，${size.n} ${zh ? '个所选文字单元' : 'selected text units'}，${zh ? '约' : '~'} ${size.chars} ${zh ? '字' : 'characters'}）${zh ? '编号' : 'ID'} A${i + 1}；sourceId=${a.sourceId}`
     )
+    onMetadata?.('source', a.sourceId, { name: a.name, state: states(a, zh), size })
+    if (!view) {
+      lines.push(zh ? '  所选版本尚不可读，未读取当前正文替代。' : '  Selected version not ready.')
+      continue
+    }
     if (a.kind === 'image' && !ref.fullTextSent) {
-      turn.sentIds.push(a.sourceId)
-      if (pictures++ < 4 && row.assetId) {
-        const asset = db.select().from(assets).where(eq(assets.id, row.assetId)).get()
-        if (asset) {
-          const bytes = await readFile(assetPath(asset.id, asset.ext))
-          if (!canReadSource(a.sourceId, conversationId)) throw new Error(tr('附件权限已改变', 'Attachment access changed'))
-          turn.images.push(`data:${asset.mime ?? 'image/png'};base64,${bytes.toString('base64')}`)
-        }
+      if (pictures++ < 4) {
+        const image = await selectedSourceImage(reader, a.sourceId)
+        if (image) {
+          turn.images.push(`data:${image.mediaType};base64,${image.data.toString('base64')}`)
+          turn.sentIds.push(a.sourceId)
+        } else lines.push(zh ? '  所选原图不可用。' : '  Selected original image unavailable.')
       }
     }
     const named = text.includes(a.name) || (shorts.length === 1 && /这份|附件|this file|attachment/i.test(text))
     const include =
-      a.status === 'ready' && (a.kind === 'image' ? size.chars > 0 : (table || size.chars <= 12000) && (!ref.fullTextSent || named))
+      a.status === 'ready' &&
+      selectedTextReady(view) &&
+      (a.kind === 'image' ? size.chars > 0 : (table || size.chars <= 12000) && (!ref.fullTextSent || named))
     if (include) {
-      const segments = tablePreview(listSegments(a.sourceId))
-      const content = segments.map((s) => s.text).join('\n\n'),
-        chars = Array.from(content).length
+      const preview = attachmentPreview(reader, view)
+      const content = [...preview.hits.map((hit) => hit.text), preview.notice].filter(Boolean).join('\n\n'),
+        chars = content.length
       if (chars <= 12000 && chars <= budget && content.trim()) {
         budget -= chars
-        turn.full.push({
-          sourceId: a.sourceId,
-          name: a.name,
-          text: content,
-          hits: segments.map((s) => ({
-            parentType: 'source',
-            parentId: a.sourceId,
-            ownerId: s.id,
-            title: row.title,
-            text: s.text,
-            heading: s.heading,
-            ...(typeof s.locator.pageEnd === 'number' ? { pageEnd: s.locator.pageEnd } : {}),
-            locator: typeof s.locator.value === 'string' ? s.locator.value : null,
-            score: 1,
-            learnedAt: row.publishedAt ?? row.accessedAt,
-            updatedAt: row.updatedAt,
-            status: null,
-            origin: null
-          }))
-        })
+        turn.full.push({ sourceId: a.sourceId, name: a.name, text: content, hits: preview.hits })
+        if (preview.notice) lines.push(`  ${preview.notice}`)
         turn.sentIds.push(a.sourceId)
       }
     }

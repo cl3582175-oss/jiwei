@@ -47,7 +47,9 @@
     "src/renderer/src/features/retrieval/messages.ts",
     "src/renderer/src/features/ui/messages.ts",
     "src/renderer/src/features/ai/localComputeMessages.ts",
+    "src/renderer/src/features/ai/documentComponentMessages.ts",
     "src/renderer/src/features/library/readinessMessages.ts",
-    "src/renderer/src/features/notes/notePrivacyMessages.ts"
+    "src/renderer/src/features/notes/notePrivacyMessages.ts",
+    "src/renderer/src/features/knowledgeHealth/messages.ts"
   ]
 }

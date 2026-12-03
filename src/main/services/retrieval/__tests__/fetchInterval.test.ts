@@ -1,7 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest'
 
 const network = vi.hoisted(() => ({ fetch: vi.fn(async () => new Response('visible text')) }))
-vi.mock('electron', () => ({ app: { isPackaged: false }, net: network }))
+vi.mock('electron', async () => {
+  const { requestFromFetch } = await import('../../../lib/__tests__/electronRequestFixture')
+  return { app: { isPackaged: false }, net: { ...network, request: requestFromFetch(() => network.fetch()) } }
+})
 import { externalFetch } from '../../externalFetch'
 
 afterEach(() => {

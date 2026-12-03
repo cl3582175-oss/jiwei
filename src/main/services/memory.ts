@@ -4,6 +4,9 @@ import { emit } from '../events'
 import { shouldFade } from '../lib/learner'
 import { PROFILE_KEYS, type Memory, type MemoryKind, type MemorySettings, type ProfileKey } from '@shared/types'
 import type { MemoryInput, MemoryQuery } from '@shared/schemas'
+import type { EvidenceDependencyGraph } from '@shared/ragCore'
+import { mergeEvidenceDependencies } from './ai/evidenceDependencies'
+import { memoryEvidenceGraph } from './memoryEvidence'
 
 // 记忆：让积微“越用越懂你”。设计见 docs/design/v0.3-agent.md §5。
 // v1：个人档案（用户预设）+ 用户或 AI 记下的偏好、事实、术语、技能偏好；常驻“用户卡片”+ 按需检索。
@@ -47,7 +50,21 @@ const toMemory = (r: Row): Memory => ({
 
 const norm = (s: string): string => s.replace(/[\s，。,.!！?？;；:："“”'’]/g, '').toLowerCase()
 
-export type MemoryScope = { projectId?: string | null }
+export type MemoryScope = {
+  projectId?: string | null
+  conversationId?: string | null
+  /** Main-only observer of the actual memory bytes selected for a request. */
+  onEvidence?(graph: EvidenceDependencyGraph, memory: Memory): void
+}
+function admitMemory(row: Row, opts: MemoryScope): { memory: Memory; graph: EvidenceDependencyGraph } | null {
+  try {
+    const memory = toMemory(row),
+      graph = memoryEvidenceGraph(memory, opts.conversationId)
+    return graph ? { memory, graph } : null
+  } catch {
+    return null
+  }
+}
 
 export function listMemories(q: MemoryQuery = {}): Memory[] {
   const db = profileDb()
@@ -109,14 +126,36 @@ export function saveMemory(
   const sensitive = input.sensitive ?? !!existing?.sensitive
   const status: Memory['status'] = input.status ?? (existing ? existing.status : origin === 'ai' && sensitive ? 'pending' : 'active')
 
+  const id = existing?.id ?? newId(),
+    previous = existing?.evidence ? (JSON.parse(existing.evidence) as Memory['evidence']) : null,
+    recorded =
+      origin === 'ai' && (evidence?.evidenceDependencies || (existing?.origin === 'ai' && existing.content !== content))
+        ? {
+            ...previous,
+            ...evidence,
+            evidenceDependencies: mergeEvidenceDependencies(id, [
+              ...(existing?.origin === 'ai' ? [previous?.evidenceDependencies ?? null] : []),
+              evidence?.evidenceDependencies ?? null
+            ])
+          }
+        : (previous ?? evidence)
+
   if (existing) {
     db.prepare(
-      'UPDATE memories SET content = ?, skill = ?, sensitive = ?, status = ?, pinned = ?, updated_at = ?, invalid_at = NULL WHERE id = ?'
-    ).run(content, input.skill ?? existing.skill, sensitive ? 1 : 0, status, (input.pinned ?? !!existing.pinned) ? 1 : 0, now, existing.id)
+      'UPDATE memories SET content = ?, skill = ?, sensitive = ?, status = ?, pinned = ?, evidence = ?, updated_at = ?, invalid_at = NULL WHERE id = ?'
+    ).run(
+      content,
+      input.skill ?? existing.skill,
+      sensitive ? 1 : 0,
+      status,
+      (input.pinned ?? !!existing.pinned) ? 1 : 0,
+      recorded ? JSON.stringify(recorded) : null,
+      now,
+      existing.id
+    )
     if (!opts.silent) emit('memory:changed', {})
     return getMemory(existing.id)!
   }
-  const id = newId()
   db.prepare(
     `INSERT INTO memories (id, kind, key, skill, content, sensitive, status, pinned, origin, evidence, valid_from, created_at, updated_at, project_id)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -130,7 +169,7 @@ export function saveMemory(
     status,
     input.pinned ? 1 : 0,
     origin,
-    evidence ? JSON.stringify(evidence) : null,
+    recorded ? JSON.stringify(recorded) : null,
     now,
     now,
     now,
@@ -224,33 +263,36 @@ export function searchMemories(query: string, limit = 8, opts: MemoryScope = {})
       ? (db
           .prepare(
             `SELECT m.* FROM memories_fts f JOIN memories m ON m.rowid = f.rowid
-             WHERE memories_fts MATCH ? AND m.status = 'active' AND m.project_id IS ? ORDER BY rank LIMIT ?`
+             WHERE memories_fts MATCH ? AND m.status = 'active' AND m.project_id IS ? ORDER BY rank`
           )
-          .all(terms.join(' OR '), projectId, limit) as Row[])
+          .all(terms.join(' OR '), projectId) as Row[])
       : []
   } else rows = []
+  rows = rows.filter((row) => !!admitMemory(row, opts))
   if (rows.length < limit) {
     const like = db
-      .prepare("SELECT * FROM memories WHERE status = 'active' AND content LIKE ? AND project_id IS ? ORDER BY updated_at DESC LIMIT ?")
-      .all(`%${q.slice(0, 20)}%`, projectId, limit) as Row[]
+      .prepare("SELECT * FROM memories WHERE status = 'active' AND content LIKE ? AND project_id IS ? ORDER BY updated_at DESC")
+      .all(`%${q.slice(0, 20)}%`, projectId) as Row[]
     for (const r of like) if (!rows.some((x) => x.id === r.id)) rows.push(r)
   }
-  rows = rows.slice(0, limit)
-  markUsed(rows.map((r) => r.id))
-  return rows.map(toMemory)
+  const admitted = rows.flatMap((row) => admitMemory(row, opts) ?? []).slice(0, limit)
+  markUsed(admitted.map(({ memory }) => memory.id))
+  admitted.forEach(({ graph, memory }) => opts.onEvidence?.(graph, memory))
+  return admitted.map(({ memory }) => memory)
 }
 
 /** 某个技能的输出偏好 */
 export function skillPreferences(skill: string, opts: MemoryScope = {}): string[] {
   return (
     profileDb()
-      .prepare(
-        "SELECT content FROM memories WHERE kind = 'skill' AND skill = ? AND status = 'active' AND project_id IS ? ORDER BY created_at"
-      )
-      .all(skill, opts.projectId ?? null) as {
-      content: string
-    }[]
-  ).map((r) => r.content)
+      .prepare("SELECT * FROM memories WHERE kind = 'skill' AND skill = ? AND status = 'active' AND project_id IS ? ORDER BY created_at")
+      .all(skill, opts.projectId ?? null) as Row[]
+  ).flatMap((row) => {
+    const admitted = admitMemory(row, opts)
+    if (!admitted) return []
+    opts.onEvidence?.(admitted.graph, admitted.memory)
+    return [admitted.memory.content]
+  })
 }
 
 export function markUsed(ids: string[]): void {
@@ -288,26 +330,29 @@ export function userCard(zh: boolean, opts: MemoryScope = {}): string | null {
   const rows = db
     .prepare(
       `SELECT * FROM memories WHERE status = 'active' AND kind IN ('preference', 'fact', 'glossary') AND project_id IS ?
-       ORDER BY pinned DESC, use_count DESC, created_at ASC LIMIT 60`
+       ORDER BY pinned DESC, use_count DESC, created_at ASC`
     )
     .all(opts.projectId ?? null) as Row[]
   let used = lines.join('\n').length
   const groups = new Map<MemoryKind, string[]>()
-  for (const r of rows) {
+  for (const admitted of rows.flatMap((row) => admitMemory(row, opts) ?? []).slice(0, 60)) {
+    const r = admitted.memory
     const line = `  - ${r.content}`
     if (used + line.length > CARD_BUDGET) break
     used += line.length
+    opts.onEvidence?.(admitted.graph, admitted.memory)
     groups.set(r.kind, [...(groups.get(r.kind) ?? []), line])
   }
   for (const [kind, ls] of groups) lines.push(`- ${KIND_LABEL[kind]![zh ? 0 : 1]}：`, ...ls)
   // 最近的学习经历（每条截短），帮助接上“上次学到哪”
   const episodes = db
-    .prepare(
-      "SELECT content FROM memories WHERE status = 'active' AND kind = 'episode' AND project_id IS ? ORDER BY updated_at DESC LIMIT 3"
-    )
-    .all(opts.projectId ?? null) as { content: string }[]
-  if (episodes.length && used < CARD_BUDGET)
-    lines.push(`- ${zh ? '最近在学' : 'Recently studied'}：`, ...episodes.map((e) => `  - ${e.content.slice(0, 80)}`))
+    .prepare("SELECT * FROM memories WHERE status = 'active' AND kind = 'episode' AND project_id IS ? ORDER BY updated_at DESC")
+    .all(opts.projectId ?? null) as Row[]
+  const admittedEpisodes = episodes.flatMap((row) => admitMemory(row, opts) ?? []).slice(0, 3)
+  if (admittedEpisodes.length && used < CARD_BUDGET) {
+    admittedEpisodes.forEach(({ graph, memory }) => opts.onEvidence?.(graph, memory))
+    lines.push(`- ${zh ? '最近在学' : 'Recently studied'}：`, ...admittedEpisodes.map(({ memory }) => `  - ${memory.content.slice(0, 80)}`))
+  }
   return lines.length ? lines.join('\n') : null
 }
 

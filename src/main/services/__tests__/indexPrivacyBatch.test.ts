@@ -1,17 +1,22 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { getLoadablePath } from 'sqlite-vec'
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { openKnowledgeConnection } from '../../db/knowledgeConnection'
+import { registerPayloadFunctions } from '../../db/derivedPayloads'
 
 const f = vi.hoisted(() => ({
+  dir: '',
   sql: null as Database.Database | null,
   db: null as ReturnType<typeof drizzle> | null,
   inputs: [] as string[][]
 }))
 vi.mock('../../db', () => ({ getDb: () => f.db, getSqlite: () => f.sql }))
 vi.mock('electron', () => ({
+  app: { getPath: () => f.dir },
   net: {
     fetch: async (_url: string, init: { body: string }) => {
       const inputs = (JSON.parse(init.body) as { input: string[] }).input
@@ -33,7 +38,13 @@ import { syncIndex } from '../ai/indexer'
 import { replaceSegments } from '../segments'
 
 beforeEach(() => {
-  f.sql = new Database(':memory:')
+  f.dir = mkdtempSync(join(tmpdir(), 'jiwei-index-privacy-'))
+  f.sql = openKnowledgeConnection(join(f.dir, 'jiwei.db'))
+  registerPayloadFunctions(f.sql)
+  writeFileSync(
+    join(f.dir, 'jiwei-config.json'),
+    JSON.stringify({ dataDir: f.dir, vaults: [{ id: 'fixture-vault', name: 'Fixture', path: f.dir }] })
+  )
   f.sql.loadExtension(getLoadablePath())
   f.db = drizzle(f.sql)
   f.inputs = []
@@ -43,7 +54,10 @@ beforeEach(() => {
     .sort())
     f.sql.exec(readFileSync(join(dir, file), 'utf8'))
 })
-afterEach(() => f.sql?.close())
+afterEach(() => {
+  f.sql?.close()
+  rmSync(f.dir, { recursive: true, force: true })
+})
 
 it('rechecks privacy between real internal cloud batches and before persisting vectors', async () => {
   f.sql!.exec("INSERT INTO sources(id,title,kind,accessed_at,created_at,updated_at) VALUES('s','合成资料','pdf',1,1,1)")

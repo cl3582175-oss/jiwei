@@ -2,6 +2,8 @@ import { test, expect, _electron as electron } from '@playwright/test'
 import { mkdtempSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { createHealthWorkspace, healthEnvironment } from './fixtures/knowledgeHealthAssets'
+import { isolatedElectron } from './fixtures/isolateElectron'
 
 // 首次启动引导：认识积微 → 接上 AI 大脑（可跳过）→ 个性化（名字、配色）→ 选角色（可跳过）→ 康奈尔笔记法 → 打开示例笔记；完成后不再出现
 test('first run onboarding creates the sample note', async () => {
@@ -57,4 +59,43 @@ test('first run onboarding creates the sample note', async () => {
   await expect(page.getByRole('heading', { name: '欢迎来到积微' })).toHaveCount(0)
   await expect(page.locator('html')).toHaveAttribute('data-palette', 'dunhuang')
   await app.close()
+})
+
+test('first run can continue after chat setup without downloading the local embedding model', async () => {
+  const workspace = await createHealthWorkspace()
+  let app: Awaited<ReturnType<typeof isolatedElectron.launch>> | undefined
+  try {
+    app = await isolatedElectron.launch({
+      args: ['.', `--user-data-dir=${workspace.directory}`],
+      env: { ...healthEnvironment(workspace.directory), JIWEI_SKIP_ONBOARDING: '0' }
+    })
+    await app.evaluate(({ session }) => {
+      session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_, callback) =>
+        callback({ cancel: true })
+      )
+    })
+    const page = await app.firstWindow()
+    await expect(page.getByRole('heading', { name: '欢迎来到积微' })).toBeVisible()
+    await page.evaluate(async () => {
+      const provider = await window.jiwei.providers.save({
+        kind: 'ollama',
+        name: '本地引导演练',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        apiKey: '',
+        models: ['llama3.1']
+      })
+      const settings = await window.jiwei.settings.get()
+      await window.jiwei.settings.set({ ai: { ...settings.ai, chat: { providerId: provider.id, model: 'llama3.1' } } })
+    })
+    await page.reload()
+    await page.getByRole('button', { name: '开始', exact: true }).click()
+    const search = page.getByTestId('prep-checklist').getByRole('listitem').filter({ hasText: '智能搜索' })
+    await expect(search.getByRole('button', { name: '下载', exact: true })).toBeVisible()
+    await page.getByRole('button', { name: '下一步', exact: true }).click()
+    await expect(page.getByRole('heading', { name: '让积微更像你的' })).toBeVisible()
+    expect(await page.evaluate(() => window.jiwei.embedding.status())).toMatchObject({ state: 'missing', mode: 'local' })
+  } finally {
+    if (app) await app.close()
+    await workspace.cleanup()
+  }
 })

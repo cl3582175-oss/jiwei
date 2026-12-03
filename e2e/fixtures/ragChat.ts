@@ -47,8 +47,10 @@ export async function askInApp(
     incognito?: boolean
     effort?: Effort
   },
-  onSent?: (identity: PendingAnswer) => void
+  onSent?: (identity: PendingAnswer) => void,
+  waitMs = 300_000
 ): Promise<{ conversationId: string; message: ChatMessage }> {
+  if (!Number.isSafeInteger(waitMs) || waitMs < 1 || waitMs > 1_800_000) throw new Error('EVAL_WAIT_LIMIT_INVALID')
   const sent = await page.evaluate(
     (input) =>
       window.jiwei.chat.send({
@@ -76,7 +78,7 @@ export async function askInApp(
             ) ?? null
           return message && message.status !== 'streaming'
         },
-        { timeout: 300_000, intervals: [1000] }
+        { timeout: waitMs, intervals: [1000] }
       )
       .toBe(true)
   } catch {

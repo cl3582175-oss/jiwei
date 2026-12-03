@@ -1,9 +1,11 @@
 import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
-import { getDb } from '../db'
+import { getDb, getSqlite } from '../db'
+import { payloadHash } from '../db/derivedPayloads'
 import { mistakeStatistics } from './learningStatistics'
 import {
   actions,
+  annotations,
   blocks,
   cards,
   conversations,
@@ -34,7 +36,7 @@ import type {
   ReflectionMaterial,
   ReflectionOverview
 } from '@shared/types'
-import type { HarvestCommit, ReflectionStart } from '@shared/schemas'
+import { HarvestCommitSchema, type HarvestCommit, type ReflectionStart } from '@shared/schemas'
 import { deviceId } from './device'
 import { getSettings } from './settings'
 import { createNote, getNote, listNotes, trashNote } from './notes'
@@ -45,6 +47,29 @@ import { structured } from './ai/structured'
 import { goalProgress, listGoals } from './progress'
 import { recentAnnotations } from './annotations'
 import type { LensOrigin } from '@shared/lens'
+import { getMemory } from './memory'
+import { createReflectionEvidenceScope, type ReflectionEvidenceScope } from './reflectionEvidence'
+import { createLearningInputScope } from './learningEvidence'
+import { actionLensOrigin, sealActionEvidence, type ActionEvidenceWrite } from './actionEvidence'
+import { chatStorage } from './ai/chatStorage'
+import {
+  captureRootMetadataDependencies,
+  deriveEvidenceDependencies,
+  historyEvidenceDependenciesReadable,
+  messageEvidenceDependencies
+} from './ai/evidenceDependencies'
+import type { EvidenceDependencyGraph } from '@shared/ragCore'
+import { readAuthorizedInsightInputs, sealInsightEvidence } from './insightEvidence'
+import {
+  cachedHarvest,
+  captureHarvestProof,
+  markHarvestApplied,
+  prepareHarvestCommit,
+  storeHarvestReceipt
+} from './reflectionHarvestEvidence'
+import { currentRepresentationVault } from './ai/requestReader'
+import { hasPrivateAttachmentHistory } from './attachmentsAccess'
+import { isReservedUiOwner } from './uiStateNamespace'
 
 // 复盘（v0.4.2）：每日 1 分钟微复盘、每周完整复盘（GRAI）、专题复盘（主题 / 实践 / 认知变化）。
 // 复盘正文是一篇 kind = review 的康奈尔笔记：线索栏是引导问题，笔记栏是你的回答，总结栏写最重要的一点。
@@ -198,7 +223,7 @@ function findPeriod(kind: 'daily' | 'weekly', start: number): ReviewRow | undefi
 }
 
 /** 开始一次复盘：每日 / 每周按时间段只有一份（已存在则返回）；专题复盘每次新建 */
-export function startReflection(input: ReflectionStart): Reflection {
+export function startReflection(input: ReflectionStart, afterCommit?: (effect: () => void) => void): Reflection {
   const zh = zhUI()
   const now = Date.now()
   let start: number | null = null
@@ -220,7 +245,7 @@ export function startReflection(input: ReflectionStart): Reflection {
     title: titleFor(input.kind, start ?? now, scopeTitle, zh),
     categoryId: input.categoryId ?? null
   })
-  replaceDoc(note.id, templateDoc(questions(input.kind, zh)))
+  replaceDoc(note.id, templateDoc(questions(input.kind, zh)), undefined, afterCommit)
   const id = newId()
   getDb()
     .insert(reviews)
@@ -240,7 +265,9 @@ export function startReflection(input: ReflectionStart): Reflection {
       updatedBy: deviceId()
     })
     .run()
-  emit('reflection:changed', {})
+  const notify = () => emit('reflection:changed', {})
+  if (afterCommit) afterCommit(notify)
+  else notify()
   return getReflection(id)!
 }
 
@@ -290,7 +317,11 @@ export function reflectionText(id: string): string {
   const r = getReflection(id)
   if (!r?.noteId) return ''
   const { doc } = stateToContent(loadDoc(r.noteId))
-  const zh = zhUI()
+  return reflectionDocText(doc, zhUI())
+}
+
+/** Formats one captured document, without reopening mutable note state. */
+export function reflectionDocText(doc: DocJSON, zh: boolean): string {
   const out: string[] = []
   for (const top of doc.content ?? []) {
     if (top.type === 'cornellRow') {
@@ -318,43 +349,73 @@ export function reflectionAnswers(id: string): string[] {
 /* ————————————————— 每日微复盘 ————————————————— */
 
 /** 1 分钟微复盘：三个回答写进当天的复盘笔记；“明天做一件事”成为明天到期的行动项 */
-export function saveDaily(answers: string[]): Reflection {
+export function saveDaily(answers: string[], afterCommit?: (effect: () => void) => void): Reflection {
+  if (getSqlite().inTransaction && !afterCommit) throw new Error('DAILY_PARENT_TRANSACTION_REQUIRED')
   const zh = zhUI()
-  const r = startReflection({ kind: 'daily' })
-  replaceDoc(r.noteId!, templateDoc(questions('daily', zh), answers))
-  const db = getDb()
-  const now = Date.now()
-  const todo = answers[2]?.trim()
-  if (todo) {
-    // 再次保存时替换当天复盘生成的行动项，不重复
-    db.delete(actions)
-      .where(and(eq(actions.reviewId, r.id), eq(actions.status, 'open')))
-      .run()
-    db.insert(actions)
-      .values({
-        id: newId(),
-        title: clip(todo, 300),
-        dueAt: startOfDay(now) + 2 * DAY - 1,
-        reviewId: r.id,
-        createdAt: now,
-        updatedAt: now,
-        updatedBy: deviceId()
-      })
-      .run()
+  const db = getDb(),
+    effects: (() => void)[] = [],
+    defer = (effect: () => void) => {
+      effects.push(effect)
+    }
+  const result = db.transaction(() => {
+    const r = startReflection({ kind: 'daily' }, defer)
+    replaceDoc(r.noteId!, templateDoc(questions('daily', zh), answers), undefined, defer)
+    const now = Date.now(),
+      todo = answers[2]?.trim()
+    if (todo) {
+      // Replace only still-open actions generated by this daily reflection.
+      db.delete(actions)
+        .where(and(eq(actions.reviewId, r.id), eq(actions.status, 'open')))
+        .run()
+      const opened = currentRepresentationVault(),
+        title = clip(todo, 300)
+      createAction(
+        title,
+        startOfDay(now) + 2 * DAY - 1,
+        null,
+        {
+          reviewId: r.id,
+          inputOrigin: 'user',
+          evidenceDependencies: captureRootMetadataDependencies(
+            opened,
+            r.id,
+            {
+              vaultId: opened.vaultId,
+              entityType: 'note',
+              entityId: r.noteId!
+            },
+            {
+              view: 'daily_reflection_user_action',
+              reviewId: r.id,
+              answer: todo,
+              actionTitle: title,
+              documentHash: payloadHash(loadDoc(r.noteId!))
+            }
+          )
+        },
+        defer
+      )
+    }
+    db.update(reviews).set({ status: 'done', completedAt: now, updatedAt: now }).where(eq(reviews.id, r.id)).run()
+    defer(() => emit('reflection:changed', {}))
+    return getReflection(r.id)!
+  })
+  for (const effect of effects) {
+    if (afterCommit) afterCommit(effect)
+    else effect()
   }
-  db.update(reviews).set({ status: 'done', completedAt: now, updatedAt: now }).where(eq(reviews.id, r.id)).run()
-  emit('reflection:changed', {})
-  return getReflection(r.id)!
+  return result
 }
 
 /* ————————————————— 素材包 ————————————————— */
 
-export function reflectionMaterial(id: string): ReflectionMaterial {
+export function reflectionMaterial(id: string, evidence?: ReflectionEvidenceScope, capturedAt = Date.now()): ReflectionMaterial {
   const r = getReflection(id)
   if (!r) throw new Error('Reflection not found')
   const db = getDb()
   const zh = zhUI()
-  const now = Date.now()
+  const now = capturedAt
+  const learning = evidence ? createLearningInputScope(now) : null
   // 专题复盘看最近 30 天
   const start = r.periodStart ?? now - 30 * DAY
   const end = r.periodEnd ?? now + 1
@@ -383,29 +444,50 @@ export function reflectionMaterial(id: string): ReflectionMaterial {
       )
     )
     .orderBy(desc(notes.editedAt))
-    .limit(40)
     .all()
+    .filter((note) => !evidence || evidence.root('note', note.id, { view: 'reflection_note_metadata', ...note }))
+    .slice(0, 40)
   const noteIds = noteRows.map((n) => n.id)
 
   // 学习经历（个人数据库）
   const episodes = (
     profileDb()
       .prepare(
-        "SELECT content, updated_at, evidence FROM memories WHERE kind = 'episode' AND status = 'active' AND project_id IS NULL AND updated_at >= ? AND updated_at < ? ORDER BY updated_at DESC LIMIT 20"
+        "SELECT id, content, updated_at, evidence FROM memories WHERE kind = 'episode' AND status = 'active' AND project_id IS NULL AND updated_at >= ? AND updated_at < ? ORDER BY updated_at DESC"
       )
-      .all(start, end) as { content: string; updated_at: number; evidence: string | null }[]
-  ).map((e) => ({
-    content: e.content,
-    at: e.updated_at,
-    conversationId: e.evidence ? ((JSON.parse(e.evidence) as { conversationId?: string }).conversationId ?? null) : null
-  }))
+      .all(start, end) as { id: string; content: string; updated_at: number; evidence: string | null }[]
+  )
+    .filter((episode) => {
+      if (!evidence) return true
+      try {
+        const memory = getMemory(episode.id)
+        return memory ? evidence.memory(memory) : evidence.omit()
+      } catch {
+        return evidence.omit()
+      }
+    })
+    .slice(0, 20)
+    .map((e) => ({
+      content: e.content,
+      at: e.updated_at,
+      conversationId: e.evidence ? ((JSON.parse(e.evidence) as { conversationId?: string }).conversationId ?? null) : null
+    }))
 
   // 复习表现：期间复习次数、忘记次数、忘得最多的卡片
-  const logs = db
-    .select({ cardId: reviewLogs.cardId, rating: reviewLogs.rating })
-    .from(reviewLogs)
-    .where(and(gte(reviewLogs.reviewedAt, start), lt(reviewLogs.reviewedAt, end)))
-    .all()
+  const readLogs = () =>
+    db
+      .select({ id: reviewLogs.id, cardId: reviewLogs.cardId, rating: reviewLogs.rating, reviewedAt: reviewLogs.reviewedAt })
+      .from(reviewLogs)
+      .where(and(gte(reviewLogs.reviewedAt, start), lt(reviewLogs.reviewedAt, end)))
+      .all()
+  evidence?.watch('reflection-review-log-selection', readLogs)
+  const logs = readLogs().filter((entry) => {
+    if (!evidence) return true
+    if (!learning!.card(entry.cardId)) return evidence.omit()
+    learning!.core.watch('reflection-review-log:' + entry.id, () => db.select().from(reviewLogs).where(eq(reviewLogs.id, entry.id)).get())
+    const card = db.select({ noteId: cards.noteId }).from(cards).where(eq(cards.id, entry.cardId)).get()
+    return card ? evidence.root('note', card.noteId, { view: 'reflection_review_log', ...entry }) : evidence.omit()
+  })
   const forgotBy = new Map<string, number>()
   for (const l of logs) if (l.rating === 1) forgotBy.set(l.cardId, (forgotBy.get(l.cardId) ?? 0) + 1)
   const hardIds = [...forgotBy.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5)
@@ -425,6 +507,7 @@ export function reflectionMaterial(id: string): ReflectionMaterial {
         .all()
         .map((b) => b.text)
         .join(' ')
+      if (evidence && !evidence.root('note', c.noteId, { view: 'reflection_hardest_cue', cue })) return null
       return cue ? { question: clip(cue, 120), noteId: c.noteId, lapses: n } : null
     })
     .filter((x): x is NonNullable<typeof x> => !!x)
@@ -437,6 +520,13 @@ export function reflectionMaterial(id: string): ReflectionMaterial {
       .from(blocks)
       .where(and(inArray(blocks.noteId, noteIds), isNull(blocks.deletedAt), inArray(blocks.section, ['cue', 'body'])))
       .all()
+    evidence?.watch('reflection-unanswered', () =>
+      db
+        .select({ noteId: blocks.noteId, rowId: blocks.rowId, section: blocks.section, text: blocks.text })
+        .from(blocks)
+        .where(and(inArray(blocks.noteId, noteIds), isNull(blocks.deletedAt), inArray(blocks.section, ['cue', 'body'])))
+        .all()
+    )
     const byRow = new Map<string, { noteId: string; cue: string; body: string }>()
     for (const b of rows) {
       if (!b.rowId) continue
@@ -458,18 +548,21 @@ export function reflectionMaterial(id: string): ReflectionMaterial {
   const concepts = (
     profileDb()
       .prepare(
-        `SELECT c.name, c.mastery, c.first_seen,
+        `SELECT c.id, c.name, c.mastery, c.first_seen,
            SUM(CASE WHEN e.type = 'understood' THEN 1 ELSE 0 END) AS up,
            SUM(CASE WHEN e.type != 'understood' THEN 1 ELSE 0 END) AS down
          FROM concept_events e JOIN concepts c ON c.id = e.concept_id
-         WHERE e.at >= ? AND e.at < ? GROUP BY c.id ORDER BY MAX(e.at) DESC LIMIT 20`
+         WHERE e.at >= ? AND e.at < ? GROUP BY c.id ORDER BY MAX(e.at) DESC`
       )
-      .all(start, end) as { name: string; mastery: number; first_seen: number; up: number; down: number }[]
-  ).map((c) => ({
-    name: c.name,
-    level: masteryLevel(c.mastery),
-    change: (c.first_seen >= start ? 'new' : c.up >= c.down ? 'up' : 'down') as 'up' | 'down' | 'new'
-  }))
+      .all(start, end) as { id: string; name: string; mastery: number; first_seen: number; up: number; down: number }[]
+  )
+    .filter((concept) => !evidence || evidence.concept(concept.id))
+    .slice(0, 20)
+    .map((c) => ({
+      name: c.name,
+      level: masteryLevel(c.mastery),
+      change: (c.first_seen >= start ? 'new' : c.up >= c.down ? 'up' : 'down') as 'up' | 'down' | 'new'
+    }))
   if (r.scope?.topic) {
     const key = r.scope.topic.toLowerCase()
     concepts.sort((a, b) => Number(b.name.toLowerCase().includes(key)) - Number(a.name.toLowerCase().includes(key)))
@@ -488,6 +581,7 @@ export function reflectionMaterial(id: string): ReflectionMaterial {
       )
     )
     .all()
+    .filter((conversation) => !evidence || evidence.feynman(conversation.id))
     .map((c) => {
       const m = parseMeta(c.meta)
       return m ? { concept: m.concept, level: m.report?.level ?? null, conversationId: c.id } : null
@@ -508,30 +602,47 @@ export function reflectionMaterial(id: string): ReflectionMaterial {
     .orderBy(asc(actions.dueAt))
     .all()
     .map(toAction)
+    .filter((action) => !evidence || evidence.action(action))
 
-  const goalList = listGoals()
-    .filter((g) => g.status === 'active')
-    .slice(0, 6)
-    .map((g) => {
-      const p = goalProgress(g.id)
-      return { id: g.id, title: g.title, mastered: p.mastered, reviews7d: p.reviews7d, daysLeft: p.daysLeft }
-    })
+  const goalList: ReflectionMaterial['goals'] = learning
+    ? learning.goals(6).map(({ goal, progress }) => ({
+        id: goal.id,
+        title: goal.title,
+        mastered: progress.mastered,
+        reviews7d: progress.reviews7d,
+        daysLeft: progress.daysLeft,
+        masteryKnown: progress.cards > 0
+      }))
+    : listGoals()
+        .filter((g) => g.status === 'active')
+        .slice(0, 6)
+        .map((g) => {
+          const p = goalProgress(g.id)
+          return { id: g.id, title: g.title, mastered: p.mastered, reviews7d: p.reviews7d, daysLeft: p.daysLeft }
+        })
 
   // 期间新增的批注：评论、存疑（存疑即未解决的问题）、高亮数量
   // 素材包会进入复盘助手的系统提示；通用批注列表仍保留用户自己的所有内容。
-  const anns = recentAnnotations(start, end - 1).filter((a) =>
-    a.targetType === 'note'
-      ? !!db
-          .select({ id: notes.id })
-          .from(notes)
-          .where(and(eq(notes.id, a.targetId), isNull(notes.deletedAt), eq(notes.aiExcluded, false)))
-          .get()
-      : !!db
-          .select({ id: sources.id })
-          .from(sources)
-          .where(and(eq(sources.id, a.targetId), isNull(sources.deletedAt), eq(sources.space, 'library'), eq(sources.aiExcluded, false)))
-          .get()
-  )
+  const anns = recentAnnotations(start, end - 1)
+    .filter((a) =>
+      a.targetType === 'note'
+        ? !!db
+            .select({ id: notes.id })
+            .from(notes)
+            .where(and(eq(notes.id, a.targetId), isNull(notes.deletedAt), eq(notes.aiExcluded, false)))
+            .get()
+        : !!db
+            .select({ id: sources.id })
+            .from(sources)
+            .where(and(eq(sources.id, a.targetId), isNull(sources.deletedAt), eq(sources.space, 'library'), eq(sources.aiExcluded, false)))
+            .get()
+    )
+    .filter((annotation) => {
+      if (!evidence) return true
+      if (!evidence.root(annotation.targetType, annotation.targetId, { view: 'stored_reflection_annotation', annotation })) return false
+      evidence.watch('annotation:' + annotation.id, () => db.select().from(annotations).where(eq(annotations.id, annotation.id)).get())
+      return true
+    })
   const annotationsOut: ReflectionMaterial['annotations'] = {
     highlights: anns.length,
     items: anns
@@ -551,12 +662,18 @@ export function reflectionMaterial(id: string): ReflectionMaterial {
   }
 
   const L = (zhText: string, en: string): string => (zh ? zhText : en)
-  const mistakeSummary = mistakeStatistics(start, end, scoped ?? undefined)
+  const mistakeSummary = learning
+    ? learning.mistakes(start, end, scoped ?? undefined).value
+    : mistakeStatistics(start, end, scoped ?? undefined)
+  if (learning && evidence) {
+    if (learning.core.omittedInputs) evidence.omit()
+    evidence.include('reflection-learning-status:' + id, learning.finish({ goals: goalList, mistakes: mistakeSummary, review: logs }))
+  }
   const causeLabels = zh
     ? { concept: '概念不清', calculation: '计算失误', reading: '审题错误', method: '方法不会', careless: '粗心', unknown: '无法判断' }
     : { concept: 'Concept', calculation: 'Calculation', reading: 'Reading', method: 'Method', careless: 'Careless', unknown: 'Unknown' }
   const text = [
-    `${L('本周错题', 'Mistakes this period')}：${mistakeSummary.total}；${L('已核对', 'Verified')} ${Math.round(mistakeSummary.verifiedRatio * 100)}%${
+    `${evidence ? L('本周获准错题', 'Admitted mistakes this period') : L('本周错题', 'Mistakes this period')}：${mistakeSummary.total}${mistakeSummary.total ? `；${L('已核对', 'Verified')} ${Math.round(mistakeSummary.verifiedRatio * 100)}%` : ''}${
       mistakeSummary.total
         ? `；${mistakeSummary.causes
             .filter((c) => c.count)
@@ -589,7 +706,13 @@ export function reflectionMaterial(id: string): ReflectionMaterial {
           .join('\n')}`
       : '',
     goalList.length
-      ? `${L('方向', 'Goals')}：${goalList.map((g) => `${g.title}（${L('掌握', 'mastered')} ${Math.round(g.mastered * 100)}%${g.daysLeft !== null ? `，${L(`剩 ${g.daysLeft} 天`, `${g.daysLeft} days left`)}` : ''}）`).join('；')}`
+      ? `${L('方向', 'Goals')}：${goalList.map((g) => `${g.title}（${g.masteryKnown === false ? L('掌握度未知：没有可用复习卡片', 'mastery unknown: no admitted review cards') : `${evidence ? L('获准卡片掌握', 'admitted mastery') : L('掌握', 'mastered')} ${Math.round(g.mastered * 100)}%`}${g.daysLeft !== null ? `，${L(`剩 ${g.daysLeft} 天`, `${g.daysLeft} days left`)}` : ''}）`).join('；')}`
+      : '',
+    evidence?.omissions
+      ? L(
+          '部分素材因来源授权失效或依赖记录缺失，已从本次 AI 上下文省略；以上仅是获准的记录，不要猜测缺失内容。',
+          'Some materials were omitted because source access ended or dependency records are unavailable. Only authorized records are shown; do not infer missing contents.'
+        )
       : ''
   ]
     .filter(Boolean)
@@ -639,21 +762,48 @@ const HarvestSchema = z.object({
 })
 
 export async function harvestReflection(id: string): Promise<ReflectionHarvest> {
-  const r = getReflection(id)
-  if (!r) throw new Error('Reflection not found')
   const zh = zhUI()
   const s = getSettings()
   if (!s.ai.chat.providerId || !s.ai.chat.model) throw new Error(zh ? '还没有设置 AI 模型' : 'No AI model configured')
-  const body = reflectionText(id)
+  const opened = currentRepresentationVault(),
+    captured = opened.connection.transaction(() => {
+      const r = getReflection(id)
+      if (!r?.noteId) throw new Error('Reflection not found')
+      const state = loadDoc(r.noteId),
+        body = clip(reflectionDocText(stateToContent(state).doc, zh), 8000),
+        scope = createReflectionEvidenceScope(false)
+      if (!scope.root('note', r.noteId, { view: 'reflection_harvest_body', title: r.title, body, stateHash: payloadHash(state) }))
+        throw new Error('HARVEST_INPUT_UNAVAILABLE')
+      const page = readAuthorizedInsightInputs(40),
+        existing = page.inputs.filter((input) => scope.insight(input.value)).map((input) => input.value)
+      if (page.omittedInputs) scope.omit()
+      const proof = captureHarvestProof(
+        opened,
+        id,
+        r.noteId,
+        existing.map((insight) => insight.id)
+      )
+      scope.watch('harvest-proof', () =>
+        captureHarvestProof(
+          opened,
+          id,
+          r.noteId!,
+          existing.map((insight) => insight.id)
+        )
+      )
+      const graph = scope.dependencies()
+      if (!historyEvidenceDependenciesReadable(JSON.stringify({ evidenceDependencies: graph }), '', opened.connection))
+        throw new Error('HARVEST_INPUT_UNAVAILABLE')
+      return { r, body, scope, existing, proof, graph }
+    })(),
+    { r, body, scope, existing, proof, graph } = captured,
+    guard = () => {
+      if (getSqlite() !== opened.connection) throw new Error('HARVEST_INPUT_UNAVAILABLE')
+      scope.assertCurrent()
+    }
   if (!body.replace(/【[^】]*】|（还没写）|\(empty\)/g, '').trim()) throw new Error(zh ? '复盘还是空的' : 'The reflection is empty')
-  const existing = listInsights()
-    .filter((i) => i.status === 'active')
-    .slice(0, 40)
   const refs = new Map(existing.map((x, i) => [`i${i + 1}`, x]))
-  const out = await structured({
-    purpose: 'reflection',
-    providerId: s.ai.chat.providerId,
-    model: s.ai.chat.model,
+  const input = {
     system: zh
       ? `你帮用户整理一次复盘。只提炼用户**自己写出的**认识与打算，不要替他总结出他没写的结论。
 - insights：用户得出的洞见（对学习、方法、领域的认识），一句话，保留他的意思。没有就留空。
@@ -668,13 +818,29 @@ export async function harvestReflection(id: string): Promise<ReflectionHarvest> 
       existing.length
         ? `${zh ? '已有洞见' : 'Existing insights'}：\n${existing.map((x, i) => `i${i + 1} [${x.confidence}] ${x.statement}`).join('\n')}`
         : '',
-      `${zh ? '复盘' : 'Reflection'}（${r.title}）：\n${clip(body, 8000)}`
+      `${zh ? '复盘' : 'Reflection'}（${r.title}）：\n${body}`,
+      scope.omissions
+        ? zh
+          ? '部分已有洞见因来源不可确认或权限受限，未提供给本次模型；不要猜测其内容。'
+          : 'Some existing insights have unavailable provenance or permissions and were omitted; do not infer their contents.'
+        : ''
     ]
       .filter(Boolean)
-      .join('\n\n'),
-    schema: HarvestSchema
+      .join('\n\n')
+  }
+  guard()
+  const restored = cachedHarvest(opened, id, proof, input)
+  if (restored) return restored
+  const out = await structured({
+    purpose: 'reflection',
+    providerId: s.ai.chat.providerId,
+    model: s.ai.chat.model,
+    ...input,
+    schema: HarvestSchema,
+    guard
   })
-  return {
+  guard()
+  const result = {
     insights: out.insights,
     revisions: out.revisions
       .map((v) => {
@@ -686,15 +852,37 @@ export async function harvestReflection(id: string): Promise<ReflectionHarvest> 
       .filter((x): x is NonNullable<typeof x> => !!x),
     actions: out.actions
   }
+  return opened.connection.transaction(() => {
+    guard()
+    const harvestId = newId()
+    return storeHarvestReceipt(opened, {
+      id: harvestId,
+      reflectionId: id,
+      proof,
+      input,
+      result,
+      graph: deriveEvidenceDependencies(harvestId, graph)
+    })
+  })()
 }
 
 /** 保存用户确认的洞见、修正与行动项，复盘标记为完成 */
-export function commitReflection(id: string, input: HarvestCommit): Reflection {
-  const r = getReflection(id)
-  if (!r) throw new Error('Reflection not found')
+export function commitReflection(id: string, rawInput: HarvestCommit): Reflection {
+  if (getSqlite().inTransaction) throw new Error('HARVEST_PARENT_TRANSACTION_UNAVAILABLE')
+  const input = HarvestCommitSchema.parse(rawInput)
   const db = getDb()
   const now = Date.now()
+  const opened = currentRepresentationVault(),
+    effects: (() => void)[] = [],
+    commitHash = payloadHash(JSON.stringify(input))
+  let changed = false
   db.transaction((tx) => {
+    const r = getReflection(id)
+    if (!r) throw new Error('Reflection not found')
+    const receipt = input.harvestId ? prepareHarvestCommit(opened, id, input.harvestId, commitHash) : null
+    if (receipt?.alreadyApplied) return
+    if (receipt && input.revisions.some((revision) => !receipt.revisionIds.includes(revision.insightId)))
+      throw new Error('HARVEST_REVISION_UNAVAILABLE')
     for (const it of input.insights) {
       const insightId = newId()
       tx.insert(insights)
@@ -708,6 +896,7 @@ export function commitReflection(id: string, input: HarvestCommit): Reflection {
           updatedBy: deviceId()
         })
         .run()
+      sealInsightEvidence(insightId, receipt?.graph)
       tx.insert(insightVersions)
         .values({
           id: newId(),
@@ -735,14 +924,17 @@ export function commitReflection(id: string, input: HarvestCommit): Reflection {
           .run()
     }
     for (const v of input.revisions)
-      reviseInsight(tx, v.insightId, { statement: v.statement, confidence: v.confidence, reason: v.reason }, now)
+      reviseInsight(tx, v.insightId, { statement: v.statement, confidence: v.confidence, reason: v.reason }, now, receipt?.graph)
     for (const a of input.actions)
-      tx.insert(actions)
-        .values({ id: newId(), title: a.title, dueAt: a.dueAt, reviewId: id, createdAt: now, updatedAt: now, updatedBy: deviceId() })
-        .run()
+      createAction(a.title, a.dueAt, null, { reviewId: id, inputOrigin: 'ai', evidenceDependencies: receipt?.graph }, (effect) =>
+        effects.push(effect)
+      )
     tx.update(reviews).set({ status: 'done', completedAt: now, updatedAt: now }).where(eq(reviews.id, id)).run()
+    if (input.harvestId) markHarvestApplied(opened, id, input.harvestId, commitHash)
+    changed = true
   })
-  emit('reflection:changed', {})
+  effects.forEach((effect) => effect())
+  if (changed) emit('reflection:changed', {})
   return getReflection(id)!
 }
 
@@ -764,26 +956,45 @@ export function listInsights(): Insight[] {
   return getDb().select().from(insights).where(isNull(insights.deletedAt)).orderBy(desc(insights.updatedAt)).all().map(toInsight)
 }
 
-export function createLensInsight(statement: string, origin: LensOrigin): Insight {
+export function createLensInsight(
+  statement: string,
+  origin: LensOrigin,
+  afterCommit?: (effect: () => void) => void,
+  evidenceDependencies?: EvidenceDependencyGraph
+): Insight {
+  if (getSqlite().inTransaction && !afterCommit) throw new Error('INSIGHT_PARENT_TRANSACTION_REQUIRED')
   const id = newId(),
     now = Date.now()
-  getDb()
-    .insert(insights)
-    .values({
-      id,
-      statement,
-      confidence: 'hypothesis',
-      origin: JSON.stringify(origin),
-      createdAt: now,
-      updatedAt: now,
-      updatedBy: deviceId()
-    })
-    .run()
-  getDb()
-    .insert(insightVersions)
-    .values({ id: newId(), insightId: id, version: 1, statement, confidence: 'hypothesis', reason: JSON.stringify(origin), createdAt: now })
-    .run()
-  emit('reflection:changed', {})
+  getDb().transaction(() => {
+    getDb()
+      .insert(insights)
+      .values({
+        id,
+        statement,
+        confidence: 'hypothesis',
+        origin: JSON.stringify(origin),
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: deviceId()
+      })
+      .run()
+    getDb()
+      .insert(insightVersions)
+      .values({
+        id: newId(),
+        insightId: id,
+        version: 1,
+        statement,
+        confidence: 'hypothesis',
+        reason: JSON.stringify(origin),
+        createdAt: now
+      })
+      .run()
+    sealInsightEvidence(id, evidenceDependencies)
+  })
+  const notify = () => emit('reflection:changed', {})
+  if (afterCommit) afterCommit(notify)
+  else notify()
   return toInsight(getDb().select().from(insights).where(eq(insights.id, id)).get()!)
 }
 
@@ -810,7 +1021,8 @@ function reviseInsight(
   tx: Tx,
   id: string,
   patch: { statement?: string; confidence?: InsightConfidence; status?: 'active' | 'refuted'; reason?: string },
-  now = Date.now()
+  now = Date.now(),
+  evidence?: EvidenceDependencyGraph
 ): void {
   const cur = tx.select().from(insights).where(eq(insights.id, id)).get()
   if (!cur) return
@@ -833,6 +1045,7 @@ function reviseInsight(
       createdAt: now
     })
     .run()
+  sealInsightEvidence(id, evidence, cur)
 }
 
 export function updateInsight(
@@ -865,7 +1078,7 @@ function toAction(r: ActionRow): ActionItem {
     goalId: r.goalId,
     ownerPersonId: r.ownerPersonId,
     ownerName: r.ownerName,
-    origin: r.origin ? JSON.parse(r.origin) : null,
+    origin: actionLensOrigin(r.origin),
     createdAt: r.createdAt
   }
 }
@@ -885,64 +1098,111 @@ export function createAction(
   title: string,
   dueAt: number | null,
   goalId: string | null = null,
-  metadata: { ownerPersonId?: string | null; ownerName?: string | null; origin?: LensOrigin } = {}
+  metadata: { ownerPersonId?: string | null; ownerName?: string | null; origin?: LensOrigin; reviewId?: string } & ActionEvidenceWrite = {},
+  afterCommit?: (effect: () => void) => void
 ): ActionItem {
+  if (getSqlite().inTransaction && !afterCommit) throw new Error('ACTION_PARENT_TRANSACTION_REQUIRED')
   const now = Date.now()
   const id = newId()
-  getDb()
-    .insert(actions)
-    .values({
-      id,
-      title,
-      dueAt,
-      goalId,
-      ownerPersonId: metadata.ownerPersonId,
-      ownerName: metadata.ownerName,
-      origin: metadata.origin ? JSON.stringify(metadata.origin) : null,
-      createdAt: now,
-      updatedAt: now,
-      updatedBy: deviceId()
-    })
-    .run()
-  emit('reflection:changed', {})
-  emit('plan:changed', {})
+  const db = getDb()
+  db.transaction(() => {
+    db.insert(actions)
+      .values({
+        id,
+        title,
+        dueAt,
+        goalId,
+        reviewId: metadata.reviewId,
+        ownerPersonId: metadata.ownerPersonId,
+        ownerName: metadata.ownerName,
+        origin: metadata.origin ? JSON.stringify(metadata.origin) : null,
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: deviceId()
+      })
+      .run()
+    sealActionEvidence(id, metadata)
+  })
+  const notify = () => {
+    emit('reflection:changed', {})
+    emit('plan:changed', {})
+  }
+  if (afterCommit) afterCommit(notify)
+  else notify()
   return toAction(getDb().select().from(actions).where(eq(actions.id, id)).get()!)
+}
+
+/** The renderer supplies a reply owner, never a graph or an input-origin label.
+ * Explicit local saving preserves legacy/withdrawn ancestry instead of promoting
+ * a confirmed model draft to user-authored globally reusable input. */
+export function createDerivedAction(messageId: string, title: string, dueAt: number | null, goalId: string | null = null): ActionItem {
+  const storage = chatStorage(),
+    message = storage.message(messageId),
+    conversation = message ? storage.conversation(message.conversationId) : null
+  if (
+    isReservedUiOwner(messageId) ||
+    !message ||
+    message.role !== 'assistant' ||
+    message.status === 'streaming' ||
+    !conversation ||
+    conversation.deletedAt !== null
+  )
+    throw new Error('ACTION_RESPONSE_UNAVAILABLE')
+  if (hasPrivateAttachmentHistory(message.conversationId)) throw new Error('ACTION_SHARED_WRITE_UNAVAILABLE')
+  return createAction(title, dueAt, goalId, {
+    inputOrigin: 'ai',
+    evidenceDependencies: messageEvidenceDependencies(message.context, message.id, storage.connection) ?? {
+      artifactRef: message.id,
+      completeness: 'legacy_unknown',
+      dependencies: []
+    }
+  })
 }
 
 export function updateAction(
   id: string,
-  patch: { title?: string; status?: ActionItem['status']; dueAt?: number | null; phaseId?: string | null }
+  patch: { title?: string; status?: ActionItem['status']; dueAt?: number | null; phaseId?: string | null },
+  afterCommit?: (effect: () => void) => void,
+  evidenceDependencies?: EvidenceDependencyGraph
 ): ActionItem {
-  const row = getDb()
-    .select()
-    .from(actions)
-    .where(and(eq(actions.id, id), isNull(actions.deletedAt)))
-    .get()
-  if (!row) throw new Error('Action not found')
-  if (
-    patch.phaseId &&
-    !getDb()
+  if (getSqlite().inTransaction && !afterCommit) throw new Error('ACTION_PARENT_TRANSACTION_REQUIRED')
+  const db = getDb()
+  db.transaction(() => {
+    const row = db
       .select()
-      .from(goalPhases)
-      .where(and(eq(goalPhases.id, patch.phaseId), eq(goalPhases.goalId, row.goalId ?? ''), isNull(goalPhases.deletedAt)))
+      .from(actions)
+      .where(and(eq(actions.id, id), isNull(actions.deletedAt)))
       .get()
-  )
-    throw new Error('Phase not found in direction')
-  const now = Date.now()
-  getDb()
-    .update(actions)
-    .set({
-      ...(patch.phaseId !== undefined ? { phaseId: patch.phaseId } : {}),
-      ...(patch.title !== undefined ? { title: patch.title } : {}),
-      ...(patch.dueAt !== undefined ? { dueAt: patch.dueAt } : {}),
-      ...(patch.status ? { status: patch.status, doneAt: patch.status === 'done' ? now : null } : {}),
-      updatedAt: now,
-      updatedBy: deviceId()
-    })
-    .where(eq(actions.id, id))
-    .run()
-  emit('reflection:changed', {})
-  emit('plan:changed', {})
+    if (!row) throw new Error('Action not found')
+    if (
+      patch.phaseId &&
+      !db
+        .select()
+        .from(goalPhases)
+        .where(and(eq(goalPhases.id, patch.phaseId), eq(goalPhases.goalId, row.goalId ?? ''), isNull(goalPhases.deletedAt)))
+        .get()
+    )
+      throw new Error('Phase not found in direction')
+    const now = Date.now()
+    db.update(actions)
+      .set({
+        ...(patch.phaseId !== undefined ? { phaseId: patch.phaseId } : {}),
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.dueAt !== undefined ? { dueAt: patch.dueAt } : {}),
+        ...(patch.status ? { status: patch.status, doneAt: patch.status === 'done' ? now : null } : {}),
+        updatedAt: now,
+        updatedBy: deviceId()
+      })
+      .where(eq(actions.id, id))
+      .run()
+    sealActionEvidence(id, { evidenceDependencies }, row)
+  })
+  const notify = () => {
+    emit('reflection:changed', {})
+    emit('plan:changed', {})
+  }
+  if (afterCommit) afterCommit(notify)
+  else notify()
   return toAction(getDb().select().from(actions).where(eq(actions.id, id)).get()!)
 }
 

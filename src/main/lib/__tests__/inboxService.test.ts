@@ -116,7 +116,37 @@ vi.mock('../../services/jobs', () => ({
 }))
 vi.mock('../../services/recognize', () => ({ localRecognizerInstalled: () => state.installed, recognizeRegionDetailed: state.recognize }))
 vi.mock('../../services/ai/structured', () => ({ structured: state.structured }))
-vi.mock('../../services/ai/retrieve', () => ({ similarTo: state.similar }))
+// These existing tests isolate inbox classification/landing. Actual lease,
+// selected corpus, transport, and privacy behavior are exercised in inboxRetrieve.
+vi.mock('../../services/ai/retrieve', () => ({ similarTo: async (...args: unknown[]) => ({ hits: await state.similar(...args), availability: 'ready', inputBasis: 'inbox_text_and_recognition', inputProjections: 1 }) }))
+vi.mock('../../services/ai/similarityInput', () => ({ captureInboxSimilarity: (id: string) => ({
+  text: [state.rows.find(row => row.id === id)?.text, state.rows.find(row => row.id === id)?.recognized].filter(Boolean).join('\n\n'),
+  assertCurrent() {}, release() {}
+}) }))
+// This suite isolates classification/scheduling against its existing in-memory
+// storage double. Real receipt, ACL, rollback and selected-snapshot behavior is
+// covered with registered SQLite stores in chatOutput and inboxRetrieve.
+vi.mock('../../services/inboxEvidence', () => ({
+  captureInboxEvidence: () => ({ graph: {}, snapshotHash: 'input', assertCurrent() {} }),
+  sealInboxInputEvidence() {}, sealInboxSuggestionEvidence() {},
+  inboxInputDependencies: () => ({}), inboxSuggestionDependencies: () => ({})
+}))
+vi.mock('../../services/goalEvidence', () => ({
+  captureGoalTitleEvidence: (id: string) => ({ value: state.goals.find((goal) => goal.id === id), graph: {}, snapshotHash: id, assertCurrent() {} })
+}))
+vi.mock('../../services/reflectionEvidence', () => ({
+  createReflectionEvidenceScope: () => ({ include() {}, root: () => true, watch() {}, assertCurrent() {}, dependencies: () => ({}) })
+}))
+vi.mock('../../services/attachmentDerived', () => ({ protectProposalEvidence() {} }))
+vi.mock('../../services/ai/evidenceDependencies', () => ({
+  mergeEvidenceDependencies: () => ({}),
+  messageEvidenceDependencies: () => {
+    throw new Error('UNEXPECTED_FEEDBACK_MESSAGE_DEPENDENCY_READ_IN_INBOX_HOST')
+  },
+  historyEvidenceDependenciesReadable: () => {
+    throw new Error('UNEXPECTED_FEEDBACK_HISTORY_DEPENDENCY_READ_IN_INBOX_HOST')
+  }
+}))
 import { accept, checkInboxSchedule, registerInboxJobs, retryRecognition, triage } from '../../services/inbox'
 const row = (id: string): Row => ({
   id,

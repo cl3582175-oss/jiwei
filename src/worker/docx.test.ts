@@ -4,6 +4,7 @@ import { join } from 'path'
 import JSZip from 'jszip'
 import { describe, expect, it } from 'vitest'
 import { parseDocx } from './docx'
+import { readNativeArtifact } from '../main/services/parsers/nativeDocument'
 
 describe('structured Word document', () => {
   it('parses an actual generated docx with styles, numbered headings, lists and merged cells', async () => {
@@ -45,6 +46,14 @@ describe('structured Word document', () => {
       expect(chunks.map((c) => c.text).join('')).toContain('- 清单事项')
       expect(chunks.find((c) => c.kind === 'table')?.text).toContain('colspan="2"')
       expect(chunks.find((c) => c.kind === 'table')?.text).toContain('表1 合成数据')
+      const native = await parseDocx(path, { nativeArtifact: true })
+      const payload = readNativeArtifact(native.nativeArtifact)
+      const raw = payload.raw as { parts: Record<string, string> }
+      expect(Buffer.from(raw.parts['word/document.xml'], 'base64').toString('utf8')).toBe(
+        await zip.file('word/document.xml')!.async('string')
+      )
+      expect(payload.nodes.filter((n) => n.kind === 'cell')).toHaveLength(3)
+      expect(native.segments).toEqual(chunks)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

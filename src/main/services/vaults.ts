@@ -1,16 +1,18 @@
 import { app, BrowserWindow, dialog } from 'electron'
-import { existsSync } from 'fs'
+import { existsSync, realpathSync } from 'fs'
 import { mkdir, readdir } from 'fs/promises'
 import { basename, join } from 'path'
 import log from 'electron-log/main'
-import { dataDir } from '../db'
+import { dataDir, getSqlite } from '../db'
+import { assertKnowledgeConnection } from '../db/knowledgeConnection'
 import { defaultDataDir, looksLikeCloudFolder, readBootConfig, writeBootConfig, type VaultEntry } from '../lib/config'
 import { flushAll } from './docs'
 import { closeDatabase } from '../db'
-import { requestRendererFlush } from '../lifecycle'
+import { requestRendererFlush, requestRendererSessionEnd } from '../lifecycle'
 import { newId } from '../lib/ids'
 import { setVaultName, vaultName } from './device'
 import type { Vault } from '@shared/types'
+export { registeredVaultId } from './vaultIdentity'
 
 // 知识库 = 一个数据目录。可以创建、打开、切换多个知识库；共享时同步整个目录。
 
@@ -26,12 +28,20 @@ function entries(): VaultEntry[] {
   return list
 }
 
+/** Startup owns registration of the already-opened vault; permission guards remain read-only. */
+export function initializeVaultRegistry(): void {
+  const opened = assertKnowledgeConnection(getSqlite())
+  if (realpathSync(join(dataDir(), 'jiwei.db')) !== opened) throw new Error('UNTRUSTED_VAULT')
+  entries()
+}
+
 export function listVaults(): Vault[] {
   const current = dataDir()
   return entries().map((v) => ({ ...v, active: v.path === current, ...(v.path === current && vaultName() ? { name: vaultName()! } : {}) }))
 }
 
 async function relaunchInto(path: string): Promise<void> {
+  await requestRendererSessionEnd('vault_switch')
   await requestRendererFlush()
   flushAll()
   closeDatabase()

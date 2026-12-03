@@ -356,11 +356,9 @@ describe('proactive turn search', () => {
       return output
     })
     expect(state.read.mock.calls.map((call) => call[1])).toEqual(['https://example.org/article-1', 'https://example.org/article-2'])
-    expect(output.kbHits).toHaveLength(4)
-    expect(output.webHits).toHaveLength(8)
-    expect(output.webHits.filter((hit) => hit.parentId === 'page-1')).toHaveLength(2)
-    expect(output.webHits.filter((hit) => hit.parentId === 'page-2')).toHaveLength(2)
-    expect(output.webHits.filter((hit) => hit.snippetOnly)).toHaveLength(4)
+    expect(output.kbHits).toEqual(knowledge)
+    expect(output.webHits).toHaveLength(4)
+    expect(output.kbHits.length + output.webHits.length).toBe(12)
     expect(output.webHits.find((hit) => hit.parentId === 'page-1' && hit.suspicious)).toMatchObject({
       locator: 'chars=24-46',
       text: 'climate adaptation two',
@@ -405,7 +403,7 @@ describe('proactive turn search', () => {
     const output = await run(() => runPreSearchForTurn(s, { kbHits: [], pushStep: (step) => steps.push(step) }))
     expect(output.failed).toBe(false)
     expect(output.webHits.find((hit) => hit.url === 'https://example.org/article-1')).toMatchObject({ snippetOnly: true })
-    expect(output.webHits.filter((hit) => hit.parentId === 'page-2')).toHaveLength(2)
+    expect(output.webHits.filter((hit) => hit.parentId === 'page-2')).toHaveLength(3)
     expect(steps.map((step) => [step.id, step.status])).toEqual([
       ['pre-search', 'done'],
       ['pre-read-0', 'error'],

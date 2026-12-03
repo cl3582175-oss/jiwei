@@ -1,7 +1,7 @@
 {
   "name": "jiwei",
   "productName": "积微",
-  "version": "0.14.23",
+  "version": "0.15.0",
   "description": "积微 · Jiwei — 懂你的个人智能体",
   "main": "./out/main/index.js",
   "author": "青风铃",
@@ -23,7 +23,10 @@
     "test": "vitest run",
     "lint": "eslint .",
     "format": "prettier --write \"src/**/*.{ts,tsx,css}\" \"e2e/**/*.ts\" \"*.{ts,mjs,json}\"",
-    "check": "npm run typecheck && npm run lint && npm test"
+    "check": "npm run typecheck && npm run lint && npm test",
+    "eval:rag": "npm run build && playwright test -c playwright.rag-eval.config.ts",
+    "eval:rag:run": "playwright test -c playwright.rag-eval.config.ts",
+    "eval:rag:typecheck": "tsc -p eval/rag/tsconfig.json"
   },
   "dependencies": {
     "@electron-toolkit/preload": "^3.0.2",

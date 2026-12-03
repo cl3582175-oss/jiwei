@@ -1,7 +1,7 @@
-import { refreshAttachmentNotePrivacy, releaseAttachments, unreleaseAttachments } from './notePrivacy'
+import { refreshAttachmentNotePrivacy, releaseAttachments, unreleaseAttachments, canUseNote } from './notePrivacy'
 import { CODE_EXTS } from './parsers/code'
 export { canReadSource } from './attachmentsAccess'
-import { attachmentOwner as owner } from './attachmentsAccess'
+import { ATTACHMENT_DRAFT_OWNER_PREFIX, attachmentOwner as owner, conversationNoteIds } from './attachmentsAccess'
 import { and, asc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { dialog, type BrowserWindow } from 'electron'
 import { basename, extname, join } from 'node:path'
@@ -20,7 +20,7 @@ import {
   chatProjects,
   projectSources
 } from '../db/schema'
-import { emit, onMainEvent } from '../events'
+import { emit, emitToWindows, onMainEvent } from '../events'
 import { newId } from '../lib/ids'
 import { tr } from '../lib/messages'
 import { attachEn, attachZh } from '../../renderer/src/features/attachments/messages'
@@ -29,7 +29,7 @@ import type { z } from 'zod'
 import type { AttachmentAddSchema } from '@shared/schemas'
 import { assetPath, collectGarbage, importFile } from './assets'
 import { deviceId } from './device'
-import { EXT_KIND, getSource, purgeSourceData, trashSource } from './sources'
+import { EXT_KIND, getSource, purgeSourceData, recordFileImport, trashSource } from './sources'
 import { canSegment, enqueueSegment } from './jobKinds'
 import { applySubtitleFile, canAutoTranscribe, enqueueTranscribe, findSidecarSubtitles, isMedia } from './asr'
 import { enqueueMoss, mossStatus } from './moss'
@@ -73,16 +73,22 @@ const projectRelations = (sourceId: string) =>
     .where(and(eq(projectSources.itemType, 'source'), eq(projectSources.itemId, sourceId)))
     .all()
 function privateSource(id: string): boolean {
-  return relations(id).some((r) => r.conversationId.startsWith(PRIVATE_DRAFT) || owner(r.conversationId)?.incognito)
+  // Ended memory-only envelopes remain private identities, never public attachments.
+  return relations(id).some(
+    (r) =>
+      r.conversationId.startsWith(PRIVATE_DRAFT) ||
+      getDb().select({ incognito: conversations.incognito }).from(conversations).where(eq(conversations.id, r.conversationId)).get()
+        ?.incognito
+  )
 }
 const changed = (sourceIds?: string[], conversationId?: string): void => emit('attachments:changed', { sourceIds, conversationId })
 
-export function attachmentStatus(sourceIds: string[]): Attachment[] {
+export function attachmentStatus(sourceIds: string[], conversationId: string | null = null): Attachment[] {
   if (!sourceIds.length) return []
   const db = getDb(),
     recognizing = new Map(recognizingSources(sourceIds).map((r) => [r.id, r.progress]))
   return sourceIds.flatMap((id) => {
-    if (id.startsWith('note:')) return noteReference(id.slice(5)) ?? []
+    if (id.startsWith('note:')) return noteReference(id.slice(5), conversationId) ?? []
     const source = getSource(id)
     if (!source) return []
     const tasks = db
@@ -185,6 +191,7 @@ function queue(sourceId: string, ext: string, path: string): void {
 
 export async function addAttachments(input: z.infer<typeof AttachmentAddSchema>, opts: { projectId?: string } = {}): Promise<Attachment[]> {
   const db = getDb(),
+    connection = getSqlite(),
     o = input.conversationId ? owner(input.conversationId) : null
   if (input.conversationId && !o) throw new Error('Conversation or decision not found')
   const projectActive = (): boolean =>
@@ -235,6 +242,7 @@ export async function addAttachments(input: z.infer<typeof AttachmentAddSchema>,
           result.push(failure(entry.name, size, 'failed', tr('文件太大（25 MB 以内）', 'File too large (up to 25 MB)')))
           continue
         }
+        const startedAt = Date.now()
         let path = entry.path ?? join(temp, `${index}-${basename(entry.name)}`)
         if (entry.data) await writeFile(path, entry.data)
         const info = await stat(path)
@@ -261,6 +269,7 @@ export async function addAttachments(input: z.infer<typeof AttachmentAddSchema>,
           await writeFile(path, compressImage(await readFile(entry.path ?? join(temp, `${index}-${basename(entry.name)}`))))
         }
         const { row: asset } = await importFile(path)
+        if (getDb() !== db || getSqlite() !== connection || !connection.open) throw new Error('ATTACHMENT_IMPORT_OWNER_CHANGED')
         if (!projectActive()) throw new Error(tr('项目不存在或已删除', 'Project not found'))
         const candidates = db
           .select()
@@ -307,18 +316,30 @@ export async function addAttachments(input: z.infer<typeof AttachmentAddSchema>,
                 updatedBy: deviceId()
               })
               .run()
+            if (!incognito) recordFileImport(connection, id, startedAt)
             if (opts.projectId)
               db.insert(projectSources)
                 .values({ projectId: opts.projectId, itemType: 'source', itemId: id, origin: 'upload', createdAt: now })
                 .run()
-            if (incognito && !input.conversationId)
+            if (!input.conversationId && !opts.projectId)
               db.insert(conversationAttachmentsTable)
-                .values({ conversationId: PRIVATE_DRAFT + (input.draftId ?? newId()), sourceId: id, createdAt: now })
+                .values({
+                  conversationId: incognito ? PRIVATE_DRAFT + (input.draftId ?? newId()) : ATTACHMENT_DRAFT_OWNER_PREFIX + id,
+                  sourceId: id,
+                  createdAt: now
+                })
                 .run()
           })
-          queue(id, asset.ext, entry.path ?? path)
+        } else if (existing.space === 'attachment' && !input.conversationId && !opts.projectId && !incognito && !relations(id).length) {
+          // Reattaching a file is an explicit upload of the same bytes, including
+          // drafts saved by versions that did not store an ordinary draft owner.
+          db.insert(conversationAttachmentsTable)
+            .values({ conversationId: ATTACHMENT_DRAFT_OWNER_PREFIX + id, sourceId: id, createdAt: now })
+            .run()
         }
         if (input.conversationId) bindAttachments(input.conversationId, [id], null)
+        if (!existing || (existing.space === 'attachment' && canSegment(asset.ext) && !listSegments(id).length))
+          queue(id, asset.ext, entry.path ?? path)
         result.push(...attachmentStatus([id]))
       } catch (e) {
         result.push(failure(entry.name, size, 'failed', attachmentFailureReason(e)))
@@ -351,6 +372,7 @@ export function bindAttachments(conversationId: string, sourceIds: string[], mes
         )
       if (s.space === 'library' && s.aiExcluded) throw new Error(tr('这份资料设为不给 AI', 'This source is excluded from AI'))
       const refs = relations(sourceId)
+      let assetToParse: typeof assets.$inferSelect | undefined
       if (
         (target.incognito &&
           (s.space === 'library' ||
@@ -363,10 +385,7 @@ export function bindAttachments(conversationId: string, sourceIds: string[], mes
           copy.id,
           listSegments(s.id).map(({ kind, text, locator }) => ({ kind, text, locator }))
         )
-        if (!listSegments(copy.id).length && s.assetId) {
-          const a = db.select().from(assets).where(eq(assets.id, s.assetId)).get()
-          if (a) queue(copy.id, a.ext, assetPath(a.id, a.ext))
-        }
+        if (!listSegments(copy.id).length && s.assetId) assetToParse = db.select().from(assets).where(eq(assets.id, s.assetId)).get()
         s = copy
       }
       if (target.incognito)
@@ -390,6 +409,15 @@ export function bindAttachments(conversationId: string, sourceIds: string[], mes
           set: { removedAt: null, ...(prior?.messageId ? {} : { messageId }), ...(prior?.removedAt ? { fullTextSent: false } : {}) }
         })
         .run()
+      db.delete(conversationAttachmentsTable)
+        .where(
+          and(
+            eq(conversationAttachmentsTable.conversationId, ATTACHMENT_DRAFT_OWNER_PREFIX + s.id),
+            eq(conversationAttachmentsTable.sourceId, s.id)
+          )
+        )
+        .run()
+      if (assetToParse) queue(s.id, assetToParse.ext, assetPath(assetToParse.id, assetToParse.ext))
       bound.push(s.id)
     }
   })
@@ -406,7 +434,7 @@ export function conversationAttachments(conversationId: string): Attachment[] {
     .orderBy(asc(conversationAttachmentsTable.createdAt))
     .all()
     .map((r) => r.id)
-  return attachmentStatus([...ids, ...conversationNoteIds(conversationId).map((id) => `note:${id}`)])
+  return attachmentStatus([...ids, ...conversationNoteIds(conversationId).map((id) => `note:${id}`)], conversationId)
 }
 // 函数与表有相同的公开名称，表别名只在查询中使用。
 
@@ -483,11 +511,27 @@ export function archiveAttachments(sourceIds: string[], categoryId: string | nul
   )
     throw new Error(tr('分类不存在或已删除', 'Category not found'))
   if (sourceIds.some(privateSource)) throw new Error(tr('无痕附件不能归档', 'Incognito attachments cannot be archived'))
-  getDb()
-    .update(sources)
-    .set({ space: 'library', aiExcluded: false, categoryId, updatedAt: Date.now(), updatedBy: deviceId() })
-    .where(and(inArray(sources.id, sourceIds), isNull(sources.deletedAt)))
-    .run()
+  const db = getDb()
+  db.transaction(() => {
+    const archived = db
+      .update(sources)
+      .set({ space: 'library', aiExcluded: false, categoryId, updatedAt: Date.now(), updatedBy: deviceId() })
+      .where(and(inArray(sources.id, sourceIds), isNull(sources.deletedAt)))
+      .returning({ id: sources.id })
+      .all()
+    if (archived.length)
+      db.delete(conversationAttachmentsTable)
+        .where(
+          and(
+            inArray(
+              conversationAttachmentsTable.sourceId,
+              archived.map(({ id }) => id)
+            ),
+            sql`${conversationAttachmentsTable.conversationId} = ${ATTACHMENT_DRAFT_OWNER_PREFIX} || ${conversationAttachmentsTable.sourceId}`
+          )
+        )
+        .run()
+  })
   releaseAttachments(sourceIds)
   refreshAttachmentNotePrivacy(sourceIds)
   for (const id of sourceIds) emit('sources:changed', { id })
@@ -524,7 +568,9 @@ export async function cleanupDrafts(now = Date.now()): Promise<number> {
         eq(sources.space, 'attachment'),
         sql`${sources.createdAt} < ${now - 86400000}`,
         sql`NOT EXISTS (SELECT 1 FROM project_sources p WHERE p.item_type='source' AND p.item_id=${sources.id})`,
-        sql`NOT EXISTS (SELECT 1 FROM conversation_attachments a WHERE a.source_id=${sources.id} AND a.conversation_id NOT LIKE ${PRIVATE_DRAFT + '%'})`
+        sql`NOT EXISTS (SELECT 1 FROM conversation_attachments a WHERE a.source_id=${sources.id}
+          AND a.conversation_id NOT LIKE ${PRIVATE_DRAFT + '%'}
+          AND a.conversation_id <> ${ATTACHMENT_DRAFT_OWNER_PREFIX} || a.source_id)`
       )
     )
     .all()
@@ -547,7 +593,11 @@ export function retainDetachedAttachment(sourceId: string, originId: string): vo
 /** 调用方在删除会话的同一事务内执行。孤儿关系保留来源历史，防止被当成草稿清掉。 */
 export function detachConversationAttachments(conversationId: string): void {
   const db = getDb(),
-    incognito = owner(conversationId)?.incognito
+    incognito = db
+      .select({ incognito: conversations.incognito })
+      .from(conversations)
+      .where(eq(conversations.id, conversationId))
+      .get()?.incognito
   const ids = db
     .select({ id: conversationAttachmentsTable.sourceId })
     .from(conversationAttachmentsTable)
@@ -579,25 +629,14 @@ export async function pickAttachments(win: BrowserWindow | null): Promise<string
 /** 状态变动沿用作业/资料事件，附件 UI 不需要另造后台轮询器。 */
 export function observeAttachmentChanges(): () => void {
   const dispose = [
-    onMainEvent('jobs:changed', () => changed()),
+    onMainEvent('jobs:changed', () => emitToWindows('attachments:changed', {})),
     onMainEvent('segments:changed', () => changed()),
     onMainEvent('sources:changed', () => changed())
   ]
   return () => dispose.forEach((fn) => fn())
 }
 
-function conversationNoteIds(conversationId: string): string[] {
-  const db = getDb(),
-    c = db.select({ meta: conversations.meta }).from(conversations).where(eq(conversations.id, conversationId)).get()
-  const d = !c ? db.select({ meta: decisions.memo }).from(decisions).where(eq(decisions.id, conversationId)).get() : null
-  try {
-    const meta = c?.meta ?? d?.meta
-    return meta ? ((JSON.parse(meta) as { attachmentNotes?: string[] }).attachmentNotes ?? []) : []
-  } catch {
-    return []
-  }
-}
-export function noteReference(id: string): Attachment | null {
+export function noteReference(id: string, conversationId: string | null = null): Attachment | null {
   const n = getDb().select().from(notes).where(eq(notes.id, id)).get()
   if (!n) return null
   return {
@@ -609,7 +648,7 @@ export function noteReference(id: string): Attachment | null {
     thumbUrl: null,
     status: n.deletedAt !== null ? 'failed' : 'ready',
     progress: null,
-    error: n.aiExcluded ? tr('这份资料设为不给 AI', 'This source is excluded from AI') : null,
+    error: !canUseNote(id, conversationId) ? tr('这份资料设为不给 AI', 'This source is excluded from AI') : null,
     space: 'library',
     archivedCategoryId: n.categoryId,
     deleted: n.deletedAt !== null,
@@ -622,7 +661,7 @@ export function bindAttachmentNotes(conversationId: string, noteIds: string[]): 
     c = db.select().from(conversations).where(eq(conversations.id, conversationId)).get()
   if (!c) throw new Error('Conversation not found')
   for (const id of noteIds) {
-    const n = noteReference(id)
+    const n = noteReference(id, conversationId)
     if (!n || n.deleted || n.error) throw new Error(n?.error ?? tr('附件已删除', 'Attachment deleted'))
   }
   const meta = c.meta ? JSON.parse(c.meta) : {}

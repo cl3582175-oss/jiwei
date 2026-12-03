@@ -4,7 +4,7 @@ import type { DiscoveryStatus, DiscoveryScore } from '@shared/discover'
 import { PickScore } from '@shared/discover'
 import { dayStart, localDay } from '@shared/plan'
 import { nextOffPeak } from '@shared/inbox'
-import { getDb } from '../../db'
+import { getDb, getSqlite } from '../../db'
 import { aiUsage, feedItems } from '../../db/schema'
 import { tr } from '../../lib/messages'
 import { choosePicks } from '../../lib/pickSelection'
@@ -18,7 +18,7 @@ import { toUsd } from '@shared/money'
 import { asExternalData } from '../agent/wrap'
 import { structured, quickModel } from '../ai/structured'
 import { similarTo } from '../ai/retrieve'
-import { isReady } from '../ai/embedding'
+import { captureFeedSimilarity } from '../ai/similarityInput'
 import { enqueue, registerJobKind, runJobNow } from '../jobs'
 import { allowedCandidate, allowedRelated, discoveryContext } from './context'
 import { checkFeeds, discoverChanged, listFeeds, refreshFeed, upsertCandidate } from './feeds'
@@ -26,6 +26,12 @@ import { hasWebBackend, searchWeb } from '../retrieval/gateway'
 import { publishPick, restoreLater, dailyDeliveries, scoreAllowed } from './items'
 import { privacyFingerprint } from '../ai/privacy'
 import { audit } from '../agent/audit'
+import { payloadHash } from '../../db/derivedPayloads'
+import { newId } from '../../lib/ids'
+import { capturePickEvidence, sealGeneratedPickEvidence, type DiscoveryGeneration } from './itemEvidence'
+import { captureCandidateEvidence } from './candidateEvidence'
+import { currentRepresentationVault } from '../ai/requestReader'
+import { captureWebMetadataDependencies, mergeEvidenceDependencies } from '../ai/evidenceDependencies'
 
 const Queries = z.object({ queries: z.array(z.string().min(1).max(200)).min(3).max(6) })
 const Scores = z.object({ items: z.array(PickScore.extend({ id: z.string() })).max(20) })
@@ -67,7 +73,8 @@ export async function discoveryModel<T>(
   system: string,
   data: unknown,
   guard: () => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onGeneration?: (generation: DiscoveryGeneration) => void
 ): Promise<T> {
   const s = getSettings(),
     chat = s.ai.chat
@@ -85,7 +92,7 @@ export async function discoveryModel<T>(
   const cap = toUsd(s.discover.dailyBudget, s.discover.budgetCurrency, s.money)
   if (estimate !== null && cap !== null && discoverySpend() + estimate > cap)
     throw new BudgetError('daily', s.discover.dailyBudget, s.discover.budgetCurrency)
-  return structured({
+  const request = {
     purpose,
     providerId: chat.providerId,
     model,
@@ -94,7 +101,19 @@ export async function discoveryModel<T>(
     prompt,
     guard,
     ...(signal ? { signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]) } : {})
+  }
+  const result = await structured(request)
+  guard()
+  onGeneration?.({
+    id: newId(),
+    purpose,
+    model,
+    systemHash: payloadHash(request.system),
+    promptHash: payloadHash(prompt),
+    resultHash: payloadHash(JSON.stringify(result)),
+    parents: []
   })
+  return result
 }
 let active: Promise<{ picked: number; inboxIds: string[]; status: DiscoveryStatus['status'] }> | null = null
 export const dailyRunning = (): boolean => !!active
@@ -114,212 +133,387 @@ async function doDaily(
   signal?: AbortSignal
 ): Promise<{ picked: number; inboxIds: string[]; status: DiscoveryStatus['status'] }> {
   const db = getDb(),
+    opened = currentRepresentationVault(),
     inboxIds: string[] = [],
     context = discoveryContext(),
-    sync = (): { updatedAt: number; updatedBy: string } => ({ updatedAt: Date.now(), updatedBy: deviceId() })
-  const guard = (): void => {
-    signal?.throwIfAborted()
-    externalGuard()
-    checkDiscoveryBudget()
-    if (discoveryContext().signature !== context.signature) throw new Error('Discovery context changed')
-  }
-  status({ status: 'running', message: null, picked: 0, dedupAvailable: await isReady() })
+    sync = (): { updatedAt: number; updatedBy: string } => ({ updatedAt: Date.now(), updatedBy: deviceId() }),
+    assertOwner = (): void => {
+      if (getDb() !== db || getSqlite() !== opened.connection || !opened.connection.open) throw new Error('DISCOVERY_VAULT_CHANGED')
+    },
+    guard = (money = true): void => {
+      signal?.throwIfAborted()
+      assertOwner()
+      externalGuard()
+      context.assertCurrent()
+      if (money) checkDiscoveryBudget()
+    },
+    validScore = (row: typeof feedItems.$inferSelect) => {
+      if (!row.score || !scoreAllowed(JSON.parse(row.score))) return null
+      const captured = capturePickEvidence(row.id)
+      if (!captured || captured.contextSignature !== context.signature || !captured.candidateInputs?.length) return null
+      for (const input of captured.candidateInputs) if (captureCandidateEvidence(input.id)?.snapshotHash !== input.snapshotHash) return null
+      return captured
+    }
   let resultStatus: DiscoveryStatus['status'] = 'ok',
-    message: string | null = null
-  let stage = 'context'
+    message: string | null = null,
+    stage = 'context',
+    candidateOmitted = false
+  const failure = (error: unknown): { status: DiscoveryStatus['status']; message: string } => {
+    audit({ caller: 'job', tool: 'discover.daily', level: 'read', status: 'error', summary: `Discovery stopped in ${stage}` })
+    const failedStatus = isBudgetError(error) ? 'budget' : signal?.aborted ? 'canceled' : 'error'
+    const failedMessage =
+      failedStatus === 'budget'
+        ? tr('今日发现费用已达上限，已停止后续请求', 'Discovery budget reached; further requests stopped')
+        : failedStatus === 'canceled'
+          ? tr('精选已取消', 'Discovery canceled')
+          : tr(
+              '精选未完成，请检查来源权限、模型与连接，或重新运行',
+              'Discovery did not finish; check source permissions, model and connections or run again'
+            )
+    return { status: failedStatus, message: failedMessage }
+  }
+  status({ status: 'running', message: null, picked: 0, dedupAvailable: false })
   try {
     guard()
     if (!context.facts.directions.length && !context.facts.gaps.length) {
+      const unavailable = context.facts.omittedInputs,
+        state = unavailable ? ('error' as const) : ('ok' as const)
       status({
-        status: 'ok',
-        message: tr('先创建一个方向或积累错题，精选会据此推荐', 'Create a direction or add mistakes to guide discovery')
+        status: state,
+        picked: 0,
+        considered: 0,
+        message: unavailable
+          ? tr(
+              '部分方向或来源不可用，请检查相关来源权限后重试',
+              'Some direction or source inputs are unavailable; check their permissions and retry'
+            )
+          : tr('先创建一个方向或积累错题，精选会据此推荐', 'Create a direction or add mistakes to guide discovery')
       })
-      return { picked: 0, inboxIds, status: 'ok' }
+      return { picked: 0, inboxIds, status: state }
     }
-    for (const f of listFeeds())
-      if (f.enabled && (!f.lastFetchedAt || Date.now() - f.lastFetchedAt >= 3 * 3600000)) {
+    for (const feed of listFeeds()) {
+      if (!feed.enabled) continue
+      const needsProof = db
+        .select()
+        .from(feedItems)
+        .where(and(eq(feedItems.feedId, feed.id), eq(feedItems.status, 'new'), isNull(feedItems.deletedAt)))
+        .all()
+        .some((row) => !captureCandidateEvidence(row.id))
+      if (needsProof || !feed.lastFetchedAt || Date.now() - feed.lastFetchedAt >= 3 * 3600000) {
         guard()
-        await refreshFeed(f.id, signal)
+        await refreshFeed(feed.id, signal)
+        guard()
       }
+    }
     if (getSettings().discover.useSearch && hasWebBackend()) {
-      const q = await discoveryModel(
+      let generation: DiscoveryGeneration | undefined
+      const queries = await discoveryModel(
         'discover.queries',
         Queries,
-        'Generate 3–6 focused search queries for these directions and learning gaps, 1–2 per need.',
+        'Generate 3–6 focused search queries for these directions and learning gaps, 1–2 per need. Omitted inputs are unavailable, not evidence that the learner has no other needs.',
         context.facts,
-        guard,
-        signal
+        () => guard(),
+        signal,
+        (step) => {
+          generation = { ...step, parents: [context.evidenceDependencies.artifactRef] }
+        }
       )
-      for (const query of q.queries) {
+      if (!generation) throw new Error('DISCOVERY_GENERATION_UNAVAILABLE')
+      const generated = generation,
+        queryGraph = mergeEvidenceDependencies(generated.id, [context.evidenceDependencies])
+      for (const query of queries.queries) {
         guard()
-        for (const { url, title, snippet, publishedAt } of (await searchWeb(query, { count: 8, signal, guard })).results)
-          upsertCandidate(
-            {
-              url,
-              title,
-              summary: snippet,
-              author: null,
-              publishedAt: publishedAt ?? null,
-              audioUrl: null,
-              pdfUrl: null
-            },
-            null,
-            'search'
-          )
+        const response = await searchWeb(query, { count: 8, signal, guard: () => guard() })
+        guard()
+        db.transaction(() => {
+          guard()
+          for (const result of response.results) {
+            if (!allowedCandidate(result.url)) {
+              candidateOmitted = true
+              continue
+            }
+            const graph = mergeEvidenceDependencies(newId(), [
+              queryGraph,
+              captureWebMetadataDependencies(opened, newId(), result.url, {
+                view: 'discovery_search_result',
+                queryHash: payloadHash(query),
+                result
+              })
+            ])
+            upsertCandidate(
+              {
+                url: result.url,
+                title: result.title,
+                summary: result.snippet,
+                author: null,
+                publishedAt: result.publishedAt ?? null,
+                audioUrl: null,
+                pdfUrl: null
+              },
+              null,
+              'search',
+              false,
+              { graph, generations: [generated] }
+            )
+          }
+          guard()
+        })
       }
     }
     stage = 'deduplicate'
-    // 缓存的理由可能由后来排除的素材推导；先丢弃派生文本，再按当前允许素材重打分。
-    for (const i of db.select().from(feedItems).where(eq(feedItems.status, 'scored')).all())
-      if (i.score && !scoreAllowed(JSON.parse(i.score)))
-        db.update(feedItems).set({ status: 'new', score: null, reason: null, gap: null, related: '[]', minutes: null, ...sync() }).where(eq(feedItems.id, i.id)).run()
+    // A complete prior score is reusable only with the same learner snapshot
+    // and every candidate/feed input. Legacy rows never supply model text.
+    db.transaction(() => {
+      guard()
+      for (const row of db
+        .select()
+        .from(feedItems)
+        .where(and(eq(feedItems.status, 'scored'), isNull(feedItems.deletedAt)))
+        .all())
+        if (!validScore(row))
+          db.update(feedItems)
+            .set({
+              status: 'new',
+              score: null,
+              reason: null,
+              gap: null,
+              related: '[]',
+              minutes: null,
+              remedyId: null,
+              pickedAt: row.remedyId ? null : row.pickedAt,
+              ...sync()
+            })
+            .where(eq(feedItems.id, row.id))
+            .run()
+    })
     const enabledFeeds = new Set(
         listFeeds()
-          .filter((f) => f.enabled)
-          .map((f) => f.id)
+          .filter((feed) => feed.enabled)
+          .map((feed) => feed.id)
       ),
       candidates = db
         .select()
         .from(feedItems)
         .where(and(isNull(feedItems.deletedAt), eq(feedItems.status, 'new')))
         .all()
-        .filter((i) => (!i.feedId || enabledFeeds.has(i.feedId)) && allowedCandidate(i.url))
+        .filter((row) => (!row.feedId || enabledFeeds.has(row.feedId)) && allowedCandidate(row.url))
         .sort((a, b) => b.fetchedAt - a.fetchedAt)
         .slice(0, 120),
-      remaining: typeof candidates = []
-    for (const i of candidates) {
+      remaining: NonNullable<ReturnType<typeof captureCandidateEvidence>>[] = []
+    let dedupComplete = true
+    const unavailable = new Map<string, { availability: string; reasonCodes: string[] }>()
+    for (const row of candidates) {
       guard()
-      const matches = await similarTo(`${i.title}\n${i.summary}`, { type: 'all' }, 4, 0.86, { guard })
-      guard()
-      if (matches.length) {
-        db.update(feedItems)
-          .set({
-            status: 'dismissed',
-            reason: tr(
-              '知识库已经有相似内容（相似度 ≥ 0.86）',
-              'Similar content already exists in your knowledge base (similarity ≥ 0.86)'
-            ),
-            ...sync()
-          })
-          .where(eq(feedItems.id, i.id))
-          .run()
-        audit({
-          caller: 'job',
-          tool: 'discover.deduplicate',
-          level: 'write',
-          status: 'ok',
-          summary: 'Candidate excluded by knowledge similarity'
-        })
-      } else remaining.push(i)
-    }
-    stage = 'score'
-    const anchors = [
-      ...context.facts.directions.map((g) => g.title),
-      ...context.facts.directions.flatMap((g) => g.weakNotes.map((n) => n.title)),
-      ...context.facts.gaps.map((g) => g.concept),
-      ...context.facts.concepts.map((c) => c.name)
-    ].filter(Boolean)
-    for (let offset = 0; offset < remaining.length; offset += 10) {
-      const batch = remaining.slice(offset, offset + 10),
-        scored = await discoveryModel(
-          'discover.score',
-          Scores,
-          [
-            'Score each candidate for this learner: relevance, novelty, credibility and depth (0–5), estimated reading minutes, diverse (a genuinely useful opposing view or cross-domain angle), news, goalIds and related references from the supplied context.',
-            'relevance: 4–5 only when the candidate directly helps a supplied direction, weak note or gap; 0–1 when there is no real connection. Do not stretch weak links — it is fine for most candidates to score low.',
-            'reason: ONE sentence written to the learner (Chinese ≤ 50 characters, English ≤ 30 words) saying how it connects to a named direction / note / weak point and what they will gain. Mention the direction or note by its title.',
-            'Never mention data fields or system state in reason or gap (no "phases", "weakNotes", "gaps", "concepts", "empty", "no records", IDs). Never describe the candidate as unrelated inside reason — give it a low relevance instead.',
-            'gap: one short phrase naming the concrete gap it fills, or an empty string if none.',
-            'Never recommend topics matching recent dismiss feedback. Return only supplied candidate IDs.'
-          ].join(' '),
-          {
-            context: context.facts,
-            candidates: batch.map(({ id, title, summary, url, feedId }) => ({
-              id,
-              title,
-              summary: summary.slice(0, 800),
-              url,
-              goalId: listFeeds().find((f) => f.id === feedId)?.goalId ?? null
-            }))
-          },
-          guard,
-          signal
-        )
-      guard()
-      const ids = new Set(batch.map((i) => i.id)),
-        seen = new Set<string>()
-      for (const { id, ...score } of scored.items) {
-        if (!ids.has(id) || seen.has(id)) continue
-        seen.add(id)
-        const normalized: DiscoveryScore = {
-          ...score,
-          privacySignature: privacyFingerprint(),
-          related: allowedRelated(score.related),
-          goalIds: score.goalIds.filter((id) => context.facts.directions.some((g) => g.id === id)),
-          relevance:
-            anchors.some((a) => score.reason.toLocaleLowerCase().includes(a.toLocaleLowerCase())) && !leaksInternals(`${score.reason} ${score.gap}`)
-              ? score.relevance
-              : 0,
-          reason: score.reason.trim().slice(0, 160),
-          gap: leaksInternals(score.gap) ? '' : score.gap.trim().slice(0, 80)
+      const captured = captureCandidateEvidence(row.id)
+      if (!captured) {
+        candidateOmitted = true
+        continue
+      }
+      const input = captureFeedSimilarity(row.id, { guard: () => guard(), signal })
+      try {
+        const similarity = await similarTo(input, 4, 0.86, { requireAllProjections: true })
+        input.assertCurrent()
+        captured.assertCurrent()
+        guard()
+        dedupComplete = dedupComplete && similarity.availability === 'ready'
+        if (similarity.availability !== 'ready') {
+          const state = { availability: similarity.availability, reasonCodes: similarity.reasonCodes }
+          unavailable.set(JSON.stringify(state), state)
         }
-        db.update(feedItems)
-          .set({
-            status: 'scored',
-            score: JSON.stringify(normalized),
-            reason: normalized.reason,
-            gap: normalized.gap,
-            minutes: normalized.minutes,
-            related: JSON.stringify(normalized.related),
-            ...sync()
+        status({ dedupAvailable: dedupComplete })
+        if (similarity.availability === 'ready' && similarity.hits.length) {
+          db.update(feedItems)
+            .set({
+              status: 'dismissed',
+              reason: tr(
+                '知识库已经有相似内容（相似度 ≥ 0.86）',
+                'Similar content already exists in your knowledge base (similarity ≥ 0.86)'
+              ),
+              ...sync()
+            })
+            .where(eq(feedItems.id, row.id))
+            .run()
+          audit({
+            caller: 'job',
+            tool: 'discover.deduplicate',
+            level: 'write',
+            status: 'ok',
+            summary: 'Candidate excluded by knowledge similarity'
           })
-          .where(eq(feedItems.id, id))
-          .run()
+        } else remaining.push(captured)
+      } finally {
+        input.release()
       }
     }
-  } catch (e) {
-    audit({
-      caller: 'job',
-      tool: 'discover.daily',
-      level: 'read',
-      status: 'error',
-      summary: `Discovery stopped in ${stage}`,
-      detail: e instanceof Error ? (e.stack?.split('\n').slice(1, 3).join('\n') ?? null) : null
-    })
-    resultStatus = isBudgetError(e) ? 'budget' : signal?.aborted ? 'canceled' : 'error'
-    message =
-      resultStatus === 'budget'
-        ? tr('今日发现费用已达上限，已停止后续请求', 'Discovery budget reached; further requests stopped')
-        : resultStatus === 'canceled'
-          ? tr('精选已取消', 'Discovery canceled')
-          : tr('精选未完成，请检查模型与连接，或重新运行', 'Discovery did not finish; check model and connections or run again')
+    if (unavailable.size)
+      audit({
+        caller: 'job',
+        tool: 'discover.similarity',
+        level: 'read',
+        status: 'error',
+        summary: 'Some candidate similarity checks are unavailable',
+        detail: JSON.stringify({ unavailable: [...unavailable.values()] })
+      })
+    stage = 'score'
+    const anchors = [
+        ...context.facts.directions.map((g) => g.title),
+        ...context.facts.directions.flatMap((g) => g.weakNotes.map((n) => n.title)),
+        ...context.facts.gaps.map((g) => g.concept),
+        ...context.facts.concepts.map((c) => c.name)
+      ].filter(Boolean),
+      known = new Set(context.facts.known.map((root) => `${root.type}:${root.id}`))
+    for (let offset = 0; offset < remaining.length; offset += 10) {
+      const batch = remaining.slice(offset, offset + 10),
+        assertInputs = (): void => {
+          guard()
+          batch.forEach((input) => input.assertCurrent())
+        },
+        batchGuard = (): void => {
+          assertInputs()
+          for (const input of batch) {
+            const current = db.select({ status: feedItems.status }).from(feedItems).where(eq(feedItems.id, input.row.id)).get()
+            if (current?.status !== 'new') throw new Error('DISCOVERY_CANDIDATE_CHANGED')
+          }
+        }
+      batchGuard()
+      let generation: DiscoveryGeneration | undefined
+      const scored = await discoveryModel(
+        'discover.score',
+        Scores,
+        [
+          'Score each candidate for this learner: relevance, novelty, credibility and depth (0–5), estimated reading minutes, diverse (a useful opposing view or cross-domain angle), news, goalIds and related references from the supplied context.',
+          'relevance: 4–5 only when the candidate directly helps a supplied direction, weak note or gap; 0–1 when there is no real connection. Do not stretch weak links; it is fine for most candidates to score low.',
+          'reason: ONE sentence written to the learner (Chinese ≤ 50 characters, English ≤ 30 words) saying how it connects to a named direction / note / weak point and what they will gain. Mention the direction or note by its title.',
+          'Never mention data fields or system state in reason or gap (no "phases", "weakNotes", "gaps", "concepts", "empty", "no records", IDs). Never describe the candidate as unrelated inside reason; give it a low relevance instead.',
+          'gap: one short phrase naming the concrete gap it fills, or an empty string if none.',
+          'Never recommend topics matching recent dismiss feedback. Return only supplied candidate IDs. Omitted inputs are unavailable, not a known empty learner history.'
+        ].join(' '),
+        {
+          context: context.facts,
+          candidates: batch.map(({ row, feed }) => ({
+            id: row.id,
+            title: row.title,
+            summary: row.summary.slice(0, 800),
+            url: row.url,
+            goalId: context.facts.directions.some((g) => g.id === feed?.goalId) ? feed!.goalId : null
+          }))
+        },
+        batchGuard,
+        signal,
+        (step) => {
+          generation = { ...step, parents: [context.evidenceDependencies.artifactRef, ...batch.map((input) => input.graph.artifactRef)] }
+        }
+      )
+      batchGuard()
+      if (!generation) throw new Error('DISCOVERY_GENERATION_UNAVAILABLE')
+      const generated = generation,
+        graph = mergeEvidenceDependencies(generated.id, [context.evidenceDependencies, ...batch.map((input) => input.graph)]),
+        generations = [...new Map([...batch.flatMap((input) => input.steps), generated].map((step) => [step.id, step])).values()],
+        candidateInputs = batch.map((input) => ({ id: input.row.id, snapshotHash: input.snapshotHash })),
+        seen = new Set<string>()
+      db.transaction(() => {
+        batchGuard()
+        for (const { id, ...value } of scored.items) {
+          const target = batch.find((input) => input.row.id === id)
+          if (!target || seen.has(id)) continue
+          seen.add(id)
+          const normalized: DiscoveryScore = {
+            ...value,
+            privacySignature: privacyFingerprint(),
+            related: allowedRelated(value.related).filter((root) => known.has(`${root.type}:${root.id}`)),
+            goalIds: value.goalIds.filter((id) => context.facts.directions.some((g) => g.id === id)),
+            relevance:
+              anchors.some((anchor) => value.reason.toLocaleLowerCase().includes(anchor.toLocaleLowerCase())) &&
+              !leaksInternals(`${value.reason} ${value.gap}`)
+                ? value.relevance
+                : 0,
+            reason: value.reason.trim().slice(0, 160),
+            gap: leaksInternals(value.gap) ? '' : value.gap.trim().slice(0, 80)
+          }
+          db.update(feedItems)
+            .set({
+              status: 'scored',
+              score: JSON.stringify(normalized),
+              reason: normalized.reason,
+              gap: normalized.gap,
+              minutes: normalized.minutes,
+              related: JSON.stringify(normalized.related),
+              remedyId: null,
+              pickedAt: target.row.remedyId ? null : target.row.pickedAt,
+              ...sync()
+            })
+            .where(eq(feedItems.id, id))
+            .run()
+          sealGeneratedPickEvidence(id, { graph, generations, contextSignature: context.signature, candidateInputs })
+        }
+        assertInputs()
+      })
+      discoverChanged()
+    }
+  } catch (error) {
+    const failed = failure(error)
+    resultStatus = failed.status
+    message = failed.message
   }
-  // 达到费用上限时仍可交付此前已完成且通过来源校验的打分；不再发出外部请求。
+  assertOwner()
+  // A budget stop permits only local delivery of already completed, currently
+  // authorized scores. No further model/search/embedding request is issued.
   if (resultStatus === 'ok' || resultStatus === 'budget') {
-    signal?.throwIfAborted()
-    externalGuard()
-    if (discoveryContext().signature !== context.signature) {
-      resultStatus = 'error'
-      message = tr('素材或隐私设置变化，请重新运行', 'Materials or privacy settings changed; run again')
-    } else {
+    stage = 'publish'
+    try {
+      guard(false)
       const delivered = dailyDeliveries(),
         eligible = db
           .select()
           .from(feedItems)
           .where(and(isNull(feedItems.deletedAt), eq(feedItems.status, 'scored')))
           .all()
-          .filter((i) => i.score && allowedCandidate(i.url) && (!i.feedId || listFeeds().some((f) => f.id === i.feedId && f.enabled)))
-          .map((i) => ({ ...i, score: JSON.parse(i.score!) as DiscoveryScore }))
-          .filter((i) => scoreAllowed(i.score)),
-        exams = new Set(context.facts.directions.filter((g) => g.kind === 'exam').map((g) => g.id))
-      for (const i of choosePicks(
-        eligible,
-        Math.max(0, getSettings().discover.dailyLimit - delivered.length),
-        exams,
-        delivered
-      ))
-        inboxIds.push(publishPick(i.id, i.score))
+          .filter(
+            (row) =>
+              allowedCandidate(row.url) &&
+              (!row.feedId || listFeeds().some((feed) => feed.id === row.feedId && feed.enabled)) &&
+              validScore(row)
+          )
+          .map((row) => ({ ...row, score: JSON.parse(row.score!) as DiscoveryScore })),
+        exams = new Set(context.facts.directions.filter((goal) => goal.kind === 'exam').map((goal) => goal.id)),
+        chosen = choosePicks(eligible, Math.max(0, getSettings().discover.dailyLimit - delivered.length), exams, delivered),
+        effects: (() => void)[] = [],
+        committed: string[] = []
+      db.transaction(() => {
+        guard(false)
+        for (const row of chosen) {
+          const current = db.select().from(feedItems).where(eq(feedItems.id, row.id)).get()
+          if (!current || !validScore(current)) throw new Error('DISCOVERY_SCORE_CHANGED')
+          committed.push(publishPick(row.id, row.score, undefined, true, undefined, (effect) => effects.push(effect)))
+        }
+        guard(false)
+        for (const row of chosen) {
+          const current = db.select().from(feedItems).where(eq(feedItems.id, row.id)).get()
+          if (!current || !validScore(current)) throw new Error('DISCOVERY_SCORE_CHANGED')
+        }
+      })
+      inboxIds.push(...committed)
+      effects.forEach((effect) => effect())
+      if (candidateOmitted && eligible.length === 0 && inboxIds.length === 0 && resultStatus === 'ok') {
+        resultStatus = 'error'
+        message = tr(
+          '候选来源不可用，无法完成精选，请检查来源权限后重试',
+          'Candidate source inputs are unavailable; check permissions and retry discovery'
+        )
+      }
+    } catch (error) {
+      const failed = failure(error)
+      resultStatus = failed.status
+      message = failed.message
     }
+  }
+  assertOwner()
+  if ((context.facts.omittedInputs || candidateOmitted) && (resultStatus === 'ok' || resultStatus === 'budget')) {
+    const notice = tr(
+      '部分输入不可用或超出本次范围，结果仅依据已纳入内容',
+      'Some inputs were unavailable or outside this run’s scope; results use included inputs only'
+    )
+    message = message ? `${message}；${notice}` : notice
   }
   const considered = db
     .select()

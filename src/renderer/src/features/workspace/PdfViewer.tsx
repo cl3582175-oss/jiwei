@@ -1,10 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import * as pdfjs from 'pdfjs-dist'
-import { EventBus, PDFLinkService, PDFViewer, RenderingStates } from 'pdfjs-dist/web/pdf_viewer.mjs'
 import 'pdfjs-dist/web/pdf_viewer.css'
-import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { openPdfReadingSurface, RenderingStates, type PDFViewer } from './PdfReadingSurface'
 import { Loader2, ZoomIn, ZoomOut, SquareDashedMousePointer } from 'lucide-react'
 import { scanTextLayout } from '@shared/scanText'
 import type { Anchor } from '@shared/context'
@@ -27,8 +25,6 @@ import type { Highlight } from '@/lib/sourceHighlight'
 //   - 选中文字 → 选区浮条（锚点带页码、页内位置）
 //   - 框选 → 截取区域图像 + 区域内文字，就地提问
 //   - 就地提问在页面边缘留下标记
-
-pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
 /** 页码 → 该页的片段 ID（PDF 按页分段） */
 function pageSegments(segs: Segment[]): Map<number, string> {
@@ -111,53 +107,24 @@ export function PdfViewer({ source }: { source: Source }) {
   useEffect(() => {
     const el = container.current
     if (!el || !source.assetUrl) return
-    let destroyed = false
     setState('loading')
-    const eventBus = new EventBus()
-    const linkService = new PDFLinkService({ eventBus })
-    const viewer = new PDFViewer({ container: el, eventBus, linkService, textLayerMode: 1, removePageBorders: true })
-    linkService.setViewer(viewer)
-    viewerRef.current = viewer
-    eventBus.on('pagesinit', () => {
-      if (destroyed) return
-      viewer.currentScaleValue = 'page-width'
-      setState('ready')
-      setContext({ sourceLocator: 'page=1' })
-    })
-    eventBus.on('pagechanging', (e: { pageNumber: number }) => {
-      setPage(e.pageNumber)
-      setContext({ sourceLocator: `page=${e.pageNumber}`, sourceSegmentId: pageSegments(segRef.current).get(e.pageNumber) ?? null })
-    })
-    let task: ReturnType<typeof pdfjs.getDocument> | null = null
-    void (async () => {
-      try {
-        // 一次读入（素材协议不支持跨源 Range 预检）
-        const data = new Uint8Array(await (await fetch(source.assetUrl!)).arrayBuffer())
-        if (destroyed) return
-        // CCITT/JBIG2 scan images also need the decoder in the renderer's PDF worker.
-        // Use bundled resources through the app protocol on every OS, including inside ASAR.
-        task = pdfjs.getDocument({ data, wasmUrl: 'jiwei://pdfjs/wasm/', useWorkerFetch: false })
-        const doc = await task.promise
-        if (destroyed) return void task.destroy()
-        viewer.setDocument(doc)
-        linkService.setDocument(doc)
-        setPages(doc.numPages)
-      } catch (e) {
-        if (!destroyed) {
-          console.error('[pdf]', e)
-          setState('error')
-        }
+    const surface = openPdfReadingSurface(el, source.assetUrl, {
+      ready() {
+        setState('ready')
+        setContext({ sourceLocator: 'page=1' })
+      },
+      page(n) {
+        setPage(n)
+        setContext({ sourceLocator: `page=${n}`, sourceSegmentId: pageSegments(segRef.current).get(n) ?? null })
+      },
+      pages: setPages,
+      error() {
+        setState('error')
       }
-    })()
-    const onResize = new ResizeObserver(() => {
-      if (viewer.pdfDocument) viewer.currentScaleValue = viewer.currentScaleValue || 'page-width'
     })
-    onResize.observe(el)
+    viewerRef.current = surface.viewer
     return () => {
-      destroyed = true
-      onResize.disconnect()
-      void task?.destroy()
-      viewer.cleanup()
+      surface.close()
       viewerRef.current = null
     }
   }, [source.assetUrl, setContext])

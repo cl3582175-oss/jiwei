@@ -174,9 +174,11 @@ export function updateNote(id: string, patch: NoteMetaUpdate): NoteSummary {
   return getNote(id)!
 }
 
-export function trashNote(id: string): void {
+export function trashNote(id: string, afterCommit?: (effect: () => void) => void): void {
   getDb().update(notes).set({ deletedAt: Date.now(), updatedAt: Date.now(), updatedBy: deviceId() }).where(eq(notes.id, id)).run()
-  emit('notes:changed', { ids: [id] })
+  const notify = () => emit('notes:changed', { ids: [id] })
+  if (afterCommit) afterCommit(notify)
+  else notify()
 }
 
 export function deleteNoteRow(id: string): void {

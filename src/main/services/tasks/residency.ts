@@ -92,8 +92,8 @@ export function startResidency(open: () => void): void {
   void initializeTaskScheduler()
   timer = setTimeout(() => catchUpTasks(), 30000)
   powerMonitor.on('resume', resume)
-  app.on('before-quit', () => {
-    quit = true
+  app.on('before-quit', (event) => {
+    if (!event.defaultPrevented) quit = true
   })
   unsubscribe = [onMainEvent('tasks:changed', menu), onMainEvent('tasks:run', menu)]
 }

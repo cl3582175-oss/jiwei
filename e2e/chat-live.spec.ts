@@ -94,13 +94,13 @@ test('stop generation', async () => {
   await expect(lastAnswer().getByText('已停止生成')).toBeVisible({ timeout: 30_000 })
 })
 
-test('no knowledge base: answer marked as general knowledge', async () => {
+test('no knowledge base: answer states the lack of knowledge-base citations', async () => {
   test.setTimeout(120_000)
   await page.getByRole('button', { name: '新对话', exact: true }).click()
   await page.getByRole('button', { name: '检索范围' }).click()
   await page.getByRole('menuitem', { name: '不使用知识库' }).click()
   await ask('用一句话解释什么是光合作用。')
-  await expect(lastAnswer().getByText(/内容来自模型的通用知识/)).toBeVisible({ timeout: 90_000 })
+  await expect(lastAnswer().getByText('本回答未标注知识库引用。', { exact: true })).toBeVisible({ timeout: 90_000 })
 })
 
 test('images reach models that can see them; capability can be overridden', async () => {
@@ -139,7 +139,9 @@ test('images reach models that can see them; capability can be overridden', asyn
     await expect
       .poll(
         async () => {
-          const m = (await page.evaluate((cid) => window.jiwei.chat.messages(cid), r.conversation.id)).find((x) => x.id === r.assistantMessageId)
+          const m = (await page.evaluate((cid) => window.jiwei.chat.messages(cid), r.conversation.id)).find(
+            (x) => x.id === r.assistantMessageId
+          )
           content = m?.content ?? ''
           return m?.status
         },

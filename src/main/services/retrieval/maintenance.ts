@@ -1,4 +1,6 @@
 import { getSqlite } from '../../db'
+import { recordWebRetrievalCleanupDate } from '../../db/representationMetadata'
+import { collectUnusedVectorRows } from '../../db/vectorIndexes'
 import { emit } from '../../events'
 import { localDate } from '../stats'
 
@@ -16,8 +18,9 @@ export function cleanupRetrieval(): void {
       now - 30 * 86_400_000
     )
     db.prepare('DELETE FROM retrieval_calls WHERE at < ?').run(now - 400 * 86_400_000)
-    db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('retrieval.cleanup', date)
+    recordWebRetrievalCleanupDate(db, date)
   })()
+  collectUnusedVectorRows(db)
 }
 
 export function clearRetrievalCache(): { searches: number; pages: number } {

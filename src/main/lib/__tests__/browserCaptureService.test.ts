@@ -2,6 +2,7 @@ import * as Y from 'yjs'
 import { DOC_FIELD } from '@shared/types'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 const state = vi.hoisted(() => ({
+  connection: {},
   doc: new Uint8Array(),
   scope: 'one',
   url: 'https://example.com/article',
@@ -45,7 +46,27 @@ vi.mock('../../services/settings', () => ({ getSettings: () => state.settings })
 vi.mock('../../services/saveAnswer', () => ({ saveAnswer: state.saveAnswer }))
 vi.mock('../../services/ai/structured', () => ({ structured: state.structured, quickModel: () => 'model' }))
 vi.mock('../../services/docs', () => ({ loadDoc: () => state.doc }))
-vi.mock('../../db', () => ({ getDb: () => ({ select: () => ({ from: () => ({ where: () => ({ get: () => state.source }) }) }) }) }))
+vi.mock('../../db', () => ({
+  getSqlite: () => state.connection,
+  getDb: () => ({ select: () => ({ from: () => ({ where: () => ({ get: () => state.source }) }) }) })
+}))
+vi.mock('../../services/ai/requestReader', () => ({
+  currentRepresentationVault: () => ({ vaultId: 'fixture', connection: state.connection })
+}))
+vi.mock('../../services/attachmentsAccess', () => ({
+  canReadSource: () => true,
+  hasPrivateAttachmentHistory: () => {
+    throw new Error('UNEXPECTED_FEEDBACK_PRIVATE_HISTORY_IN_CAPTURE_HOST')
+  }
+}))
+vi.mock('../../services/browser/pageEvidence', () => {
+  const input = () => ({
+    opened: { vaultId: 'fixture', connection: state.connection },
+    graph: { artifactRef: '00000000-0000-7000-8000-000000000001', completeness: 'complete', dependencies: [] },
+    assertCurrent() {}
+  })
+  return { capturePageEvidence: input, addPageEvidenceSource: input, bindPageEvidence: input }
+})
 import { begin, recognize, prepare, save, release, saved } from '../../services/browser/capture'
 const rect = { x: 0, y: 0, w: 0.5, h: 0.5 }
 beforeEach(() => {

@@ -49,7 +49,11 @@ export function RelationList({
               b = byKey.get(e.to)!.title || t('common.untitled')
             const style = edgeStyle(e, c)
             return (
-              <tr key={`${e.from}|${e.to}`} className="cursor-pointer hover:bg-surface-hover" onClick={() => onSelect(e.from)}>
+              <tr
+                key={e.linkId ?? `${e.from}|${e.to}|${e.relation}`}
+                className="cursor-pointer hover:bg-surface-hover"
+                onClick={() => onSelect(e.from)}
+              >
                 <td className="border-b border-border/60 px-3 py-2 text-fg">
                   {e.kind === 'source' || e.relation === 'related' ? `${a} — ${b}` : relationSentence(e.relation, a, b, zh)}
                 </td>

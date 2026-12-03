@@ -8,6 +8,7 @@ import { computeArgs, gpuFailure, markGpuFailure, notifyComputeChanged, parseCom
 import { runtimeManager, type RuntimeInstallation } from './llamaRuntime'
 
 export interface RuntimeOwner {
+  current?(): Promise<RuntimeInstallation | null>
   ensure(): Promise<RuntimeInstallation>
   retain(runtime: RuntimeInstallation): void
   release(runtime: RuntimeInstallation): Promise<void>
@@ -24,7 +25,10 @@ interface ServerOptions {
   computeMode?: ComputeMode
   recover?: boolean
   publishStatus?: boolean
-  beforeSpawn?: () => void
+  spawnEnv?: NodeJS.ProcessEnv
+  startupStdin?: Uint8Array
+  confirmListening?: (logs: string, url: string) => boolean
+  beforeSpawn?: (runtime: RuntimeInstallation) => void | Promise<void>
   onSpawn?: (child: ChildProcess) => void
   onReady?: () => void
   onExit?: () => void
@@ -192,13 +196,13 @@ export class LlamaServer {
     this.idleTimer.unref()
   }
 
-  async start(): Promise<void> {
+  async start(installedOnly = false, assertAuthority?: () => void): Promise<void> {
     if (this.recovering) return this.recovering
     if (this.stopping) await this.stopping
     if (this.isRunning()) return
     if (this.starting) return this.starting
     const epoch = this.epoch
-    const pending = this.boot(epoch)
+    const pending = this.boot(epoch, installedOnly, assertAuthority)
     this.starting = pending
     try {
       await pending
@@ -208,17 +212,19 @@ export class LlamaServer {
     }
   }
 
-  private async boot(epoch: number): Promise<void> {
-    const runtime = await this.owner.ensure()
+  private async boot(epoch: number, installedOnly: boolean, assertAuthority?: () => void): Promise<void> {
+    const runtime = installedOnly ? await this.owner.current?.() : await this.owner.ensure()
+    assertAuthority?.()
+    if (!runtime) throw new Error('LOCAL_RUNTIME_NOT_INSTALLED')
     if (epoch !== this.epoch) throw new StoppedError()
     const mode =
       this.configuredMode() === 'cpu' || runtime.variant === 'cpu' || gpuFailure(runtime.variant, this.options.service) ? 'cpu' : 'auto'
     try {
-      await this.launch(runtime, mode, epoch)
+      await this.launch(runtime, mode, epoch, assertAuthority)
     } catch (error) {
       await this.terminate(this.session)
       if (epoch !== this.epoch || error instanceof StoppedError) throw new StoppedError()
-      if (this.options.recover === false) {
+      if (this.options.recover === false || installedOnly) {
         this.changed({ state: 'error', reason: error instanceof Error ? error.message : String(error) })
         throw error
       }
@@ -269,9 +275,10 @@ export class LlamaServer {
     }
   }
 
-  private async launch(runtime: RuntimeInstallation, mode: ComputeMode, epoch: number): Promise<void> {
+  private async launch(runtime: RuntimeInstallation, mode: ComputeMode, epoch: number, assertAuthority?: () => void): Promise<void> {
     if (epoch !== this.epoch) throw new StoppedError()
     const port = await freePort()
+    assertAuthority?.()
     if (epoch !== this.epoch) throw new StoppedError()
     const args = [
       ...this.options.args(),
@@ -284,11 +291,18 @@ export class LlamaServer {
       '4',
       ...computeArgs(mode, runtime.variant, this.options.service)
     ]
-    this.options.beforeSpawn?.()
+    await this.options.beforeSpawn?.(runtime)
+    assertAuthority?.()
+    if (epoch !== this.epoch) throw new StoppedError()
     this.owner.retain(runtime)
+    const startupStdin = this.options.startupStdin
     let child: ChildProcess
     try {
-      child = spawn(runtime.binary, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true })
+      child = spawn(runtime.binary, args, {
+        stdio: [startupStdin === undefined ? 'ignore' : 'pipe', 'ignore', 'pipe'],
+        windowsHide: true,
+        env: this.options.spawnEnv
+      })
     } catch (error) {
       await this.owner.release(runtime)
       throw error
@@ -375,6 +389,14 @@ export class LlamaServer {
         }
       }
     })
+    if (startupStdin !== undefined) {
+      const input = child.stdin
+      if (!input) throw new Error('LOCAL_RUNTIME_STARTUP_INPUT_UNAVAILABLE')
+      input.once('error', () => {
+        session.failure ??= new Error('LOCAL_RUNTIME_STARTUP_INPUT_FAILED')
+      })
+      input.end(startupStdin)
+    }
     this.options.onSpawn?.(child)
     const controller = new AbortController()
     this.healthAbort = controller
@@ -382,12 +404,16 @@ export class LlamaServer {
     for (;;) {
       if (epoch !== this.epoch || controller.signal.aborted) throw new StoppedError()
       if (session.failure || session.exited) throw session.failure ?? new Error(`本地模型启动失败：${session.logs.slice(-600)}`)
-      const healthy = await fetch(`${session.url}/health`, {
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(2000)])
-      }).then(
-        (r) => r.ok,
-        () => false
-      )
+      const healthy =
+        (!this.options.confirmListening || this.options.confirmListening(session.logs, session.url)) &&
+        (await fetch(`${session.url}/health`, {
+          headers: { Connection: 'close' },
+          redirect: 'error',
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(2000)])
+        }).then(
+          (r) => r.ok,
+          () => false
+        ))
       if (healthy && this.session === session && !session.exited) {
         session.healthy = true
         this.ready = true
@@ -401,19 +427,48 @@ export class LlamaServer {
     }
   }
 
-  async run<T>(request: (url: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  async run<T>(
+    request: (url: string, assertCurrent: () => void) => Promise<T>,
+    signal?: AbortSignal,
+    options?: { runtimePolicy: 'installed-only'; requireRunning?: boolean; assertCurrent?(): void }
+  ): Promise<T> {
+    const installedOnly = options?.runtimePolicy === 'installed-only'
+    const invoke = async (session: Session): Promise<T> => {
+      // Process liveness alone is not authority: stop invalidates the epoch before child close.
+      const assertCurrent = (): void => {
+        aborted(signal)
+        options?.assertCurrent?.()
+        if (this.session !== session || session.epoch !== this.epoch || session.stopping || session.exited || !this.ready)
+          throw new StoppedError()
+      }
+      assertCurrent()
+      const result = await request(session.url, assertCurrent)
+      assertCurrent()
+      return result
+    }
+    options?.assertCurrent?.()
     await this.enter(signal)
     try {
-      await withAbort(this.start(), signal)
+      options?.assertCurrent?.()
+      if (options?.requireRunning) {
+        if (!this.isRunning()) throw new Error('LOCAL_RUNTIME_NOT_RUNNING')
+      } else await withAbort(this.start(installedOnly, options?.assertCurrent), signal)
+      options?.assertCurrent?.()
       aborted(signal)
       const session = this.session!
       try {
-        return await request(session.url)
+        return await invoke(session)
       } catch (error) {
         aborted(signal)
         if (session.epoch !== this.epoch) throw error
         const transport = error instanceof TypeError && /fetch|socket|connect/i.test(error.message)
-        if (session.mode === 'cpu' || this.options.recover === false || (!session.exited && !session.failure && !transport)) throw error
+        if (
+          installedOnly ||
+          session.mode === 'cpu' ||
+          this.options.recover === false ||
+          (!session.exited && !session.failure && !transport)
+        )
+          throw error
         if (!this.recovering) {
           this.recovering = (async () => {
             if (this.starting) await this.starting
@@ -428,7 +483,7 @@ export class LlamaServer {
         }
         await withAbort(this.recovering, signal)
         aborted(signal)
-        return await request(this.session!.url)
+        return await invoke(this.session!)
       }
     } finally {
       await this.leave()

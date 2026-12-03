@@ -295,6 +295,342 @@
       "when": 1792297631075,
       "tag": "0041_webpage_completeness",
       "breakpoints": true
+    },
+    {
+      "idx": 42,
+      "version": "6",
+      "when": 1792846031858,
+      "tag": "0042_rag_v3_storage",
+      "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1792847967956,
+      "tag": "0043_rag_v3_guards",
+      "breakpoints": true
+    },
+    {
+      "idx": 44,
+      "version": "6",
+      "when": 1792847967957,
+      "tag": "0044_representation_store",
+      "breakpoints": true
+    },
+    {
+      "idx": 45,
+      "version": "6",
+      "when": 1792847967958,
+      "tag": "0045_access_policy_epoch",
+      "breakpoints": true
+    },
+    {
+      "idx": 46,
+      "version": "6",
+      "when": 1792847967959,
+      "tag": "0046_job_input_proofs",
+      "breakpoints": true
+    },
+    {
+      "idx": 47,
+      "version": "6",
+      "when": 1792868832084,
+      "tag": "0047_lexical_global_ownership",
+      "breakpoints": true
+    },
+    {
+      "idx": 48,
+      "version": "6",
+      "when": 1792940546975,
+      "tag": "0048_knowledge_lifecycle_intent",
+      "breakpoints": true
+    },
+    {
+      "idx": 49,
+      "version": "6",
+      "when": 1792954295232,
+      "tag": "0049_health_issue_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 50,
+      "version": "6",
+      "when": 1793195932974,
+      "tag": "0050_source_observation_epochs",
+      "breakpoints": true
+    },
+    {
+      "idx": 51,
+      "version": "6",
+      "when": 1793224188658,
+      "tag": "0051_calibration_policy_epoch",
+      "breakpoints": true
+    },
+    {
+      "idx": 52,
+      "version": "6",
+      "when": 1793251075432,
+      "tag": "0052_representation_draft_edits",
+      "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "6",
+      "when": 1793273277029,
+      "tag": "0053_chubby_marauders",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "6",
+      "when": 1793639707780,
+      "tag": "0054_draft_change_plans",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "6",
+      "when": 1793684069470,
+      "tag": "0055_luxuriant_king_cobra",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "6",
+      "when": 1793719866674,
+      "tag": "0056_trace_payloads",
+      "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "6",
+      "when": 1793760058098,
+      "tag": "0057_retained_evidence_bundles",
+      "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "6",
+      "when": 1793780755349,
+      "tag": "0058_native_evidence_identity",
+      "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "6",
+      "when": 1793783668143,
+      "tag": "0059_captured_annotation_views",
+      "breakpoints": true
+    },
+    {
+      "idx": 60,
+      "version": "6",
+      "when": 1793996883630,
+      "tag": "0060_answer_feedback_owners",
+      "breakpoints": true
+    },
+    {
+      "idx": 61,
+      "version": "6",
+      "when": 1794028374105,
+      "tag": "0061_web_evidence_identity",
+      "breakpoints": true
+    },
+    {
+      "idx": 62,
+      "version": "6",
+      "when": 1794040603936,
+      "tag": "0062_native_trace_manifest",
+      "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "6",
+      "when": 1794142784505,
+      "tag": "0063_knowledge_work_confirmations",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "6",
+      "when": 1794152462031,
+      "tag": "0064_evaluation_plan_owner",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "6",
+      "when": 1794157061357,
+      "tag": "0065_evaluation_execution_owner",
+      "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "6",
+      "when": 1794193473380,
+      "tag": "0066_publication_idempotency",
+      "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "6",
+      "when": 1794197092789,
+      "tag": "0067_evaluation_judge_calibration",
+      "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "6",
+      "when": 1794199693907,
+      "tag": "0068_evaluation_attribution_reviews",
+      "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "6",
+      "when": 1794202956702,
+      "tag": "0069_evaluation_model_observation_v2",
+      "breakpoints": true
+    },
+    {
+      "idx": 70,
+      "version": "6",
+      "when": 1794209119387,
+      "tag": "0070_strategy_reprocess_confirmation",
+      "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "6",
+      "when": 1794209119388,
+      "tag": "0071_semantic_claim_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "6",
+      "when": 1794211020000,
+      "tag": "0072_quality_trends",
+      "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "6",
+      "when": 1794211020001,
+      "tag": "0073_review_payload_ownership",
+      "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "6",
+      "when": 1794218705066,
+      "tag": "0074_similarity_governance",
+      "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "6",
+      "when": 1794221151174,
+      "tag": "0075_knowledge_gap_observations",
+      "breakpoints": true
+    },
+    {
+      "idx": 76,
+      "version": "6",
+      "when": 1794222547931,
+      "tag": "0076_protected_manual_drafts",
+      "breakpoints": true
+    },
+    {
+      "idx": 77,
+      "version": "6",
+      "when": 1794227456462,
+      "tag": "0077_governance_facade",
+      "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "6",
+      "when": 1794233185204,
+      "tag": "0078_health_check_work_confirmation",
+      "breakpoints": true
+    },
+    {
+      "idx": 79,
+      "version": "6",
+      "when": 1794728447684,
+      "tag": "0079_issue_resolution",
+      "breakpoints": true
+    },
+    {
+      "idx": 80,
+      "version": "6",
+      "when": 1794808528516,
+      "tag": "0080_independent_media_references",
+      "breakpoints": true
+    },
+    {
+      "idx": 81,
+      "version": "6",
+      "when": 1794970512054,
+      "tag": "0081_lexical_member_reuse",
+      "breakpoints": true
+    },
+    {
+      "idx": 82,
+      "version": "6",
+      "when": 1795022056242,
+      "tag": "0082_vector_revision_plans",
+      "breakpoints": true
+    },
+    {
+      "idx": 83,
+      "version": "6",
+      "when": 1795025066601,
+      "tag": "0083_lexical_search_fields",
+      "breakpoints": true
+    },
+    {
+      "idx": 84,
+      "version": "6",
+      "when": 1795040452877,
+      "tag": "0084_derived_payload_read_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 85,
+      "version": "6",
+      "when": 1795066327672,
+      "tag": "0085_governance_actions",
+      "breakpoints": true
+    },
+    {
+      "idx": 86,
+      "version": "6",
+      "when": 1795159039166,
+      "tag": "0086_issue_resolution_namespace_lookup",
+      "breakpoints": true
+    },
+    {
+      "idx": 87,
+      "version": "6",
+      "when": 1795205351104,
+      "tag": "0087_evaluation_cloud_query_reservation",
+      "breakpoints": true
+    },
+    {
+      "idx": 88,
+      "version": "6",
+      "when": 1795233981214,
+      "tag": "0088_answer_cloud_embedding_reservations",
+      "breakpoints": true
+    },
+    {
+      "idx": 89,
+      "version": "6",
+      "when": 1795236434918,
+      "tag": "0089_evaluation_cloud_budget_days",
+      "breakpoints": true
     }
   ]
 }

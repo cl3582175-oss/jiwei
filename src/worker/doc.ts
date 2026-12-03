@@ -1,3 +1,6 @@
+import { readFile } from 'node:fs/promises'
+import { documentTextArtifact } from '../main/services/parsers/documentText'
+import { nativeParseResult, type NativeParseOptions, type NativeParseResult } from '../main/services/parsers/nativeDocument'
 import WordExtractor from 'word-extractor'
 import { headingLevel, type DocBlock } from '../main/lib/docBlocks'
 import { chunkBlocks, type ChunkOut } from '../main/lib/chunker'
@@ -33,7 +36,24 @@ export function docBlocks(text: string): DocBlock[] {
   return blocks
 }
 
-export async function parseDoc(path: string): Promise<ChunkOut[]> {
+export async function parseDoc(path: string): Promise<ChunkOut[]>
+export async function parseDoc(path: string, options: NativeParseOptions): Promise<NativeParseResult>
+export async function parseDoc(path: string, options?: NativeParseOptions): Promise<ChunkOut[] | NativeParseResult> {
+  if (options) {
+    const bytes = await readFile(path)
+    if (bytes.length > 64 * 1024 * 1024) throw new Error('DOCUMENT_INPUT_LIMIT')
+    const document = await new WordExtractor().extract(bytes)
+    const parts = {
+      body: document.getBody({ filterUnicode: false }),
+      footnotes: document.getFootnotes({ filterUnicode: false }),
+      endnotes: document.getEndnotes({ filterUnicode: false }),
+      headers: document.getHeaders({ includeFooters: false, filterUnicode: false }),
+      footers: document.getFooters({ filterUnicode: false }),
+      textboxes: document.getTextboxes({ filterUnicode: false }),
+      annotations: document.getAnnotations({ filterUnicode: false })
+    }
+    return nativeParseResult(documentTextArtifact(bytes, 'doc', parts), options)
+  }
   let text: string
   try {
     text = (await new WordExtractor().extract(path)).getBody()

@@ -143,3 +143,45 @@ E5下表按4个独特输入等权，重复样本先在输入内平均；各模�
 本样本中200K和窗口40%均达100%，后者平均输入约为200K档的2.4倍，没有额外答对率收益。200K可作后续候选，仍需扩大独立长文样本并由Claude裁定v0.14.6默认；本版保持集中常量60K。四档顺序固定，存在缓存与工具路径影响；MiniMax60K一份正常完成的多步回答耗时约251秒，均值保留该值。只有4个独特输入、同一英文来源的两类长文问题及近重复噪声集合，不能作通用预算结论。
 
 基线/E4/E5共288份评分全部合法，旧非法输出、错误和格式重试保留。MiniMax待裁定索引含11个工具/停止/引用样例；另4个不可检索类型按规格计零，仍在分母，不能作为模型异常。没有模型专用提示或兼容分支。检索门槛仍未通过；Claude约20题评分抽查和约30题产品验收独立保留，自动分数不能替代人工验收。
+
+## RAG 桌面用户旅程
+
+`npm run test:e2e` 在默认流程中运行应用测试和 RAG 用户旅程。RAG 套件覆盖首次导入和关键词检索、聊天引用打开原文，以及从知识健康检查进入三栏校正、评测、发布和回滚。测试使用隔离知识库、生成的资料和本地回环端点，无需配置向量模型或服务商。只运行 RAG 用户旅程时使用以下命令。
+
+```sh
+npm run build
+npm exec -- playwright test --config playwright.rag-journeys.config.ts
+```
+
+Playwright 的 `--project` 可选择单条旅程。运行结果保存到 `test-results/rag-journeys`。
+
+检索、升级和性能专项通过 `playwright.rag.config.ts` 指定对应测试文件。知识健康专项使用 `playwright.knowledge-health.config.ts`。
+
+## 148 题中英文关键词基准
+
+在要测量的工作树里构建应用，然后运行固定合成题集。保存 `retrieval-baseline.json`，便于下一阶段复用。
+
+```sh
+npm run build
+JIWEI_RAG_RETRIEVAL_BASELINE=1 npm exec -- playwright test e2e/rag-retrieval-baseline.spec.ts \
+  --config playwright.rag.config.ts --output test-results/rag-baseline
+```
+
+在新构建上执行同一用例时，可指定上一阶段的报告。
+
+```sh
+JIWEI_RAG_RETRIEVAL_REFERENCE_REPORT=/path/to/retrieval-baseline.json \
+  npm exec -- playwright test e2e/rag-retrieval-baseline.spec.ts \
+  --config playwright.rag.config.ts --output test-results/rag-comparison
+```
+
+报告记录语料和主进程摘要、各题型的 Recall@1/3/5/8、MRR@8、nDCG@8、原文位置及 p95 延迟。Recall 先计算每题召回的必要证据比例，再按题平均。对照要求语料摘要和题目一致，并保存旧报告摘要。比较延迟时应使用相同的机器和运行条件。可选回答评测记录实际引用与金标的匹配率，逐条论断是否受到引用支持需要单独核对。
+
+指定已有的本地向量模型缓存，可在同一个隔离库中从关键词切到本地向量，再对照关键词报告。缓存目录包含 `jiwei-models`，测试使用其 EmbeddingGemma 和 llama-server 文件。
+
+```sh
+JIWEI_RAG_RETRIEVAL_LOCAL_CACHE=/path/to/app-data \
+  JIWEI_RAG_RETRIEVAL_REFERENCE_REPORT=/path/to/retrieval-baseline.json \
+  npm exec -- playwright test e2e/rag-retrieval-baseline.spec.ts \
+  --config playwright.rag.config.ts --output test-results/rag-local-vectors
+```

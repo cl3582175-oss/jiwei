@@ -47,10 +47,12 @@ function Field({
 export function PriceChip({
   model,
   custom,
+  showEmbeddingTokenizer,
   onSave
 }: {
   model: string
   custom?: ModelPrice
+  showEmbeddingTokenizer?: boolean
   onSave: (price: ModelPrice | undefined) => void
 }) {
   const { t, i18n } = useTranslation()
@@ -58,20 +60,23 @@ export function PriceChip({
   const resolved = resolvePrice(model, custom)
   const builtin = resolvePrice(model)
   const [open, setOpen] = useState(false)
-  const base = resolved?.price ?? { currency: locale.startsWith('zh') ? 'CNY' : 'USD', input: 0, output: 0 }
+  const base: ModelPrice = resolved?.price ?? { currency: locale.startsWith('zh') ? 'CNY' : 'USD', input: 0, output: 0 }
   const [currency, setCurrency] = useState(base.currency)
   const [input, setInput] = useState('')
   const [cached, setCached] = useState('')
   const [output, setOutput] = useState('')
+  const [embeddingTokenizer, setEmbeddingTokenizer] = useState('')
   useEffect(() => {
     if (!open) return
     setCurrency(base.currency)
     setInput(resolved ? num(base.input) : '')
     setCached(resolved ? num(base.cachedInput) : '')
     setOutput(resolved ? num(base.output) : '')
+    setEmbeddingTokenizer(num(base.embeddingTokenizer))
   }, [open]) // eslint-disable-line react-hooks/exhaustive-deps
   const sym = formatAmount(0, currency, locale).replace(/[\d.,\s]/g, '') || currency
-  const valid = input !== '' && output !== '' && Number.isFinite(Number(input)) && Number.isFinite(Number(output))
+  const valid =
+    input !== '' && output !== '' && [input, output, cached, embeddingTokenizer].every((value) => Number.isFinite(Number(value)))
   const save = (): void => {
     if (!valid) return
     const price: ModelPrice = {
@@ -79,6 +84,7 @@ export function PriceChip({
       input: Number(input),
       output: Number(output),
       ...(cached !== '' ? { cachedInput: Number(cached) } : {}),
+      ...(embeddingTokenizer !== '' ? { embeddingTokenizer: Number(embeddingTokenizer) } : {}),
       // 错峰折扣随内置价格保留（同一模型自己填价格时仍按低谷半价计）
       ...(builtin?.price.offPeak && currency === builtin.price.currency ? { offPeak: builtin.price.offPeak } : {})
     }
@@ -127,6 +133,17 @@ export function PriceChip({
             <div className="col-span-2">
               <Field label={t('spend.price.cached')} hint={t('spend.price.cachedHint')} value={cached} onChange={setCached} symbol={sym} />
             </div>
+            {(showEmbeddingTokenizer || base.embeddingTokenizer !== undefined) && (
+              <div className="col-span-2">
+                <Field
+                  label={t('spend.price.embeddingTokenizer')}
+                  hint={t('spend.price.embeddingTokenizerHint')}
+                  value={embeddingTokenizer}
+                  onChange={setEmbeddingTokenizer}
+                  symbol={sym}
+                />
+              </div>
+            )}
           </div>
           {resolved && <p className="mt-2 text-2xs text-subtle">{t(`spend.price.source.${resolved.source}`)}</p>}
           {builtin?.price.offPeak && <p className="mt-1 text-2xs text-subtle">{t('spend.price.offPeak')}</p>}

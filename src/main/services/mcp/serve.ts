@@ -9,7 +9,7 @@ import { desc, eq } from 'drizzle-orm'
 import log from 'electron-log/main'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import { getDb } from '../../db'
+import { getDb, getSqlite } from '../../db'
 import { mcpClients } from '../../db/schema'
 import { newId } from '../../lib/ids'
 import { tr } from '../../lib/messages'
@@ -17,6 +17,8 @@ import { emit } from '../../events'
 import { DEFAULT_MCP_PORT, type McpAccess, type McpClientInfo, type McpClientSecret, type McpServeStatus } from '@shared/agent'
 import { getSettings } from '../settings'
 import { createServeServer, type ServeClient } from './serverTools'
+import { currentRepresentationVault } from '../ai/requestReader'
+import { assertRegisteredKnowledgeConnection } from '../knowledgeHealth/vault'
 
 // 积微作为 MCP 服务端的传输层（v0.7）：
 //   - Streamable HTTP：只监听 127.0.0.1，Bearer 令牌，检查 Host / Origin 防 DNS 重绑定；无状态（每个请求一个服务实例）。
@@ -96,15 +98,29 @@ function writeBridge(): void {
 
 function authenticate(token: string | undefined): ServeClient | null {
   if (!token) return null
-  const h = Buffer.from(hash(token))
-  const r = getDb()
+  const h = Buffer.from(hash(token)),
+    db = getDb(),
+    connection = getSqlite()
+  const r = db
     .select()
     .from(mcpClients)
     .all()
     .find((c) => c.enabled && timingSafeEqual(Buffer.from(c.tokenHash), h))
   if (!r) return null
-  getDb().update(mcpClients).set({ lastUsedAt: Date.now() }).where(eq(mcpClients.id, r.id)).run()
-  return { id: r.id, name: r.name, access: r.access }
+  const owner = currentRepresentationVault()
+  db.update(mcpClients).set({ lastUsedAt: Date.now() }).where(eq(mcpClients.id, r.id)).run()
+  return {
+    id: r.id,
+    name: r.name,
+    access: r.access,
+    assertCurrent() {
+      if (getDb() !== db || getSqlite() !== connection || !connection.open || owner.connection !== connection)
+        throw new Error('MCP_CLIENT_UNAVAILABLE')
+      assertRegisteredKnowledgeConnection(connection, owner.vaultId)
+      const current = db.select().from(mcpClients).where(eq(mcpClients.id, r.id)).get()
+      if (!current?.enabled || current.tokenHash !== r.tokenHash || current.access !== r.access) throw new Error('MCP_CLIENT_UNAVAILABLE')
+    }
+  }
 }
 
 export function listClients(): McpClientInfo[] {
@@ -210,6 +226,13 @@ async function handleHttp(req: IncomingMessage, res: ServerResponse): Promise<vo
     body = await readBody(req)
   } catch (e) {
     return reject(res, 400, e instanceof Error ? e.message : 'Bad request')
+  }
+  // Authentication predates awaiting the complete body. A newly rotated token
+  // or an identical client id in another vault cannot adopt this older request.
+  try {
+    client.assertCurrent?.()
+  } catch {
+    return reject(res, 401, 'Client authorization changed; reconnect with the current token.')
   }
   const server = createServeServer(client)
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })

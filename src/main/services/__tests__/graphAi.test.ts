@@ -16,7 +16,6 @@ vi.mock('electron', () => ({ app: { getLocale: () => 'zh-CN', isPackaged: false 
 vi.mock('../../events', () => ({ emit: () => undefined }))
 vi.mock('../device', () => ({ deviceId: () => 'test-device' }))
 vi.mock('../settings', () => ({ getSettings: () => ({ language: 'zh-CN', ai: { chat: { providerId: 'p', model: 'm' } } }) }))
-vi.mock('../agent/context', () => ({ withRun: (_run: unknown, fn: () => unknown) => fn() }))
 vi.mock('../agent/usage', () => ({ checkBudget: () => undefined, perRunLimit: () => null }))
 vi.mock('../connections', () => ({ relatedByVectors: async () => [] }))
 vi.mock('../ai/structured', () => ({

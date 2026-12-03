@@ -1,5 +1,5 @@
 import { PluginSourceLabel, usePluginNames } from '../plugins/PluginSourceLabel'
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -574,13 +574,22 @@ function MaterialsStep({ w, next }: { w: Work; next: () => void }) {
   const { t } = useTranslation()
   const [busy, run] = useRun()
   const [q, setQ] = useState('')
+  const [searchNotice, setSearchNotice] = useState<string | null>(null)
   const auto = useRef(false)
+  const gather = useCallback(
+    (query?: string) =>
+      run('gather', async () => {
+        setSearchNotice(null)
+        setSearchNotice((await api.works.gather(w.id, query)).searchNotice)
+      }),
+    [run, w.id]
+  )
   useEffect(() => {
     if (!auto.current && !w.materials.length && w.topic) {
       auto.current = true
-      void run('gather', () => api.works.gather(w.id))
+      void gather()
     }
-  }, [w, run])
+  }, [w, gather])
   const open = (m: Work['materials'][number]): void => {
     if (m.available === false) return
     if (m.refType === 'note') useApp.getState().openNote(m.refId)
@@ -599,7 +608,7 @@ function MaterialsStep({ w, next }: { w: Work; next: () => void }) {
             value={q}
             onChange={(e) => setQ(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && q.trim()) void run('gather', () => api.works.gather(w.id, q.trim())).then(() => setQ(''))
+              if (e.key === 'Enter' && !busy && q.trim()) void gather(q.trim()).then(() => setQ(''))
             }}
           />
         </div>
@@ -607,12 +616,13 @@ function MaterialsStep({ w, next }: { w: Work; next: () => void }) {
           variant="outline"
           size="sm"
           disabled={!!busy}
-          onClick={() => void run('gather', () => api.works.gather(w.id, q.trim() || undefined)).then(() => setQ(''))}
+          onClick={() => void gather(q.trim() || undefined).then(() => setQ(''))}
         >
           {w.materials.length ? t('works.gatherMore') : t('works.gather')}
         </Button>
       </div>
       {busy === 'gather' && <Busy text={t('works.gathering')} />}
+      {searchNotice && <p role="status" className="text-xs text-muted">{searchNotice}</p>}
       {!w.materials.length && busy !== 'gather' ? (
         <p className="rounded-2xl border border-dashed border-border-strong px-5 py-6 text-sm text-muted">{t('works.materialsEmpty')}</p>
       ) : (
