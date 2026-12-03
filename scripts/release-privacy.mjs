@@ -1,11 +1,12 @@
 /* global process */
-import { readdir } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { readFile, readdir } from 'node:fs/promises'
 import { join, resolve, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import asar from '@electron/asar'
 
 const forbiddenEntry =
-  /^(?:\.agents|\.specify|\.claude|\.codex|\.superpowers|\.github|docs|src|e2e|test-results|playwright-report)(?:\/|$)|(?:^|\/)\.env(?:\.|$)/
+  /^(?:\.agents|\.specify|\.claude|\.codex|\.superpowers|\.github|docs|design|scripts|src|e2e|eval|test-results|playwright-report)(?:\/|$)|^(?:playwright|vitest)[^/]*\.[cm]?[jt]s$|^(?:eslint\.config\.[^/]+|components\.json|\.prettierignore)$|^resources\/parsers\/[^/]+\/tests\/|(?:^|\/)\.env(?:\.|$)/
 const contentRules = [
   ['personal-home-path', /\/(?:Users|home)\/(?!runner\/|Shared\/)[^/\s"']+\/(?:\.codex|Projects|Documents|Desktop)\//],
   ['github-token', /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})\b/],
@@ -23,7 +24,10 @@ export function inspectArchive(archive) {
     if (!entries.includes(required)) throw new Error(`Incomplete application archive: missing ${required}`)
   }
   const applicationFiles = entries.filter(
-    (name) => name === 'package.json' || (name.startsWith('out/') && /\.(?:[cm]?js|json|html|css|map)$/.test(name))
+    (name) =>
+      name === 'package.json' ||
+      (name.startsWith('out/') && /\.(?:[cm]?js|json|html|css|map)$/.test(name)) ||
+      (/^resources\/(?:parsers|skills|marketplace)\//.test(name) && /\.(?:[cm]?js|py|sb|json|md|txt|ya?ml)$/.test(name))
   )
   for (const name of applicationFiles) {
     const text = asar.extractFile(archive, normalize(name)).toString('utf8')
@@ -46,7 +50,23 @@ export async function inspectReleaseDirectory(directory, minimumArchives = 1) {
   await walk(directory)
   if (archives.length < minimumArchives)
     throw new Error(`Expected at least ${minimumArchives} application archives, found ${archives.length}`)
-  return archives.map(inspectArchive)
+  return Promise.all(
+    archives.map(async (archive) => {
+      const result = inspectArchive(archive)
+      const resources = join(archive + '.unpacked', 'resources', 'parsers', 'docling')
+      const profile = JSON.parse(await readFile(join(resources, 'host-profile.json'), 'utf8'))
+      for (const [file, expected] of [
+        ['worker.py', profile.workerHash],
+        ['controlled-worker.sb', profile.sandboxHash]
+      ]) {
+        const digest = createHash('sha256')
+          .update(await readFile(join(resources, file)))
+          .digest('hex')
+        if (digest !== expected) throw new Error(`Packaged parser resource does not match its host profile: ${file}`)
+      }
+      return result
+    })
+  )
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {

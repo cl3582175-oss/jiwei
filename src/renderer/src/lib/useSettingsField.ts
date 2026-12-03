@@ -10,11 +10,19 @@ export function useSettingsField(key: string, field: SettingsField): void {
   useEffect(
     () =>
       settingsTransition.register(key, {
+        kind: field.kind,
+        get retentionScope() {
+          return current.current.retentionScope
+        },
+        get flushAfterManualDrafts() {
+          return current.current.flushAfterManualDrafts
+        },
+        needsLeaveDecision: () => current.current.needsLeaveDecision?.() ?? current.current.dirty(),
         dirty: () => current.current.dirty(),
         validate: () => current.current.validate?.(),
         flush: () => current.current.flush(),
         discard: () => current.current.discard?.()
       }),
-    [key]
+    [key, field.kind]
   )
 }

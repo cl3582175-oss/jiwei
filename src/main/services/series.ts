@@ -9,6 +9,8 @@ import { newId } from '../lib/ids'
 import { deviceId } from './device'
 import { emit } from '../events'
 import { ensureRecordingMetadata, lensMessage } from './recordingContext'
+import { admitActionEvidence, type ActionEvidenceScope } from './actionEvidence'
+import { captureLensDerivationEvidence, type LensDerivationEvidenceInput } from './lensEvidence'
 
 export function listSeries(): Series[] {
   return getDb()
@@ -75,32 +77,56 @@ export function seriesDetail(id: string): SeriesDetail {
 }
 export function seriesContext(
   id: string | null,
-  sourceId: string
+  sourceId: string,
+  scope: ActionEvidenceScope & { onSummary?(input: LensDerivationEvidenceInput): void } = {}
 ): {
   summaries: { sourceId: string; summary: string }[]
   actions: { id: string; title: string; ownerName: string | null; dueAt: number | null }[]
+  omittedActions?: boolean
+  omittedSummaries?: boolean
 } {
   if (!id) return { summaries: [], actions: [] }
-  const ids = new Set(seriesSourceIds(id, true)),
+  const ids = new Set(seriesSourceIds(id)),
     seen = new Set<string>()
-  const summaries = getDb()
+  let omittedSummaries = false
+  const selectedSummaries = getDb()
     .select()
     .from(derivations)
     .where(and(eq(derivations.status, 'ready'), isNull(derivations.deletedAt)))
     .orderBy(desc(derivations.createdAt))
     .all()
-    .filter((d) => {
-      if (d.sourceId === sourceId || !ids.has(d.sourceId) || seen.has(d.sourceId) || !d.summary) return false
+    .flatMap((d) => {
+      if (d.sourceId === sourceId || !ids.has(d.sourceId) || seen.has(d.sourceId) || !d.summary) return []
+      const captured = captureLensDerivationEvidence(d.id)
+      if (!captured) {
+        omittedSummaries = true
+        return []
+      }
       seen.add(d.sourceId)
-      return true
+      return [captured]
     })
     .slice(0, 2)
-    .map((d) => ({ sourceId: d.sourceId, summary: d.summary }))
-  const open = seriesActions(id, true)
-    .filter((a) => a.status === 'open')
+  selectedSummaries.forEach((input) => scope.onSummary?.(input))
+  const summaries = selectedSummaries.map(({ value }) => ({ sourceId: value.sourceId, summary: value.summary }))
+  let omittedActions = false
+  const selected = seriesActions(id)
+    .flatMap((a) => {
+      if (a.status !== 'open') return []
+      const input = admitActionEvidence(a)
+      if (input) return [input]
+      omittedActions = true
+      scope.onOmission?.()
+      return []
+    })
     .slice(0, 50)
-    .map((a) => ({ id: a.id, title: a.title, ownerName: a.ownerName ?? null, dueAt: a.dueAt }))
-  return { summaries, actions: open }
+  selected.forEach((input) => scope.onEvidence?.(input))
+  const open = selected.map(({ value: a }) => ({ id: a.id, title: a.title, ownerName: a.ownerName ?? null, dueAt: a.dueAt }))
+  return {
+    summaries,
+    actions: open,
+    ...(omittedActions ? { omittedActions: true } : {}),
+    ...(omittedSummaries ? { omittedSummaries: true } : {})
+  }
 }
 /** 兼容旧版本行；未知或损坏来源不能进入系列上下文。 */
 export function actionSourceId(origin: string | null): string | null {

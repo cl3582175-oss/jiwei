@@ -1,7 +1,8 @@
 import { canReadSource } from '../attachmentsAccess'
+import { canUseNote } from '../notePrivacy'
 import { eq } from 'drizzle-orm'
 import { getDb } from '../../db'
-import { sources, notes } from '../../db/schema'
+import { sources } from '../../db/schema'
 import { voiceText } from '../voiceMessages'
 import type { ChatSend } from '@shared/schemas'
 import type { SearchHit } from '@shared/types'
@@ -35,12 +36,6 @@ export function filterCloudHits(hits: SearchHit[], conversationId: string | null
       }
     }
     if (hit.parentType === 'source') return canReadSource(hit.parentId, conversationId)
-    const table = notes
-    const parent = getDb()
-      .select({ aiExcluded: table.aiExcluded, deletedAt: table.deletedAt })
-      .from(table)
-      .where(eq(table.id, hit.parentId))
-      .get()
-    return parent && !parent.aiExcluded && !parent.deletedAt
+    return canUseNote(hit.parentId, conversationId)
   })
 }

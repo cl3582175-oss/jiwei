@@ -1,9 +1,11 @@
+import type Database from 'better-sqlite3'
+import { assertKnowledgeConnection } from '../db/knowledgeConnection'
 import { hostname, userInfo } from 'os'
 import { app } from 'electron'
 import { readFileSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { eq } from 'drizzle-orm'
-import { getDb } from '../db'
+import { getDb, getSqlite } from '../db'
 import { devices, meta, users } from '../db/schema'
 import { newId } from '../lib/ids'
 import type { Profile } from '@shared/types'
@@ -36,6 +38,12 @@ export function deviceId(): string {
     writeFileSync(file, cachedDevice, { mode: 0o600 })
   }
   return cachedDevice
+}
+
+/** Current identity observation for read-only authority checks. Startup alone
+ * may initialize identity; a reader never generates or persists a user. */
+export function readCurrentUserId(): string | null {
+  return cachedUser ?? metaGet('user_id')
 }
 
 /** 本机当前用户 ID */
@@ -81,10 +89,19 @@ export function setProfileName(name: string): Profile {
 }
 
 /** 知识库 ID：写在库内，文件夹移动后身份不变 */
-export function vaultId(): string {
-  const v = metaGet('vault_id') ?? newId()
-  metaSet('vault_id', v)
-  return v
+export function vaultId(connection: Database.Database = getSqlite()): string {
+  assertKnowledgeConnection(connection)
+  const existing = (connection.prepare("SELECT value FROM meta WHERE key='vault_id'").get() as { value: string } | undefined)?.value
+  return existing ?? forkVaultIdentity(connection)
+}
+
+/** A restored copy has a new native content origin, distinct from its boot registry ID.
+ * Immutable historical evidence identities are deliberately not rewritten. */
+export function forkVaultIdentity(connection: Database.Database): string {
+  assertKnowledgeConnection(connection)
+  const id = newId()
+  connection.prepare("INSERT INTO meta(key,value) VALUES('vault_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(id)
+  return id
 }
 
 export function vaultName(): string | null {

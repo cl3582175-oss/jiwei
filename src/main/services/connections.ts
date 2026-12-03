@@ -1,14 +1,18 @@
-import { and, eq, inArray, isNull, isNotNull, or } from 'drizzle-orm'
+import { and, eq, isNull, isNotNull, or } from 'drizzle-orm'
 import { asRelation, type Relation } from '@shared/graphRelations'
 import { getDb, getSqlite } from '../db'
-import { assetTexts, noteAssetBlocks, blocks, chunks, links, notes, sources, sourceSegments } from '../db/schema'
+import { blocks, links, notes, sources, sourceSegments } from '../db/schema'
+import { selectedPhysicalIndex } from '../db/vectorIndexes'
 import { newId } from '../lib/ids'
 import { emit } from '../events'
 import type { NoteConnections } from '@shared/types'
+import type { ScopePlan } from '@shared/ragCore'
 import { deviceId } from './device'
 import { isReady } from './ai/embedding'
+import { readVerifiedEmbeddingSpace } from './ai/embeddingProfile'
+import { currentRepresentationVault, withDurableRequestReader } from './ai/requestReader'
 import { setTextLink } from './docs'
-import { readSourceSelector, selectorOfSegment, SourceSelectorSchema, type SourceSelector } from '@shared/sourceTarget'
+import { nativeSourceSelector, readSourceSelector, selectorOfSegment, SourceSelectorSchema, type SourceSelector } from '@shared/sourceTarget'
 import { getSegment, resolveSegmentId } from './segments'
 import { tr } from '../lib/messages'
 
@@ -50,104 +54,120 @@ function manualLinks(noteId: string, includeDeleted = false) {
 
 /** 相关笔记推荐：用本篇各段落的向量找最近的其他笔记 / 资料，按命中排名累计得分 */
 export async function relatedByVectors(noteId: string, exclude: Set<string>): Promise<NoteConnections['related']> {
-  if (!(await isReady().catch(() => false))) return []
-  const mine = getDb()
-    .select({ rowid: chunks.rowid, ownerId: chunks.ownerId, ownerType: chunks.ownerType })
-    .from(chunks)
-    .where(and(eq(chunks.parentType, 'note'), eq(chunks.parentId, noteId)))
-    .limit(16)
-    .all()
-  if (!mine.length) return []
-  const sqlite = getSqlite()
-  const getVec = sqlite.prepare('SELECT embedding FROM vec_chunks WHERE rowid = ?')
-  const near = sqlite.prepare('SELECT rowid, distance FROM vec_chunks WHERE embedding MATCH ? AND k = ? ORDER BY distance')
-  type Acc = { type: 'note' | 'source'; id: string; score: number; best: number; mine: string; theirs: string }
-  const acc = new Map<string, Acc>()
-  const ownerText = (type: string, id: string): string => {
-    if (type === 'asset')
-      return (
-        getDb()
-          .select({ text: assetTexts.text })
-          .from(noteAssetBlocks)
-          .innerJoin(assetTexts, eq(assetTexts.assetId, noteAssetBlocks.assetId))
-          .innerJoin(notes, eq(notes.id, noteAssetBlocks.noteId))
-          .where(and(eq(noteAssetBlocks.id, id), isNull(notes.deletedAt), eq(notes.aiExcluded, false)))
-          .get()?.text ?? ''
+  const db = getSqlite()
+  if (
+    !db
+      .prepare(
+        `SELECT 1 FROM active_index a JOIN index_manifests m ON m.id=a.manifest_id
+        WHERE a.key='retrieval' AND json_extract(m.vector_binding,'$.state')='available'`
       )
-    if (type === 'block') return getDb().select({ text: blocks.text }).from(blocks).where(eq(blocks.id, id)).get()?.text ?? ''
-    return (sqlite.prepare('SELECT text FROM source_segments WHERE id = ?').get(id) as { text: string } | undefined)?.text ?? ''
-  }
-  for (const m of mine) {
-    const v = getVec.get(BigInt(m.rowid)) as { embedding: Buffer } | undefined
-    if (!v) continue
-    const hits = near.all(v.embedding, 20) as { rowid: number; distance: number }[]
-    const meta = getDb()
-      .select({
-        rowid: chunks.rowid,
-        ownerType: chunks.ownerType,
-        ownerId: chunks.ownerId,
-        parentType: chunks.parentType,
-        parentId: chunks.parentId
-      })
-      .from(chunks)
-      .where(
-        inArray(
-          chunks.rowid,
-          hits.map((h) => Number(h.rowid))
-        )
-      )
-      .all()
-    const byRow = new Map(meta.map((x) => [x.rowid, x]))
-    let rank = 0
-    for (const h of hits) {
-      const x = byRow.get(Number(h.rowid))
-      if (!x || x.parentId === noteId) continue
-      // 向量候选可能含对话附件，读取文字前先核对父来源的默认隐私边界。
-      const parent = x.parentType === 'source' ? sources : notes
-      const allowed = getDb()
-        .select({ aiExcluded: parent.aiExcluded, deletedAt: parent.deletedAt })
-        .from(parent)
-        .where(eq(parent.id, x.parentId))
-        .get()
-      if (!allowed || allowed.deletedAt !== null || allowed.aiExcluded || !titleOf(x.parentType, x.parentId).ok) continue
-      const key = `${x.parentType}:${x.parentId}`
-      if (exclude.has(key)) continue
-      rank++
-      const a = acc.get(key) ?? { type: x.parentType, id: x.parentId, score: 0, best: Infinity, mine: '', theirs: '' }
-      a.score += 1 / (rank + 1)
-      if (h.distance < a.best) {
-        a.best = h.distance
-        a.mine = `${m.ownerType}:${m.ownerId}`
-        a.theirs = `${x.ownerType}:${x.ownerId}`
-      }
-      acc.set(key, a)
-    }
-  }
-  const ranked = [...acc.values()].sort((a, b) => b.score - a.score)
-  const top = ranked[0]?.score ?? 0
-  return ranked
-    .filter((a) => a.score >= top * 0.35)
-    .slice(0, 6)
-    .map((a) => {
-      const t = titleOf(a.type, a.id)
-      const at = a.theirs.indexOf(':')
-      const ot = a.theirs.slice(0, at),
-        oid = a.theirs.slice(at + 1)
-      const mineAt = a.mine.indexOf(':')
-      const segment = a.type === 'source' ? getSegment(oid) : null
-      return t.ok
-        ? {
-            type: a.type,
-            id: a.id,
-            title: t.title,
-            score: Math.round(a.score * 100) / 100,
-            mine: clip(ownerText(a.mine.slice(0, mineAt), a.mine.slice(mineAt + 1)), 140),
-            theirs: clip(ownerText(ot, oid), 140),
-            ...(segment ? { selector: selectorOfSegment(segment) } : {})
+      .get()
+  )
+    return []
+  const opened = currentRepresentationVault(),
+    noteRoot = { vaultId: opened.vaultId, entityType: 'note' as const, entityId: noteId },
+    noteKey = 'note:' + noteId
+  type Member = ScopePlan['members'][number]
+  type Match = { member: Member; mine: string; score: number; distance: number }
+  return withDurableRequestReader(
+    opened,
+    {
+      requestedHardScope: null,
+      conversationId: null,
+      purpose: 'semantic_judgment',
+      sink: { type: 'local' },
+      queryEmbeddingSink: null,
+      constraints: []
+    },
+    (reader) =>
+      db.transaction((): NoteConnections['related'] => {
+        reader.assertCurrent()
+        const binding = reader.context.vectorBinding
+        if (binding.state !== 'available') return []
+        let index: ReturnType<typeof selectedPhysicalIndex>
+        try {
+          readVerifiedEmbeddingSpace(db, binding.profileId, binding.compatibilityEpoch)
+          index = selectedPhysicalIndex(db, binding)
+        } catch {
+          return []
+        }
+        const mine = reader.scope.members
+          .filter(({ rootRef }) => rootRef.entityType === 'note' && rootRef.entityId === noteId)
+          .flatMap((member) => member.vectorEntries.map(({ rowid }) => ({ chunkId: member.chunkRevisionId, rowid })))
+          .slice(0, 16)
+        if (!mine.length) return []
+        // Scope is decided before KNN, including the selected row IDs of this
+        // manifest, currently authorized roots and the user's dismissals.
+        const byRow = new Map<number, Member>()
+        for (const member of reader.scope.members) {
+          const key = member.rootRef.entityType + ':' + member.rootRef.entityId
+          if (key !== noteKey && !exclude.has(key)) for (const { rowid } of member.vectorEntries) byRow.set(rowid, member)
+        }
+        if (!byRow.size) return []
+        const candidates = JSON.stringify([...byRow.keys()]),
+          readVector = db.prepare(`SELECT embedding FROM ${index.table_name} WHERE rowid=?`),
+          near = db.prepare(
+            `SELECT rowid,distance FROM ${index.table_name}
+            WHERE embedding MATCH ? AND rowid IN (SELECT value FROM json_each(?)) AND k=20 ORDER BY distance`
+          ),
+          matches = new Map<string, Match>()
+        for (const { chunkId, rowid } of mine) {
+          const vector = readVector.get(rowid) as { embedding: Buffer } | undefined
+          if (!vector) continue
+          const hits = near.all(vector.embedding, candidates) as { rowid: number; distance: number }[]
+          for (const [position, hit] of hits.entries()) {
+            const member = byRow.get(hit.rowid)
+            if (!member) continue
+            const key = member.rootRef.entityType + ':' + member.rootRef.entityId,
+              previous = matches.get(key),
+              best = previous && previous.distance <= hit.distance ? previous : { member, mine: chunkId, distance: hit.distance }
+            matches.set(key, { ...best, score: (previous?.score ?? 0) + 1 / (position + 2) })
           }
-        : null
-    })
-    .filter((x): x is NonNullable<typeof x> => !!x)
+        }
+        const ranked = [...matches.values()].sort((a, b) => b.score - a.score)
+        if (!ranked.length) return []
+        const best = ranked.filter(({ score }) => score >= ranked[0].score * 0.35).slice(0, 6),
+          mineText = new Map(
+            reader
+              .readChunks(noteRoot, [...new Set(best.map((match) => match.mine))])
+              .revision.units.map((unit) => [unit.chunkId, unit.text ?? ''])
+          )
+        return best.flatMap((match) => {
+          const { rootRef, chunkRevisionId, revisionId } = match.member
+          if (rootRef.entityType === 'native') return []
+          const { metadata, revision } = reader.readChunks(rootRef, [chunkRevisionId]),
+            unit = revision.units[0]
+          if (!unit?.text) return []
+          const location = unit.unit.nativeRefs[0]?.location
+          let selector: SourceSelector | undefined
+          if (rootRef.entityType === 'source' && location?.validationStatus === 'verified') {
+            if (location.kind === 'native') {
+              const segment = getSegment(location.recordId)
+              if (segment?.sourceId === rootRef.entityId && segment.text === unit.text) selector = selectorOfSegment(segment)
+            } else if (
+              db
+                .prepare(
+                  `SELECT 1 FROM representation_revisions r JOIN source_input_epochs e
+                  ON e.root_type=r.root_type AND e.root_id=r.root_id AND e.epoch=r.source_epoch WHERE r.id=?`
+                )
+                .get(revisionId)
+            ) {
+              const projected = nativeSourceSelector(location, revisionId)
+              if (projected.status === 'available') selector = { ...projected.selector, quote: unit.text.slice(0, 280) }
+            }
+          }
+          return [{
+            type: rootRef.entityType,
+            id: rootRef.entityId,
+            title: metadata.title,
+            score: Math.round(match.score * 100) / 100,
+            mine: clip(mineText.get(match.mine) ?? '', 140),
+            theirs: clip(unit.text, 140),
+            ...(selector ? { selector } : {})
+          }]
+        })
+      })()
+  )
 }
 
 /** 未链接的提及：正文出现了本篇标题、但还没有链接或关联的笔记 */

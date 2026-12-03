@@ -1,4 +1,5 @@
 import type { ReadinessItem } from './readiness'
+import type { EvidenceDependencyGraph } from './ragCore'
 // 主进程与渲染进程共享的数据类型（输出类型）。
 // 输入类型由 zod 模式推导（schemas.ts），API 由能力注册表推导（capabilities.ts）。
 import type { Anchor } from './context'
@@ -416,7 +417,7 @@ export type JobWaiting = { reason: 'parsing' } | { reason: 'recognition'; done: 
 export interface Job {
   id: string
   kind: string
-  status: 'queued' | 'running' | 'done' | 'failed' | 'canceled'
+  status: 'queued' | 'running' | 'paused' | 'done' | 'failed' | 'canceled'
   progress: number
   attempts: number
   error: string | null
@@ -686,7 +687,7 @@ export interface ReflectionMaterial {
   /** 到期或期间完成的行动项（闭环检查） */
   actions: ActionItem[]
   /** 进行中的方向及进度 */
-  goals: { id: string; title: string; mastered: number; reviews7d: number; daysLeft: number | null }[]
+  goals: { id: string; title: string; mastered: number; reviews7d: number; daysLeft: number | null; masteryKnown?: boolean }[]
   /** 期间新增的批注：高亮总数；有评论或存疑的条目 */
   annotations: {
     highlights: number
@@ -746,6 +747,8 @@ export interface ActionItem {
 
 /** 复盘完成时 AI 从正文中提炼的候选（由用户确认后保存） */
 export interface ReflectionHarvest {
+  /** Main-owned persisted generation receipt; never a caller-supplied graph. */
+  harvestId?: string
   insights: { statement: string; confidence: InsightConfidence; evidence: string }[]
   /** 对已有洞见的修正（认知变化） */
   revisions: { insightId: string; current: string; statement: string; confidence: InsightConfidence; reason: string }[]
@@ -821,8 +824,38 @@ export interface AgentStep {
   choices?: { question: string; options: string[] }
 }
 
+/** Selected evidence identity is separate from optional native navigation. */
+export const SELECTED_TEXT_VIEWS = ['plain_text', 'markdown', 'outline', 'row_zh', 'row_en'] as const
+export type SelectedTextView = (typeof SELECTED_TEXT_VIEWS)[number]
+
+export interface SelectedSearchEvidence {
+  bindingKind: 'durable_manifest' | 'transient_snapshot'
+  requestId: string
+  versionId: string
+  unitKind: 'native_segment' | 'native_block' | 'native_annotation' | 'semantic_unit'
+  unitId: string
+  /** Serialization of the same captured native input; absent legacy values mean plain_text. */
+  textView?: SelectedTextView
+  nativeRefs: readonly import('./ragCore').SourceSpanRef[]
+  /** Actual UTF-16 range in this selected text unit, not native/original coordinates. */
+  textRange?: { start: number; end: number }
+  /** Explicit native fields; its serialized data is not a quotation of unit text. */
+  fieldSelection?: import('./ragCore').NativeFieldEvidenceSelection
+}
+
 /** 回答引用的知识库片段 */
 export interface Citation {
+  binding?:
+    | { state: 'legacy' }
+    | {
+        state: 'sent'
+        evidenceRef: import('./ragCore').EvidenceRef
+        originalTextHash: string
+        /** A transport attestation is not a retained historical body. */
+        snapshotState: 'not_retained' | 'available' | 'restricted' | 'unavailable'
+        attempts: { attemptId: string; contextPlanId: string | null; step: number | null }[]
+      }
+  evidence?: SelectedSearchEvidence
   webOrigin?: import('./retrieval').WebOrigin
   /** Durable source range, shared with note links and annotations. */
   selector?: import('./sourceTarget').SourceSelector
@@ -873,6 +906,10 @@ export interface ChatMessage {
   steps: AgentStep[]
   /** 用户消息附带了当前页面的数据（v0.6.7） */
   contextual?: boolean
+  /** What was omitted when this reply was generated, not a current grant or
+   * a list of source identities. Absence never certifies complete history.
+   * Local history remains available separately. */
+  historyOmissions?: { omittedMessages: number; reasonCode: 'EVIDENCE_HISTORY_UNAVAILABLE' } | null
   createdAt: number
 }
 
@@ -899,7 +936,14 @@ export interface Memory {
   status: 'active' | 'pending' | 'archived'
   pinned: boolean
   origin: 'user' | 'ai'
-  evidence: { conversationId?: string; messageId?: string; quote?: string; previous?: string } | null
+  evidence: {
+    conversationId?: string
+    messageId?: string
+    quote?: string
+    previous?: string
+    vaultId?: string
+    evidenceDependencies?: EvidenceDependencyGraph
+  } | null
   createdAt: number
   updatedAt: number
   lastUsedAt: number | null
@@ -1039,8 +1083,8 @@ export interface SkillInfo {
 export interface EmbeddingStatus {
   /** 当前需要下载的模型与实际选定运行时总字节数。 */
   size?: number
-  mode: 'local' | 'cloud'
-  /** 本地模型：未下载 / 下载中 / 启动中 / 就绪 / 出错；云端：就绪 / 未配置 */
+  mode: 'local' | 'cloud' | 'off'
+  /** 本地安装和运行状态，或云端模型验证与索引状态。 */
   state: 'missing' | 'downloading' | 'starting' | 'ready' | 'error' | 'unconfigured'
   /** 下载进度 0–1 */
   progress: number
@@ -1054,6 +1098,8 @@ export interface EmbeddingStatus {
 }
 
 export interface SearchHit {
+  evidence?: SelectedSearchEvidence
+  sourceFormatFamily?: import('./ragCore').SourceIR['formatFamily']
   webOrigin?: import('./retrieval').WebOrigin
   projectSource?: boolean
   parentType: 'note' | 'source' | 'web'
@@ -1079,6 +1125,11 @@ export interface SearchHit {
   snippetOnly?: boolean
   suspicious?: boolean
   meta?: Citation['meta']
+}
+export interface KnowledgeSearchResult {
+  hits: (SearchHit & { parentType: 'note' | 'source' })[]
+  availability: 'empty_domain' | 'ready' | 'partial' | 'skipped'
+  searchNotice: string | null
 }
 export type HitVia = 'keyword' | 'semantic' | 'both' | 'context' | 'web'
 
@@ -1153,12 +1204,17 @@ export interface JiweiEvents {
   'voiceprint:status': import('./recording').VoiceStatus
   'people:changed': undefined
   'sources:changed': { id: string }
+  /** Content-free notification for committed overview checks and reviews. */
+  'knowledgeHealth:changed': import('./knowledgeHealth').HealthChanged
+  /** No content, identifiers or private counts in cross-window invalidation. */
+  'knowledge:invalidated': { reason: 'authority_changed' | 'connection_closed' }
   'capture:prepare': { id: string }
   'capture:deliver': import('./capture').CaptureDelivery
   'capture:changed': import('./capture').CaptureState
   'capture:release': { id: string }
-  /** 应用即将退出 / 重载：请立即保存未写入的内容，然后调用 app.flushDone() */
-  'app:flush': void
+  /** 应用即将退出 / 重载。回执必须对应本次保存请求。 */
+  'app:flush': { requestId: string }
+  'app:session-end': import('./sessionEnd').SessionEndRequest
   /** 笔记派生数据（标题、字数、段落）已更新 */
   'notes:changed': { ids: string[] }
   /** 提案新增或处理 */
@@ -1200,6 +1256,8 @@ export interface JiweiEvents {
   'chat:delta': { messageId: string; conversationId: string; text?: string; reasoning?: string }
   /** AI 回答完成 / 出错 / 停止（携带完整消息） */
   'chat:done': { message: ChatMessage }
+  /** Completed conversation-family deletion; no private identities/counts are broadcast. */
+  'chat:conversations-ended': undefined
   'chat:readiness': { messageId: string; items: ReadinessItem[] }
   /** AI 执行步骤更新 */
   'chat:step': { messageId: string; conversationId: string; step: AgentStep }
@@ -1280,3 +1338,6 @@ export interface Attachment {
   conversations: { id: string; title: string }[]
   createdAt: number
 }
+
+export type * from './knowledgeHealth'
+export type * from './ragCore'

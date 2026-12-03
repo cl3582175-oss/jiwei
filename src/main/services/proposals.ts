@@ -47,7 +47,15 @@ function toProposal(r: Row): Proposal {
   }
 }
 
-export function createProposal(input: ProposalInput): Proposal {
+export function createProposal(input: ProposalInput, afterCommit?: (effect: () => void) => void): Proposal {
+  return recordProposal(input, afterCommit, false)
+}
+/** Main-only explicit local confirmation. It may retain a revoked/unknown
+ * ancestor in an otherwise writable note, but grants no model read access. */
+export function createLocalProposal(input: ProposalInput, afterCommit?: (effect: () => void) => void): Proposal {
+  return recordProposal(input, afterCommit, true)
+}
+function recordProposal(input: ProposalInput, afterCommit: ((effect: () => void) => void) | undefined, localSave: boolean): Proposal {
   const db = getDb()
   const note = db
     .select({ id: notes.id, aiExcluded: notes.aiExcluded, deletedAt: notes.deletedAt })
@@ -56,7 +64,7 @@ export function createProposal(input: ProposalInput): Proposal {
     .get()
   if (!note || note.deletedAt) throw new Error('Note not found')
   // 隐私：用户设为“不发送给 AI”的笔记，AI 也不能修改
-  if (!canUseNote(input.noteId, input.conversationId ?? currentRun()?.conversationId ?? null))
+  if (localSave ? note.aiExcluded : !canUseNote(input.noteId, input.conversationId ?? currentRun()?.conversationId ?? null))
     throw new Error('This note is excluded from AI')
   // 富内容块按种类校验：绕过助手工具（如 MCP、导入）写入的数据同样必须能显示
   for (const [key, embed] of Object.entries(input.embeds ?? {})) {
@@ -86,8 +94,10 @@ export function createProposal(input: ProposalInput): Proposal {
     resolvedAt: null
   }
   db.insert(proposals).values(row).run()
-  protectProposalAttachments(row.id, attachmentSourceIds)
-  emit('proposals:changed', { noteId: input.noteId })
+  protectProposalAttachments(row.id, attachmentSourceIds, afterCommit)
+  const notify = () => emit('proposals:changed', { noteId: input.noteId })
+  if (afterCommit) afterCommit(notify)
+  else notify()
   return toProposal(row)
 }
 
@@ -119,7 +129,13 @@ export function resolveUserOp(id: string, opIndex: number, decision: 'accepted' 
     throw new Error(lensMessage('reviewInSource'))
   return resolveOp(id, opIndex, decision, blockIds)
 }
-export function resolveOp(id: string, opIndex: number, decision: 'accepted' | 'rejected', blockIds?: string[]): Proposal {
+export function resolveOp(
+  id: string,
+  opIndex: number,
+  decision: 'accepted' | 'rejected',
+  blockIds?: string[],
+  afterCommit?: (effect: () => void) => void
+): Proposal {
   const db = getDb()
   const r = db.select().from(proposals).where(eq(proposals.id, id)).get()
   if (!r) throw new Error('Proposal not found')
@@ -131,13 +147,17 @@ export function resolveOp(id: string, opIndex: number, decision: 'accepted' | 'r
     .set({ opStatus: JSON.stringify(status), status: done ? 'resolved' : 'pending', resolvedAt: done ? Date.now() : null })
     .where(eq(proposals.id, id))
     .run()
-  emit('proposals:changed', { noteId: r.noteId })
   const p = toProposal(db.select().from(proposals).where(eq(proposals.id, id)).get()!)
-  try {
-    recordProposalDecision(p, opIndex, decision, blockIds)
-  } catch {
-    /* 学习偏好失败不影响提案 */
+  const notify = () => {
+    emit('proposals:changed', { noteId: r.noteId })
+    try {
+      recordProposalDecision(p, opIndex, decision, blockIds)
+    } catch {
+      /* 学习偏好失败不影响提案 */
+    }
   }
+  if (afterCommit) afterCommit(notify)
+  else notify()
   return p
 }
 

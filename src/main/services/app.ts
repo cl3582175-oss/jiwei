@@ -4,7 +4,7 @@ import log from 'electron-log/main'
 import { closeDatabase, dataDir } from '../db'
 import { defaultDataDir, looksLikeCloudFolder, readBootConfig, writeBootConfig } from '../lib/config'
 import { flushAll } from './docs'
-import { requestRendererFlush } from '../lifecycle'
+import { requestRendererFlush, requestRendererSessionEnd } from '../lifecycle'
 import type { AppInfo } from '@shared/types'
 
 export function appInfo(): AppInfo {
@@ -39,6 +39,7 @@ export async function changeDataDir(win: BrowserWindow | null): Promise<boolean>
     })
     if (response !== 0) return false
   }
+  await requestRendererSessionEnd('restart')
   await requestRendererFlush()
   flushAll()
   const from = dataDir()

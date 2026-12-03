@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, mkdir, writeFile, rm, readdir } from 'fs/promises'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
+import { openKnowledgeConnection } from '../../../db/knowledgeConnection'
+import { registerPayloadFunctions } from '../../../db/derivedPayloads'
 import { createServer } from 'http'
 import JSZip from 'jszip'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
@@ -20,7 +22,16 @@ const env = vi.hoisted(() => ({
   toolGate: undefined as (() => Promise<void>) | undefined
 }))
 vi.mock('electron', () => ({
-  app: { getPath: () => env.root, getAppPath: () => process.cwd(), getVersion: () => 'test', isPackaged: false },
+  app: {
+    getPath: () => env.root,
+    getAppPath: () => process.cwd(),
+    getVersion: () => 'test',
+    isPackaged: false,
+    getLocale: () => 'en',
+    once() {},
+    on() {}
+  },
+  ipcMain: { on() {}, handle() {} },
   dialog: {},
   shell: {},
   net: {
@@ -33,6 +44,7 @@ vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] }
 }))
 vi.mock('../../../db', () => ({
+  onDatabaseClosing: () => () => {},
   getDb: () => env.db,
   getSqlite: () => (env.db as { $client?: unknown } | null)?.$client ?? null
 }))
@@ -50,9 +62,11 @@ vi.mock('../../device', () => ({ deviceId: () => 'fixture' }))
 vi.mock('../../memory', () => ({ skillPreferences: () => [], getMeta: vi.fn(), setMeta: vi.fn() }))
 vi.mock('../../agent/audit', () => ({ audit: (entry: { summary: string }) => env.onAudit?.(entry) }))
 vi.mock('../../agent/usage', () => ({ checkBudget: vi.fn(), perRunLimit: () => 1 }))
-vi.mock('../../agent/context', () => ({ withRun: async (_: unknown, fn: () => Promise<unknown>) => fn() }))
-vi.mock('../../ai/retrieve', () => ({ retrieve: async () => [] }))
-vi.mock('../../tasks/scheduler', () => ({ initializeTrigger: vi.fn(), clearTriggerState: vi.fn() }))
+vi.mock('../../tasks/scheduler', async (original) => ({
+  ...(await original<object>()),
+  initializeTrigger: vi.fn(),
+  clearTriggerState: vi.fn()
+}))
 vi.mock('../../tasks/tools', () => ({
   taskToolCatalog: async () => {
     await env.toolGate?.()
@@ -131,8 +145,13 @@ beforeEach(async () => {
   env.root = join(root, 'user')
   await mkdir(env.root)
   source = join(root, 'source')
-  db = new Database(join(env.root, 'test.db'))
+  await file(join(env.root, 'jiwei-config.json'), {
+    dataDir: env.root,
+    vaults: [{ id: 'product-fixture', name: 'Fixture', path: env.root }]
+  })
+  db = openKnowledgeConnection(join(env.root, 'jiwei.db'))
   db.loadExtension(getLoadablePath())
+  registerPayloadFunctions(db)
   env.db = drizzle(db, { schema })
   migrate(env.db, { migrationsFolder: join(process.cwd(), 'resources/migrations') })
   env.calls = []
@@ -246,8 +265,9 @@ describe('plugin selections enter persisted product paths', () => {
     dismissRoleStarters(id)
     replacePluginRegistry(id)
     db.close()
-    db = new Database(join(env.root, 'test.db'))
+    db = openKnowledgeConnection(join(env.root, 'jiwei.db'))
     db.loadExtension(getLoadablePath())
+    registerPayloadFunctions(db)
     env.db = drizzle(db, { schema })
     await initializePlugins()
     expect(listRoleStarters()).toEqual([])
@@ -350,8 +370,9 @@ describe('plugin selections enter persisted product paths', () => {
         .sort()
     ).toEqual(['product@local', ids[0]])
     db.close()
-    db = new Database(join(env.root, 'test.db'))
+    db = openKnowledgeConnection(join(env.root, 'jiwei.db'))
     db.loadExtension(getLoadablePath())
+    registerPayloadFunctions(db)
     env.db = drizzle(db, { schema })
     await initializePlugins()
     expect(roleRecovery()).toEqual(result)
@@ -629,8 +650,9 @@ describe('plugin selections enter persisted product paths', () => {
     expect(work).toMatchObject({ type: 'article', audience: 'Beginners', mode: 'coach', title: 'Retained title' })
     updateWork({ id: work.id, stage: 'outline' })
     db.close()
-    db = new Database(join(env.root, 'test.db'))
+    db = openKnowledgeConnection(join(env.root, 'jiwei.db'))
     db.loadExtension(getLoadablePath())
+    registerPayloadFunctions(db)
     env.db = drizzle(db, { schema })
     await initializePlugins()
     await setPluginEnabled('product@local', false)

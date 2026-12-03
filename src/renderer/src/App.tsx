@@ -1,3 +1,7 @@
+import { healthLocation } from './features/knowledgeHealth/location'
+import { subscribeKnowledgeCache } from './lib/knowledgeCache'
+import { installSessionEndHandler } from './lib/sessionEnd'
+import { noteEditorSaves } from './features/notes/editor/pendingEdits'
 import { useReadinessEvents } from './features/library/useReadiness'
 import { AdvisorView } from './features/advisor/AdvisorView'
 import { WorksView } from './features/works/WorksView'
@@ -50,6 +54,27 @@ import { WebSnapshotDialog } from './features/retrieval/WebSnapshotDialog'
 /** 主进程派生数据更新后刷新列表与当前笔记 */
 function useMainEvents(): void {
   const qc = useQueryClient()
+  useEffect(
+    () => window.jiweiEvents.on('app:flush', ({ requestId }) => {
+      void noteEditorSaves.receive(requestId, window.jiwei.app.flushDone).catch((error) => console.error('[note] save failed', error))
+    }),
+    []
+  )
+  useEffect(
+    () =>
+      installSessionEndHandler(window.jiweiEvents, window.jiwei.app, () => {
+        if (!useApp.getState().settingsOpen) useApp.setState({ settingsOpen: true, settingsTab: 'knowledge-health' })
+      }),
+    []
+  )
+  useEffect(
+    () =>
+      subscribeKnowledgeCache(qc, window.jiweiEvents, {
+        onInvalidated: healthLocation.invalidateSession,
+        onHealthChange: healthLocation.resetPages
+      }),
+    [qc]
+  )
   useEffect(
     () =>
       window.jiweiEvents.on('mistakes:open', () => {

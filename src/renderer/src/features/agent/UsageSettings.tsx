@@ -31,6 +31,9 @@ export function purposeKey(p: string): string {
 }
 
 export function callerLabel(caller: string, t: (k: string) => string): string {
+  if (/^(mcp|task|external):legacy$/.test(caller)) return t('agent.usage.legacyCaller')
+  const opaque = /^(mcp|task|external):opaque:([a-f0-9]{64})$/.exec(caller)
+  if (opaque) return `${t(opaque[1] === 'task' ? 'agent.usage.taskCaller' : 'agent.usage.externalCaller')} · ${opaque[2].slice(0, 8)}`
   if (caller.startsWith('mcp:')) return caller.slice(4)
   return ['assistant', 'job', 'app'].includes(caller) ? t(`agent.usage.callers.${caller}`) : caller
 }
@@ -119,18 +122,27 @@ function LimitInput({
 
 function AuditRow({ e }: { e: AuditEntry }) {
   const { t } = useTranslation()
-  const d = new Date(e.at)
+  const d = e.at === null ? null : new Date(e.at)
   return (
     <li className="flex items-start gap-3 py-2 text-sm" data-testid="audit-row">
       <span className="w-[88px] shrink-0 text-xs text-subtle tabular-nums">
-        {`${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`}
+        {d
+          ? `${d.getMonth() + 1}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+          : t('agent.usage.unknownTime')}
       </span>
       <span className="w-[96px] shrink-0 truncate text-xs text-muted">{callerLabel(e.caller, t)}</span>
-      <span className="min-w-0 flex-1 break-words text-fg">{e.summary}</span>
+      <span className="min-w-0 flex-1 break-words text-fg">
+        {e.summary}
+        {e.payloadState === 'legacy' && (
+          <span className="mt-0.5 block text-2xs text-subtle" data-testid="audit-legacy">
+            {t('agent.usage.auditLegacy')}
+          </span>
+        )}
+      </span>
       <span
         className={cn(
           'shrink-0 rounded-full px-2 py-px text-xs',
-          e.status === 'ok' ? 'bg-accent-soft text-accent' : e.status === 'denied' ? 'bg-sunken text-muted' : 'bg-danger-soft text-danger'
+          e.status === 'ok' ? 'bg-accent-soft text-accent' : e.status === 'error' ? 'bg-danger-soft text-danger' : 'bg-sunken text-muted'
         )}
       >
         {t(`agent.usage.status.${e.status}`)}

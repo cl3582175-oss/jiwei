@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "model": "deepseek-flash",
+  "method": "deepseek-flash-normalized-utf8-upper-v1",
+  "tokensPerByte": 1,
+  "protocolBase": 4096,
+  "perMessage": 64,
+  "perPart": 32,
+  "perTool": 64,
+  "imageTokens": 1024,
+  "officialContextCeiling": 1048576,
+  "capacityFloor": 1000000,
+  "imageRule": "https://api-docs.deepseek.com/guides/vision/",
+  "capacityRule": "https://api-docs.deepseek.com/api/list-models/",
+  "perToolArgument": 128,
+  "schemaExpansion": 2,
+  "protocolSources": [
+    {
+      "url": "https://github.com/deepseek-ai/deepseek-recipe/blob/main/deepseek-recipe-encoding/src/v4/mod.rs",
+      "sha256": "b48c8b1b725eac84c8d9bf1aadb715c36922e027516974d5b33a315da9fcdd63"
+    },
+    {
+      "url": "https://github.com/deepseek-ai/deepseek-recipe/blob/main/deepseek-recipe-encoding/src/v4/dsv41.rs",
+      "sha256": "33f7b0e0c3dde66020a4746ffc6c35df8dd30933e653aaf9071c1beb21439a90"
+    }
+  ],
+  "receipt": {
+    "calibrationHash": "13a665b8557785ed2a940caee0bc8a1e7aded398d8619092e3c6e37ecd0d46ab",
+    "parametersHash": "0869b6e4a79ecd4886a662d1a25e8cd14eb39c01d7c2958405dc29df2216d6ee",
+    "observations": 37,
+    "maxTokensPerThousandInputBytes": 322
+  }
+}

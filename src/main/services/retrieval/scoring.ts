@@ -2,13 +2,13 @@ import { ACADEMIC_BACKENDS, type BackendId, type WebResult } from '@shared/retri
 import type { SearchHit } from '@shared/types'
 import type { Passage, ReadPage } from './reader'
 import { embed, isReady } from '../ai/embedding'
-import { weight } from '../ai/retrieve'
 import { getSettings } from '../settings'
-import { urlKey } from './backends/normalize'
+import { knowledgeRelevance, coverageEvidenceKey, RELEVANCE_THRESHOLD, type EvidenceCoverageAssessment } from '../ai/evidenceCoverage'
+export { knowledgeRelevance as relevance } from '../ai/evidenceCoverage'
 
 export const TUNING = {
   // P6固定原创语料+本地EmbeddingGemma校准；选择规则和局限见web-eval与架构第48节。
-  REL: 0.65,
+  REL: RELEVANCE_THRESHOLD,
   // 知识库片段的入选下限：按加权分计，已过时（×0.55）的旧笔记仍要能入选，才能讲清“你笔记写的是 X”。
   FLOOR: 0.4,
   // 网页段落的入选下限：校准语料里不相关段落 180 个全部高于 0.40、金标准最低 0.64、相关最低 0.595，
@@ -17,8 +17,6 @@ export const TUNING = {
   SLOTS: 12,
   KB_MIN: 3,
   WEB_MIN: 3,
-  PER_PAGE: 2,
-  PER_PARENT: 3,
   HALF_LIFE_DAYS: 90,
   FRESH_MIN: 0.5,
   FRESH_UNKNOWN: 0.8
@@ -27,7 +25,9 @@ export const TUNING = {
 export interface ScoredKb {
   hit: SearchHit
   score: number
-  /** 评分降级为归一化 RRF；分配时适用 0.2 下限。 */
+  /** Owned retrieval already selected these identities; do not select them twice. */
+  selection?: 'selected'
+  /** Semantic similarity was unavailable; the score remains a ranking score. */
   fallback?: boolean
 }
 
@@ -54,12 +54,13 @@ export interface ScoredWeb {
   fallback?: boolean
 }
 
-export function coverage(hits: SearchHit[]): 'enough' | 'partial' | 'none' {
+export function coverage(hits: SearchHit[], assessment?: EvidenceCoverageAssessment): 'enough' | 'partial' | 'none' {
   if (!hits.length) return 'none'
-  const semantic = hits.filter((hit) => finite(hit.sim))
-  if (!semantic.length) return 'partial'
-  const relevant = semantic.filter((hit) => hit.sim! >= TUNING.REL).length
-  return relevant >= 2 ? 'enough' : relevant === 1 ? 'partial' : 'none'
+  if (assessment && JSON.stringify(assessment.suppliedEvidenceKeys) === JSON.stringify(hits.map(coverageEvidenceKey)))
+    return assessment.sufficiency
+  // Compatibility callers without a QueryPlan/read proof retain relevance,
+  // while two high scores no longer imply sufficient question evidence.
+  return knowledgeRelevance(hits).state === 'weak' ? 'none' : 'partial'
 }
 
 const AUTHORITATIVE_SUFFIXES = ['.gov', '.gov.cn', '.edu', '.edu.cn', '.ac.cn', '.ac.uk', '.mil']
@@ -186,13 +187,8 @@ export function lexical(query: string, text: string): number {
   return overlap / queryTokens.size
 }
 
-export function scoreKb(hits: SearchHit[], prefer?: string | null): ScoredKb[] {
-  const maxScore = hits.reduce((max, hit) => (finite(hit.score) ? Math.max(max, hit.score) : max), 0)
-  return hits.map((hit) => {
-    const fallback = !finite(hit.sim)
-    const sim = fallback ? (maxScore > 0 && finite(hit.score) ? Math.max(0, Math.min(1, hit.score / maxScore)) : 0) : hit.sim!
-    return { hit, score: sim * weight(hit) * (hit.parentId === prefer ? 1.6 : 1), fallback }
-  })
+export function scoreKb(hits: SearchHit[], _prefer?: string | null): ScoredKb[] {
+  return hits.map((hit) => ({ hit, score: hit.score, fallback: !finite(hit.sim), selection: 'selected' }))
 }
 
 function validVector(vector: unknown, dimensions?: number): vector is number[] {
@@ -260,31 +256,25 @@ function positiveCount(value: number): number {
   return finite(value) ? Math.max(0, Math.floor(value)) : 0
 }
 
-function ranked<T extends { score: number; fallback?: boolean }>(hits: T[], limit: number, keyOf: (hit: T) => string, web = false): T[] {
-  const count = new Map<string, number>()
-  return hits
-    .filter((hit) => finite(hit.score) && hit.score >= floor(hit.fallback, web))
-    .sort((a, b) => b.score - a.score)
-    .filter((hit) => {
-      const key = keyOf(hit)
-      const used = count.get(key) ?? 0
-      if (used >= limit) return false
-      count.set(key, used + 1)
-      return true
-    })
+function ranked<T extends { score: number; fallback?: boolean }>(hits: T[], web = false): T[] {
+  return hits.filter((hit) => finite(hit.score) && hit.score >= floor(hit.fallback, web)).sort((a, b) => b.score - a.score)
 }
 
 export function allocate(kb: ScoredKb[], web: ScoredWeb[], slots: number = TUNING.SLOTS): { kb: ScoredKb[]; web: ScoredWeb[] } {
   const result: { kb: ScoredKb[]; web: ScoredWeb[] } = { kb: [], web: [] }
   const total = positiveCount(slots)
   if (!total) return result
-  const kbQueue = ranked(kb, TUNING.PER_PARENT, (entry) => entry.hit.parentId)
-  const webQueue = ranked(
-    web,
-    TUNING.PER_PAGE,
-    (entry) => (entry.hit.pageId.trim() ? `id:${entry.hit.pageId}` : `url:${urlKey(entry.hit.url) ?? entry.hit.url}`),
-    true
-  )
+  // The production knowledge input is already allocated by the owned reader.
+  // Raw RRF must not be compared with a semantic probability floor, reweighted,
+  // or trimmed to a second per-parent quota when adding web evidence.
+  if (kb.some((entry) => entry.selection === 'selected')) {
+    if (kb.some((entry) => entry.selection !== 'selected')) throw new Error('MIXED_EVIDENCE_SELECTION_STAGES')
+    result.kb = kb.filter((entry) => entry.selection === 'selected' && finite(entry.score)).slice(0, total)
+    result.web = ranked(web, true).slice(0, total - result.kb.length)
+    return result
+  }
+  const kbQueue = ranked(kb)
+  const webQueue = ranked(web, true)
   let kbIndex = 0,
     webIndex = 0
   if (kbQueue.length && webQueue.length) {

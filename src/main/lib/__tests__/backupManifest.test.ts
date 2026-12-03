@@ -30,3 +30,11 @@ it('requires exact archive membership and sizes', () => {
   expect(() => validateArchiveEntries(entries.slice(0, 1), manifest)).toThrow(/缺失/)
   expect(() => validateArchiveEntries([entries[0], { ...entries[1], size: 99 }], manifest)).toThrow(/损坏/)
 })
+it('retains format 1 for the new RAG schema and forbids profile bytes outside explicit membership', () => {
+  const current = { ...manifest, knowledgeVersion: 45 }
+  expect(parseBackupManifest(current, 45, 2, 3).format).toBe(1)
+  expect(parseBackupManifest(manifest, 45, 2, 3).knowledgeVersion).toBe(18)
+  expect(() => parseBackupManifest({ ...current, includeProfile: true }, 45, 2, 3)).toThrow()
+  expect(() => parseBackupManifest({ ...current, totalSize: 150, files: [...current.files, { path: 'profile/memory.db', size: 50, sha256: 'b'.repeat(64) }] }, 45, 2, 3)).toThrow()
+  expect(() => parseBackupManifest({ ...current, totalSize: 150, files: [...current.files, { path: 'profile/private.db', size: 50, sha256: 'b'.repeat(64) }] }, 45, 2, 3)).toThrow()
+})

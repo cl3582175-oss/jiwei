@@ -8,6 +8,12 @@ export function estimateTokens(text: string): number {
   const han = text.match(/\p{Script=Han}/gu)?.length ?? 0
   return han * 0.7 + (text.length - han) / 4
 }
+/** Selection heuristic above is not an admission count. A calibrated byte-BPE
+ * profile uses this conservative bound, including possible Unicode normalization.
+ * Callers must supply the matching calibration and protocol/image accounting. */
+export function textTokenUpperBound(text: string): number {
+  return Math.max(...[text, text.normalize('NFD'), text.normalize('NFKD')].map((value) => Buffer.byteLength(value, 'utf8')))
+}
 /** E5 比较后由后续版本裁定默认值；所有全文路径共用此处。 */
 export const FULL_SOURCE_MAX_TOKENS = 60_000
 export const FULL_SOURCE_CONTEXT_FRACTION = 0.4

@@ -4,6 +4,7 @@ import log from 'electron-log/main'
 import { backupsDir, getSqlite } from '../db'
 import type { BackupInfo } from '@shared/types'
 import { listSnapshots, automaticSnapshot } from './fullBackup'
+import { copyOnlineBackup } from './backupSnapshotWorker'
 
 const DAY = 86_400_000
 const PREFIX = 'jiwei-'
@@ -25,15 +26,19 @@ export async function listBackups(): Promise<BackupInfo[]> {
 
 /** 在线备份（不阻塞读写） */
 export async function backupNow(): Promise<BackupInfo> {
-  const name = `${PREFIX}${stamp()}.db`
-  const partial = join(backupsDir(), name + '.partial')
+  const name = `${PREFIX}${stamp()}.db`,
+    connection = getSqlite(),
+    directory = backupsDir(),
+    target = join(directory, name),
+    partial = target + '.partial'
   try {
-    await getSqlite().backup(partial)
-    await rename(partial, join(backupsDir(), name))
+    await copyOnlineBackup(connection, partial, 'knowledge')
+    if (getSqlite() !== connection || backupsDir() !== directory) throw new Error('BACKUP_SOURCE_CHANGED')
+    await rename(partial, target)
   } finally {
     await rm(partial, { force: true })
   }
-  const s = await stat(join(backupsDir(), name))
+  const s = await stat(target)
   log.info('[backup] created', name)
   return { name, size: s.size, createdAt: s.mtimeMs, kind: 'auto' }
 }

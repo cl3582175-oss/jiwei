@@ -84,7 +84,7 @@ export function DataNodeView({ node, uiKey, ctx }: { node: DataNode; uiKey: stri
           written[id] = result.id
         } else if (node.type === 'tasks') {
           const draft = node.drafts![Number(id)],
-            result = await api.actions.create(draft.title, draft.due ? new Date(`${draft.due}T00:00`).getTime() : null)
+            result = await api.actions.create(draft.title, draft.due ? new Date(`${draft.due}T00:00`).getTime() : null, null, ctx.messageId)
           written[id] = result.id
         }
         await store({ created: { ...written } })

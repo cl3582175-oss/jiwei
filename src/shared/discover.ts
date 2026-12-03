@@ -115,6 +115,11 @@ export interface LearningPath {
     resources: { id: string; title: string; url?: string; type: 'note' | 'source' | 'web' }[]
   }[]
   expiresAt: number
+  searchNotice?: string
+}
+export interface RemedyResult {
+  ids: string[]
+  searchNotice: string | null
 }
 export interface PodcastScript {
   date: string

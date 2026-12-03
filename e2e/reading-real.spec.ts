@@ -253,8 +253,10 @@ test.describe('v0.6.5 real English reading acceptance', () => {
     })
   }
 
-  test('real arXiv PDF: parallel translation on at least five pages', async () => {
-    const file = resolve('.superpowers/sdd/2026-10-10-mistakes-and-reading/evidence/real/attention-is-all-you-need.pdf')
+  const realPdf = process.env.JIWEI_REAL_PDF
+  const testPdf = realPdf ? test : test.skip
+  testPdf('real arXiv PDF: parallel translation on at least five pages', async () => {
+    const file = resolve(realPdf!)
     const result = await env.page.evaluate((file) => window.jiwei.sources.importPaths([file]), file)
     expect(result.imported).toHaveLength(1)
     const source = result.imported[0]

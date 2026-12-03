@@ -272,6 +272,7 @@ export const ProviderInputSchema = z.object({
             input: z.number().min(0).max(10_000),
             cachedInput: z.number().min(0).max(10_000).optional(),
             output: z.number().min(0).max(10_000),
+            embeddingTokenizer: z.number().min(0).max(10_000).optional(),
             offPeak: z.literal('deepseek').optional()
           })
           .optional()
@@ -331,7 +332,7 @@ export const AiSettingsSchema = z.object({
   chat: z.object({ providerId: Id.nullable(), model: z.string().max(200).nullable() }),
   effort: EffortSchema,
   embedding: z.object({
-    mode: z.enum(['local', 'cloud']),
+    mode: z.enum(['local', 'cloud', 'off']),
     providerId: Id.nullable(),
     model: z.string().max(200).nullable()
   }),
@@ -395,16 +396,22 @@ export const UserProfileSchema = z.object({
 })
 
 /** 「存入笔记」：把 AI 的回答（连同出处）写成笔记中的一行 */
-export const SaveAnswerSchema = z.object({
-  conversationId: Id.optional(),
-  /** 目标笔记；null 时新建一篇（以资料名命名） */
-  noteId: Id.nullable(),
-  sourceId: Id.nullable().optional(),
-  cue: z.string().max(500),
-  answer: z.string().min(1).max(20000),
-  anchor: AnchorSchema.optional(),
-  model: z.string().max(200).optional()
-})
+export const SaveAnswerSchema = z
+  .object({
+    conversationId: Id.optional(),
+    messageId: Id.optional(),
+    /** 目标笔记；null 时新建一篇（以资料名命名） */
+    noteId: Id.nullable(),
+    sourceId: Id.nullable().optional(),
+    cue: z.string().max(500),
+    answer: z.string().min(1).max(20000),
+    anchor: AnchorSchema.optional(),
+    model: z.string().max(200).optional()
+  })
+  .refine((value) => !!value.conversationId === !!value.messageId, {
+    message: 'Conversation and message identity must be supplied together',
+    path: ['messageId']
+  })
 export type SaveAnswer = z.infer<typeof SaveAnswerSchema>
 
 /* ——— 复盘 ——— */
@@ -421,6 +428,7 @@ export type ReflectionStart = z.infer<typeof ReflectionStartSchema>
 
 export const InsightConfidenceSchema = z.enum(['hypothesis', 'believed', 'verified'])
 export const HarvestCommitSchema = z.object({
+  harvestId: Id.optional(),
   insights: z
     .array(
       z.object({ statement: z.string().min(1).max(500), confidence: InsightConfidenceSchema, evidence: z.string().max(500).optional() })
@@ -568,3 +576,6 @@ export const AttachmentAddSchema = z
   })
   .refine((v) => (v.paths?.length ?? 0) + (v.files?.length ?? 0) <= 10, 'At most 10 attachments')
 export const AttachmentListSchema = z.object({ state: z.enum(['unarchived', 'archived', 'all']), query: z.string().max(500).optional() })
+
+export * from './knowledgeHealthSchemas'
+export * from './ragCore'

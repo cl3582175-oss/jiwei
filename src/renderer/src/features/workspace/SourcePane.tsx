@@ -1,3 +1,4 @@
+import { TextSegment } from './TextSegments'
 import { useReadinessMany } from '../library/useReadiness'
 import { ReadinessBanner } from '../library/ReadinessNotice'
 import { FORMATS } from '@shared/formats'
@@ -146,23 +147,11 @@ function SegmentList({ sourceId, segs }: { sourceId: string; segs: Segment[] }) 
   }, [highlight, segs, sourceId, t])
   return (
     <article ref={ref} className="source-text select-text" onMouseUp={onSelect} onKeyUp={onSelect}>
-      {segs.map((s: Segment) =>
-        s.kind === 'heading' ? (
-          <h3 key={s.id} {...segAttrs(s)}>
-            <ThreadMarks threads={threads} segId={s.id} />
-            {s.text.replace(/^#+\s*/, '')}
-          </h3>
-        ) : s.kind === 'code' ? (
-          <pre key={s.id} {...segAttrs(s)}>
-            {s.text.replace(/^`{3,}[^\n]*\n/, '').replace(/\n`{3,}$/, '')}
-          </pre>
-        ) : (
-          <p key={s.id} {...segAttrs(s)}>
-            <ThreadMarks threads={threads} segId={s.id} />
-            {s.text}
-          </p>
-        )
-      )}
+      {segs.map((s: Segment) => (
+        <TextSegment key={s.id} kind={s.kind} text={s.text} {...segAttrs(s)}>
+          {s.kind !== 'code' && <ThreadMarks threads={threads} segId={s.id} />}
+        </TextSegment>
+      ))}
     </article>
   )
 }
@@ -228,19 +217,25 @@ function IndexChip({ sourceId, conversationId = null }: { sourceId: string; conv
   const { data: s } = useQuery({
     queryKey: ['source', sourceId, 'index', conversationId],
     queryFn: () => api.sources.indexStatus(sourceId, conversationId),
-    refetchInterval: (q) => (q.state.data && q.state.data.semantic && q.state.data.embedded < q.state.data.indexable ? 4000 : false)
+    refetchInterval: (q) => (q.state.data?.serving === 'building' ? 4000 : false)
   })
-  if (!s || !s.segments) return null
-  const pct = s.indexable ? Math.floor((s.embedded / s.indexable) * 100) : 100
-  const label = !s.semantic ? t('workspace.index.off') : pct >= 98 ? t('workspace.index.ready') : t('workspace.index.building', { pct })
+  if (!s || (!s.segments && s.serving !== 'ready')) return null
+  const serving = s.serving === 'ready'
+  const label = serving
+    ? s.semantic
+      ? t('workspace.index.ready')
+      : t('workspace.index.off')
+    : s.serving === 'building'
+      ? t('workspace.index.building')
+      : t('workspace.index.unavailable')
   return (
     <Tip
-      label={s.semantic ? t('workspace.index.hint', { done: s.embedded, total: s.indexable }) : t('workspace.index.hintOff')}
+      label={serving ? (s.semantic ? t('workspace.index.hint') : t('workspace.index.hintOff')) : t('workspace.index.notReadyHint')}
       side="bottom"
     >
       <span className="no-drag" data-testid="source-index">
         {' · '}
-        <span className={cn(s.semantic && pct >= 98 ? 'text-accent' : 'text-subtle')}>{label}</span>
+        <span className={cn(serving ? 'text-accent' : 'text-subtle')}>{label}</span>
       </span>
     </Tip>
   )

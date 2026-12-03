@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
@@ -69,6 +70,29 @@ it('enables b11491 device and offload diagnostics for actual settings status', a
   expect(result.args.slice(result.args.indexOf('-lv'), result.args.indexOf('-lv') + 2)).toEqual(['-lv', '4'])
 })
 
+it('delivers startup bytes through the child pipe and closes it without adding the bytes to argv', async () => {
+  const value = 'synthetic startup value\n'
+  const options = {
+    service: 'embedding' as const,
+    healthTimeoutMs: 2000,
+    recover: false,
+    args: () => [
+      script,
+      '--fixture-trace',
+      join(fixture.root, 'trace'),
+      '--fixture-startup-sha256',
+      createHash('sha256').update(value).digest('hex')
+    ],
+    startupStdin: Buffer.from(value)
+  }
+  const instance = new LlamaServer(options, owner)
+  servers.push(instance)
+  const result = await instance.run(request)
+  expect(result.fixture).toBe(true)
+  expect(starts()).toHaveLength(1)
+  expect(JSON.stringify(result.args)).not.toContain(value.trim())
+})
+
 it('passes explicit auto fit arguments through the real spawn/HTTP path and preserves context', async () => {
   const instance = server()
   const result = await instance.run(request)
@@ -89,6 +113,90 @@ it('single-flights concurrent model starts and leases the runtime per process', 
   expect(a.pid).toBe(b.pid)
   expect(starts()).toHaveLength(1)
   expect(leased).toBe(1)
+})
+it('refuses a missing installed runtime without calling the installer from a protected source request', async () => {
+  Object.assign(owner, { current: async () => null })
+  owner.ensure = async () => {
+    throw new Error('UNEXPECTED_RUNTIME_INSTALL')
+  }
+  await expect(server().run(request, undefined, { runtimePolicy: 'installed-only' })).rejects.toThrow('LOCAL_RUNTIME_NOT_INSTALLED')
+  expect(existsSync(join(fixture.root, 'trace'))).toBe(false)
+  expect(leased).toBe(0)
+})
+it('runs an installed-only request through the real process without invoking runtime repair or download', async () => {
+  const runtime = await owner.ensure()
+  Object.assign(owner, { current: async () => runtime })
+  owner.ensure = async () => {
+    throw new Error('UNEXPECTED_RUNTIME_INSTALL')
+  }
+  const result = await server().run(request, undefined, { runtimePolicy: 'installed-only' })
+  expect(result.fixture).toBe(true)
+  expect(starts()).toHaveLength(1)
+  expect(leased).toBe(1)
+})
+it('does not start a cold process under a warm-only installed-runtime request', async () => {
+  const instance = server()
+  await expect(instance.run(request, undefined, { runtimePolicy: 'installed-only', requireRunning: true })).rejects.toThrow(
+    'LOCAL_RUNTIME_NOT_RUNNING'
+  )
+  expect(existsSync(join(fixture.root, 'trace'))).toBe(false)
+  expect(leased).toBe(0)
+})
+it('does not silently recover an installed-only source request onto a different compute profile', async () => {
+  const runtime = await owner.ensure()
+  Object.assign(owner, { current: async () => runtime })
+  const instance = server('launch')
+  await expect(instance.run(request, undefined, { runtimePolicy: 'installed-only' })).rejects.toThrow()
+  expect(starts()).toHaveLength(1)
+  expect(leased).toBe(0)
+})
+it('rechecks source authority after installed-runtime selection before creating a model process', async () => {
+  const runtime = await owner.ensure()
+  let allowed = true
+  Object.assign(owner, {
+    current: async () => {
+      allowed = false
+      return runtime
+    }
+  })
+  await expect(
+    server().run(request, undefined, {
+      runtimePolicy: 'installed-only',
+      assertCurrent() {
+        if (!allowed) throw new Error('SOURCE_UNAUTHORIZED')
+      }
+    })
+  ).rejects.toThrow('SOURCE_UNAUTHORIZED')
+  expect(existsSync(join(fixture.root, 'trace'))).toBe(false)
+  expect(leased).toBe(0)
+})
+it('rechecks source authority after async model attestation and before the actual spawn', async () => {
+  const runtime = await owner.ensure()
+  let allowed = true
+  Object.assign(owner, { current: async () => runtime })
+  const instance = new LlamaServer(
+    {
+      service: 'embedding',
+      args: () => [script, '--fixture-trace', join(fixture.root, 'trace')],
+      healthTimeoutMs: 500,
+      beforeSpawn: async () => {
+        await Promise.resolve()
+        allowed = false
+      }
+    },
+    owner
+  )
+  servers.push(instance)
+  await expect(
+    instance.run(request, undefined, {
+      runtimePolicy: 'installed-only',
+      assertCurrent() {
+        if (!allowed) throw new Error('SOURCE_UNAUTHORIZED')
+      }
+    })
+  ).rejects.toThrow('SOURCE_UNAUTHORIZED')
+  expect(existsSync(join(fixture.root, 'trace'))).toBe(false)
+  expect(leased).toBe(0)
 })
 it('GPU initialization failure retries once on CPU and persists the recovery reason', async () => {
   const instance = server('launch')
@@ -339,4 +447,38 @@ it('a completed background upgrade during initial model loading does not turn in
   installed!({ binary: process.execPath, directory: join(fixture.root, 'replacement'), variant: 'metal', legacy: false })
   expect(await outcome).toBeNull()
   expect(gpuFailure('metal', 'embedding')).toBeNull()
+})
+
+it('cancels an asynchronous artifact attestation before spawning or leasing a process', async () => {
+  let attest!: () => void
+  let entered!: () => void
+  const entering = new Promise<void>((resolve) => {
+    entered = resolve
+  })
+  const attesting = new Promise<void>((resolve) => {
+    attest = resolve
+  })
+  const instance = new LlamaServer(
+    {
+      service: 'embedding',
+      args: () => [script],
+      healthTimeoutMs: 500,
+      recover: false,
+      beforeSpawn: async () => {
+        entered()
+        await attesting
+      }
+    },
+    owner
+  )
+  servers.push(instance)
+  const starting = instance.start()
+  const rejected = expect(starting).rejects.toThrow('本地模型服务已停止')
+  await entering
+  const stopping = instance.stop()
+  attest()
+  await rejected
+  await stopping
+  expect(leased).toBe(0)
+  expect(instance.isRunning()).toBe(false)
 })

@@ -1,13 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { getLoadablePath } from 'sqlite-vec'
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync, readdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { openKnowledgeConnection } from '../../db/knowledgeConnection'
+import { registerPayloadFunctions } from '../../db/derivedPayloads'
 import { hashText } from '../../lib/derive'
 import { EmbeddingDimensionError } from '../../lib/embeddingDimension'
 
 const f = vi.hoisted(() => ({
+  dir: '',
   db: null as ReturnType<typeof drizzle> | null,
   sql: null as Database.Database | null,
   calls: 0,
@@ -15,8 +19,9 @@ const f = vi.hoisted(() => ({
   inputs: [] as string[],
   status: {} as Record<string, unknown>
 }))
-vi.mock('../../db', () => ({ getDb: () => f.db, getSqlite: () => f.sql }))
+vi.mock('../../db', () => ({ onDatabaseClosing: () => () => {}, getDb: () => f.db, getSqlite: () => f.sql }))
 vi.mock('../../events', () => ({ emit: () => {} }))
+vi.mock('electron', () => ({ app: { getPath: () => f.dir } }))
 vi.mock('electron-log/main', () => ({ default: { info: () => {} } }))
 vi.mock('../settings', () => ({ getSettings: () => ({ ai: { embedding: { mode: 'local' } } }) }))
 vi.mock('../jobs', () => ({ enqueue: () => {}, registerJobKind: () => {} }))
@@ -45,7 +50,13 @@ function source() {
   f.sql!.exec("INSERT INTO sources(id,title,kind,accessed_at,created_at,updated_at) VALUES('s','合成资料','pdf',1,1,1)")
 }
 beforeEach(() => {
-  f.sql = new Database(':memory:')
+  f.dir = mkdtempSync(join(tmpdir(), 'jiwei-segment-aliases-'))
+  f.sql = openKnowledgeConnection(join(f.dir, 'jiwei.db'))
+  registerPayloadFunctions(f.sql)
+  writeFileSync(
+    join(f.dir, 'jiwei-config.json'),
+    JSON.stringify({ dataDir: f.dir, vaults: [{ id: 'fixture-vault', name: 'Fixture', path: f.dir }] })
+  )
   f.sql.loadExtension(getLoadablePath())
   f.db = drizzle(f.sql)
   f.calls = 0
@@ -53,7 +64,10 @@ beforeEach(() => {
   f.inputs = []
   f.status = {}
 })
-afterEach(() => f.sql?.close())
+afterEach(() => {
+  f.sql?.close()
+  rmSync(f.dir, { recursive: true, force: true })
+})
 
 describe('旧库升级与永久片段身份', () => {
   it('路径进入向量文字和哈希，旧空路径的索引哈希保持不变', async () => {
@@ -93,14 +107,17 @@ describe('旧库升级与永久片段身份', () => {
   })
   it('迁移保留旧段、识别缓存和FTS，并支持同页多需求及章节搜索', () => {
     const files = sqlFiles(),
-      isNew = (p: string) => /knowledge_retrieval|segments_fts_heading/.test(p)
-    apply(files.filter((p) => !isNew(p)))
+      upgradeAt = files.findIndex((p) => /knowledge_retrieval/.test(p))
+    expect(upgradeAt).toBeGreaterThan(0)
+    // Build an actual old schema, then run every later migration in order.
+    // Future triggers must not be installed before the columns they observe.
+    apply(files.slice(0, upgradeAt))
     source()
     f.sql!.prepare(
       'INSERT INTO source_segments(id,source_id,ordinal,kind,locator,text,hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)'
     ).run('old', 's', 0, 'page', '{"value":"page=1"}', '旧库稀有正文', hashText('page', '旧库稀有正文'), 1, 1)
     f.sql!.exec("INSERT INTO source_pages(source_id,page,need,status,text,updated_at) VALUES('s',1,'table','done','缓存稀有文字',1)")
-    apply(files.filter(isNew))
+    apply(files.slice(upgradeAt))
     expect(f.sql!.prepare('SELECT text,heading FROM source_segments WHERE id=?').get('old')).toEqual({ text: '旧库稀有正文', heading: '' })
     expect(f.sql!.prepare('SELECT parse_version FROM sources WHERE id=?').get('s')).toEqual({ parse_version: 0 })
     expect(f.sql!.prepare('SELECT segment_id FROM segments_fts WHERE segments_fts MATCH ?').all('"稀有正文"')).toEqual([
@@ -217,4 +234,135 @@ it('owning conversation resolves attachment aliases; defaults and unrelated conv
   expect(segments.getSegment(old)).toBeNull()
   expect(segments.getSegment(old, 'other')).toBeNull()
   expect(segments.getSegment(old, 'owner')?.text).toBe('Synthetic private attachment')
+})
+
+it('keeps aliases for a large old HTML table split into rows and remaps a quoted annotation to its row', () => {
+  apply(sqlFiles())
+  source()
+  const rows = Array.from({ length: 24 }, (_, i) => [`参数${i}`, String.fromCharCode(0x4e00 + i).repeat(8) + `独特数据${i}`])
+  const html =
+    '<table><tr><th>字段</th><th>数据</th></tr>' + rows.map((r) => '<tr><td>' + r.join('</td><td>') + '</td></tr>').join('') + '</table>'
+  segments.replaceSegments('s', [{ kind: 'table', locator: { value: 'page=1' }, text: html }])
+  const old = segments.listSegments('s')[0]
+  f.sql!.prepare('INSERT INTO annotations(id,target_type,target_id,selector,motivation,created_at,updated_at) VALUES(?,?,?,?,?,?,?)').run(
+    'long-row',
+    'source',
+    's',
+    JSON.stringify({ ownerId: old.id, quote: rows[23][1] }),
+    'highlighting',
+    1,
+    1
+  )
+  segments.replaceSegments(
+    's',
+    rows.map((r, i) => ({
+      kind: 'table',
+
+      locator: { value: 'page=1', dataStart: i, tableHeaderRows: [0] },
+      text: '| 字段 | 数据 |\n| --- | --- |\n| ' + r.join(' | ') + ' |'
+    }))
+  )
+  expect(segments.resolveSegmentId(old.id)).toBeTruthy()
+  const annotation = JSON.parse(
+    (f.sql!.prepare("SELECT selector FROM annotations WHERE id='long-row'").get() as { selector: string }).selector
+  )
+  expect(segments.getSegment(annotation.ownerId)?.text).toContain(rows[23][1])
+  expect(segments.getSegment(old.id)?.sourceId).toBe('s')
+})
+
+it('matches an exact low-diversity data row inside an old table without using repeated header text', () => {
+  apply(sqlFiles())
+  source()
+  const values = Array.from({ length: 12 }, (_, i) => String.fromCharCode(0x4e00 + i).repeat(55) + `唯一参数${i}`)
+  const old =
+    '<table><tr><th>字段</th><th>值</th></tr>' + values.map((v, i) => `<tr><td>参数${i}</td><td>${v}</td></tr>`).join('') + '</table>'
+  segments.replaceSegments('s', [{ kind: 'table', locator: {}, text: old }])
+  const id = segments.listSegments('s')[0].id
+  segments.replaceSegments(
+    's',
+    values.map((v, i) => ({
+      kind: 'table',
+
+      locator: { tableHeaderRows: [0], dataStart: i },
+      text: `| 字段 | 值 |\n| --- | --- |\n| 参数${i} | ${v} |`
+    }))
+  )
+  expect(segments.resolveSegmentId(id)).toBeTruthy()
+})
+
+it('leaves legacy non-structural replacement matching unchanged', () => {
+  apply(sqlFiles())
+  source()
+  const values = Array.from({ length: 24 }, (_, i) => String.fromCharCode(0x4e00 + i).repeat(8) + `独特数据${i}`)
+  const html =
+    '<table><tr><th>字段</th><th>数据</th></tr>' + values.map((v, i) => `<tr><td>参数${i}</td><td>${v}</td></tr>`).join('') + '</table>'
+  segments.replaceSegments('s', [{ kind: 'table', locator: {}, text: html }])
+  const old = segments.listSegments('s')[0].id
+  segments.replaceSegments(
+    's',
+    values.map((v, i) => ({ kind: 'table', locator: {}, text: `| 字段 | 数据 |\n| --- | --- |\n| 参数${i} | ${v} |` }))
+  )
+  expect(segments.resolveSegmentId(old)).toBeNull()
+})
+
+it('resolves a split wide table through an exact data cell, excluding repeated headers', () => {
+  apply(sqlFiles())
+  source()
+  const original = Array.from({ length: 600 }, (_, i) => String.fromCharCode(0x4e00 + i)).join('')
+  const cell = original.slice(300, 324)
+  segments.replaceSegments('s', [{ kind: 'table', locator: {}, text: '重复字段；重复字段；\n' + original }])
+  const old = segments.listSegments('s')[0].id
+  segments.replaceSegments('s', [
+    {
+      kind: 'table',
+
+      locator: { dataStart: 0 },
+      text: '| 重复字段 | 重复字段 |\n| --- | --- |\n| 无关内容'.repeat(3) + ' | 别处的数值 |'
+    },
+    {
+      kind: 'table',
+
+      locator: { dataStart: 1 },
+      text: `| 重复字段 | 重复字段 |\n| --- | --- |\n| ${cell} | 另一个字段有独立文字说明，与旧分段没有相同的内容，这部分属于同一物理行的其他单元格。 |`
+    }
+  ])
+  expect(segments.getSegment(old)?.locator.dataStart).toBe(1)
+})
+
+it('resolves a merged single-character OCR line only on its original page', () => {
+  apply(sqlFiles())
+  source()
+  segments.replaceSegments('s', [{ kind: 'ocr:scan', locator: { value: 'page=4' }, text: '甲' }])
+  const old = segments.listSegments('s')[0].id
+  segments.replaceSegments('s', [
+    { kind: 'ocr:scan', locator: { value: 'page=1' }, text: '前页正文。\n\n甲' },
+    { kind: 'ocr:scan', locator: { value: 'page=3', pageEnd: 5 }, text: '合并后的条款正文。\n\n甲\n\n后续内容。' }
+  ])
+  expect(segments.getSegment(old)?.locator.value).toBe('page=3')
+})
+
+it('keeps a single OCR character bound to its page when another page still contains the old standalone text', () => {
+  apply(sqlFiles())
+  source()
+  segments.replaceSegments('s', [{ kind: 'ocr:scan', locator: { value: 'page=4' }, text: '甲' }])
+  const old = segments.listSegments('s')[0].id
+  segments.replaceSegments('s', [
+    { kind: 'ocr:scan', locator: { value: 'page=1' }, text: '甲' },
+    { kind: 'ocr:scan', locator: { value: 'page=4' }, text: '条款正文。\n\n甲\n\n后续内容。' }
+  ])
+  expect(segments.getSegment(old)?.locator.value).toBe('page=4')
+})
+
+it('leaves an ambiguous OCR character unresolved and ignores substring or non-OCR page matches', () => {
+  apply(sqlFiles())
+  source()
+  segments.replaceSegments('s', [{ kind: 'ocr:scan', locator: { value: 'page=4' }, text: '甲' }])
+  const old = segments.listSegments('s')[0].id
+  segments.replaceSegments('s', [
+    { kind: 'ocr:scan', locator: { value: 'page=4' }, text: '条款甲的正文。' },
+    { kind: 'page', locator: { value: 'page=4' }, text: '其他文字层。\n甲' },
+    { kind: 'ocr:scan', locator: { value: 'page=4' }, text: '第一处\n甲' },
+    { kind: 'ocr:scan', locator: { value: 'page=4' }, text: '第二处\n甲' }
+  ])
+  expect(segments.resolveSegmentId(old)).toBeNull()
 })

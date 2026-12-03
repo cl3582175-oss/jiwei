@@ -8,7 +8,7 @@ import { basename, extname } from 'path'
 import { stat } from 'fs/promises'
 import { BrowserWindow, dialog, shell } from 'electron'
 import { and, desc, eq, inArray, isNull, like, or, type SQL } from 'drizzle-orm'
-import { getDb, getSqlite } from '../db'
+import { getDb, getSqlite, onDatabaseClosing } from '../db'
 import { emit } from '../events'
 import {
   assets,
@@ -33,8 +33,10 @@ import { cancelJob } from './jobs'
 import { canSegment, enqueueFetch, enqueueSegment } from './jobKinds'
 import { applySubtitleFile, canAutoTranscribe, enqueueTranscribe, findSidecarSubtitles, isMedia } from './asr'
 import { deleteSegments, listSegments } from './segments'
+import { enqueueIngestBuilds } from './ai/ingestIndex'
 import type { ImportResult, Source, SourceKind, SourceQuery, SourceUpdate } from '@shared/types'
 import { tr } from '../lib/messages'
+import { captureSourceEvidenceUpdate } from './sourceEvidence'
 
 export const EXT_KIND: Record<string, SourceKind> = Object.fromEntries(Object.entries(FORMATS).map(([ext, info]) => [ext, info.kind]))
 
@@ -107,72 +109,156 @@ export function listSources(q: SourceQuery): Source[] {
 
 export const getSource = (id: string): Source | null => query([eq(sources.id, id)])[0] ?? null
 
+// The source transaction owns this synchronous event. An empty job ID records
+// that no queue task was involved.
+export function recordFileImport(connection: ReturnType<typeof getSqlite>, sourceId: string, startedAt: number): void {
+  const observedAt = Date.now()
+  connection
+    .prepare(
+      `INSERT INTO processing_stage_events(id,root_type,root_id,job_id,attempt,stage,status,started_at,ended_at,created_at)
+       VALUES(?,'source',?,'',0,'import','ready',?,?,?)`
+    )
+    .run(newId(), sourceId, startedAt, observedAt >= startedAt ? observedAt : null, observedAt)
+}
+
 /** 导入文件：内容相同的文件只存一份；已在资料库（未删除）中的相同文件跳过 */
 export async function importPaths(
   paths: string[],
   categoryId?: string | null,
-  init?: { aiExcluded?: boolean; onCreated?: (sourceId: string, assetId: string) => void }
+  init?: { aiExcluded?: boolean; onCreated?: (sourceId: string, assetId: string) => void; reuseExisting?: boolean }
 ): Promise<ImportResult> {
   const out: ImportResult = { imported: [], duplicates: 0 }
   const db = getDb()
-  for (const p of paths) {
-    if (!(await stat(p)).isFile()) continue
-    const { row } = await importFile(p)
-    const dup = db
-      .select({ id: sources.id })
-      .from(sources)
-      .where(
-        and(
-          eq(sources.assetId, row.id),
-          isNull(sources.deletedAt),
-          eq(sources.space, 'library'),
-          init?.aiExcluded ? eq(sources.aiExcluded, true) : undefined
+  const connection = getSqlite()
+  const pendingSegments: string[] = []
+  let closed = false,
+    pendingNativeIngest = false
+  const sameOwner = (): boolean => {
+    try {
+      return getDb() === db && getSqlite() === connection && connection.open
+    } catch {
+      return false
+    }
+  }
+  const assertOwner = (): void => {
+    if (closed || !sameOwner()) throw new Error('SOURCE_IMPORT_OWNER_CHANGED')
+  }
+  const flushSegments = (): void => {
+    while (pendingSegments.length) {
+      if (!sameOwner()) throw new Error('SOURCE_IMPORT_OWNER_CHANGED')
+      enqueueSegment(pendingSegments[0])
+      pendingSegments.shift()
+    }
+    if (pendingNativeIngest) {
+      if (!sameOwner()) throw new Error('SOURCE_IMPORT_OWNER_CHANGED')
+      // Subtitle/media originals have a dedicated producer rather than legacy
+      // text segments. Capture its intent in this owner after the full batch.
+      enqueueIngestBuilds()
+      pendingNativeIngest = false
+    }
+  }
+  // Closing notifies while this actual connection is still current/open. Persist
+  // committed-file intents there; never carry IDs into the replacement vault.
+  const stopClosing = onDatabaseClosing((closing) => {
+    if (closing !== connection) return
+    closed = true
+    flushSegments()
+  })
+  try {
+    for (const p of paths) {
+      assertOwner()
+      const startedAt = Date.now()
+      const info = await stat(p)
+      assertOwner()
+      if (!info.isFile()) continue
+      const { row } = await importFile(p)
+      assertOwner()
+      const dup = db
+        .select({ id: sources.id })
+        .from(sources)
+        .where(
+          and(
+            eq(sources.assetId, row.id),
+            isNull(sources.deletedAt),
+            eq(sources.space, 'library'),
+            init?.aiExcluded ? eq(sources.aiExcluded, true) : undefined
+          )
         )
-      )
-      .get()
-    if (dup) {
-      out.duplicates++
-      continue
+        .get()
+      if (dup && init?.reuseExisting !== false) {
+        out.duplicates++
+        continue
+      }
+      const id = newId()
+      const now = Date.now()
+      const name = basename(p)
+      db.transaction(() => {
+        db.insert(sources)
+          .values({
+            id,
+            title: name.replace(/\.[^.]+$/, ''),
+            kind: EXT_KIND[extname(name).slice(1).toLowerCase()] ?? 'other',
+            assetId: row.id,
+            originalName: name,
+            accessedAt: now,
+            categoryId: categoryId ?? null,
+            aiExcluded: init?.aiExcluded ?? false,
+            createdAt: now,
+            updatedAt: now,
+            updatedBy: deviceId()
+          })
+          .run()
+        recordFileImport(connection, id, startedAt)
+        init?.onCreated?.(id, row.id)
+      })
+      recordActivity('source_add')
+      out.imported.push(getSource(id)!)
+      if (!canSegment(row.ext)) pendingNativeIngest = true
+      if (canSegment(row.ext)) pendingSegments.push(id)
+      else if (isMedia(row.ext) && !init?.aiExcluded) {
+        // 视频 / 音频：同名字幕优先；否则转写引擎已安装时自动转写
+        const sub = findSidecarSubtitles(p)
+        if (sub) {
+          try {
+            applySubtitleFile(id, sub)
+          } catch (e) {
+            log.warn('[sources] subtitles', e)
+          }
+        } else if (mossStatus().state === 'ready') enqueueMoss(id)
+        else if (canAutoTranscribe()) enqueueTranscribe(id)
+      }
+      emit('sources:changed', { id })
     }
-    const id = newId()
-    const now = Date.now()
-    const name = basename(p)
-    db.transaction(() => {
-      db.insert(sources)
-        .values({
-          id,
-          title: name.replace(/\.[^.]+$/, ''),
-          kind: EXT_KIND[extname(name).slice(1).toLowerCase()] ?? 'other',
-          assetId: row.id,
-          originalName: name,
-          accessedAt: now,
-          categoryId: categoryId ?? null,
-          aiExcluded: init?.aiExcluded ?? false,
-          createdAt: now,
-          updatedAt: now,
-          updatedBy: deviceId()
-        })
-        .run()
-      init?.onCreated?.(id, row.id)
-    })
-    recordActivity('source_add')
-    out.imported.push(getSource(id)!)
-    if (canSegment(row.ext)) enqueueSegment(id)
-    else if (isMedia(row.ext) && !init?.aiExcluded) {
-      // 视频 / 音频：同名字幕优先；否则转写引擎已安装时自动转写
-      const sub = findSidecarSubtitles(p)
-      if (sub) {
-        try {
-          applySubtitleFile(id, sub)
-        } catch (e) {
-          log.warn('[sources] subtitles', e)
-        }
-      } else if (mossStatus().state === 'ready') enqueueMoss(id)
-      else if (canAutoTranscribe()) enqueueTranscribe(id)
+  } finally {
+    try {
+      flushSegments()
+    } finally {
+      stopClosing()
     }
-    emit('sources:changed', { id })
   }
   return out
+}
+
+/** A committed inbox checkpoint may outlive the import's final queue flush.
+ * Restore only a missing processing intent through the ordinary producers;
+ * completed/running jobs remain owned by their existing scheduler path. */
+export function resumeImportedSource(id: string): void {
+  const { s, a } = row(id)
+  if (s.deletedAt) throw new Error('SOURCE_IMPORT_UNAVAILABLE')
+  const kind = s.url && !a ? 'source.fetch' : a && canSegment(a.ext) ? 'source.segment' : null
+  if (kind) {
+    const dedupeKey = `${kind === 'source.fetch' ? 'fetch' : 'segment'}:${id}`,
+      intent = getDb()
+        .select({ id: jobs.id })
+        .from(jobs)
+        .where(and(eq(jobs.kind, kind), eq(jobs.dedupeKey, dedupeKey)))
+        .get()
+    if (!intent) {
+      if (kind === 'source.fetch') enqueueFetch(id)
+      else enqueueSegment(id)
+    }
+  } else if (a) enqueueIngestBuilds()
+  else throw new Error('SOURCE_IMPORT_UNAVAILABLE')
 }
 
 export async function importDialog(win: BrowserWindow | null, categoryId?: string | null): Promise<ImportResult> {
@@ -207,7 +293,12 @@ export async function saveWebPage(
       set.updatedAt = now
       set.updatedBy = deviceId()
     }
-    db.update(sources).set(set).where(eq(sources.id, existing.id)).run()
+    const lineage = captureSourceEvidenceUpdate(existing.id)
+    db.transaction(() => {
+      lineage.assertCurrent()
+      db.update(sources).set(set).where(eq(sources.id, existing.id)).run()
+      lineage.sealAfterChange()
+    })
     if (existing.assetId !== ref.id) enqueueSegment(existing.id)
     emit('sources:changed', { id: existing.id })
     return getSource(existing.id)!
@@ -233,7 +324,12 @@ export async function saveWebPage(
   return getSource(id)!
 }
 
-export function addUrl(url: string, title?: string, categoryId?: string | null, opts: { projectId?: string } = {}): Source {
+export function addUrl(
+  url: string,
+  title?: string,
+  categoryId?: string | null,
+  opts: { projectId?: string; onCreated?: (sourceId: string) => void; afterCommit?: (effect: () => void) => void } = {}
+): Source {
   const parsed = new URL(url)
   if (!/^https?:$/.test(parsed.protocol)) throw new Error(tr('只支持 http(s) 网址', 'Only http(s) links are supported'))
   const id = newId()
@@ -264,17 +360,31 @@ export function addUrl(url: string, title?: string, categoryId?: string | null, 
       .run()
     if (opts.projectId)
       tx.insert(projectSources).values({ projectId: opts.projectId, itemType: 'source', itemId: id, origin: 'url', createdAt: now }).run()
+    opts.onCreated?.(id)
   })
   recordActivity('source_add')
-  enqueueFetch(id)
-  emit('sources:changed', { id })
+  enqueueFetch(id, opts.afterCommit)
+  const notify = () => emit('sources:changed', { id })
+  if (opts.afterCommit) opts.afterCommit(notify)
+  else notify()
   return getSource(id)!
 }
 
 /** 下载的二进制资料走与本地文件相同的资产去重、分段和索引路径。 */
-export async function importContent(name: string, mime: string, bytes: Uint8Array, init: { title: string; url?: string }): Promise<Source> {
-  const asset = await importBytes(name, mime, bytes),
-    db = getDb()
+export async function importContent(
+  name: string,
+  mime: string,
+  bytes: Uint8Array,
+  init: { title: string; url?: string; onCreated?: (sourceId: string) => void }
+): Promise<Source> {
+  const db = getDb(),
+    connection = getSqlite(),
+    assertOwner = (): void => {
+      if (getDb() !== db || getSqlite() !== connection || !connection.open) throw new Error('SOURCE_IMPORT_OWNER_CHANGED')
+    }
+  const startedAt = Date.now()
+  const asset = await importBytes(name, mime, bytes)
+  assertOwner()
   const existing = db
     .select()
     .from(sources)
@@ -284,22 +394,28 @@ export async function importContent(name: string, mime: string, bytes: Uint8Arra
   const id = newId(),
     now = Date.now()
   const ext = extname(name).slice(1).toLowerCase()
-  db.insert(sources)
-    .values({
-      id,
-      title: init.title.slice(0, 500),
-      url: init.url ?? null,
-      kind: EXT_KIND[ext] ?? 'other',
-      originalName: name,
-      assetId: asset.id,
-      accessedAt: now,
-      createdAt: now,
-      updatedAt: now,
-      updatedBy: deviceId()
-    })
-    .run()
+  db.transaction(() => {
+    assertOwner()
+    db.insert(sources)
+      .values({
+        id,
+        title: init.title.slice(0, 500),
+        url: init.url ?? null,
+        kind: EXT_KIND[ext] ?? 'other',
+        originalName: name,
+        assetId: asset.id,
+        accessedAt: now,
+        createdAt: now,
+        updatedAt: now,
+        updatedBy: deviceId()
+      })
+      .run()
+    recordFileImport(connection, id, startedAt)
+    init.onCreated?.(id)
+  })
   recordActivity('source_add')
   if (canSegment(ext)) enqueueSegment(id)
+  else enqueueIngestBuilds()
   emit('sources:changed', { id })
   return getSource(id)!
 }
@@ -307,13 +423,18 @@ export async function importContent(name: string, mime: string, bytes: Uint8Arra
 export function updateSource(id: string, patch: SourceUpdate): void {
   if (patch.aiExcluded === false && getSource(id)?.space === 'attachment')
     throw new Error('Archive this attachment before sharing it with AI')
-  if (patch.aiExcluded !== undefined)
-    getDb().update(recordings).set({ localOnly: patch.aiExcluded }).where(eq(recordings.sourceId, id)).run()
-  getDb()
-    .update(sources)
-    .set({ ...patch, updatedAt: Date.now(), updatedBy: deviceId() })
-    .where(eq(sources.id, id))
-    .run()
+  const lineage = captureSourceEvidenceUpdate(id)
+  getDb().transaction(() => {
+    lineage.assertCurrent()
+    if (patch.aiExcluded !== undefined)
+      getDb().update(recordings).set({ localOnly: patch.aiExcluded }).where(eq(recordings.sourceId, id)).run()
+    getDb()
+      .update(sources)
+      .set({ ...patch, updatedAt: Date.now(), updatedBy: deviceId() })
+      .where(eq(sources.id, id))
+      .run()
+    lineage.sealAfterChange()
+  })
   emit('sources:changed', { id })
 }
 

@@ -2,13 +2,20 @@ import { app } from 'electron'
 import { execFile } from 'child_process'
 import { randomUUID } from 'crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs'
-import { join } from 'path'
+import { isAbsolute, join } from 'path'
 import { promisify } from 'util'
 import { z } from 'zod'
 import type { ComputeMode, ComputeService, ComputeServiceStatus, GpuDevice, RuntimeVariant } from '@shared/localCompute'
 
 export const LLAMA_BUILD = 'b11491'
 export const modelsDir = (): string => join(app.getPath('appData'), 'jiwei-models')
+
+const RerankerSelectionSchema = z.strictObject({
+  modelPath: z.string().max(4096).refine(isAbsolute),
+  calibrationPath: z.string().max(4096).refine(isAbsolute),
+  approvedCalibrationHash: z.string().regex(/^[a-f0-9]{64}$/)
+})
+export type RerankerSelection = z.infer<typeof RerankerSelectionSchema>
 
 const PolicySchema = z.object({
   version: z.literal(1),
@@ -32,6 +39,7 @@ const PolicySchema = z.object({
     })
   ),
   activeVariant: z.enum(['metal', 'cpu', 'vulkan', 'cuda12', 'cuda13']).optional(),
+  reranker: RerankerSelectionSchema.optional().catch(undefined),
   stateError: z.string().optional()
 })
 export type AccelState = z.infer<typeof PolicySchema>

@@ -1,5 +1,5 @@
 import { defineConfig } from '@playwright/test'
-import base from './playwright.config'
+import base from './playwright.base'
 
 // 全量受控回归不得继承真实服务配置，真实/模型下载套件也不进入测试收集。
 for (const name of [

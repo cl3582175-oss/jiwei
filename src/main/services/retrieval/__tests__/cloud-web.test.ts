@@ -13,7 +13,7 @@ const state = vi.hoisted(() => ({
   blocked: [] as string[],
   pageGuard: vi.fn()
 }))
-vi.mock('../../../db', () => ({ getDb: () => state.db }))
+vi.mock('../../../db', () => ({ getDb: () => state.db, getSqlite: () => state.sqlite }))
 vi.mock('electron', () => ({ app: { isPackaged: true } }))
 vi.mock('../../settings', () => ({ getSettings: () => ({ browser: { aiBlockedSites: state.blocked } }) }))
 vi.mock('../reader', () => ({ assertPageReadable: state.pageGuard }))

@@ -1,7 +1,9 @@
 import { z } from 'zod'
-import { goalProgress, listGoals } from '../progress'
-import { phases, milestones } from '../plan/phases'
-import { ReadPage, readableReferenceIds } from './readData'
+import { listGoals } from '../progress'
+import { ReadPage } from './readData'
+import { createPlanInputScope } from '../plan/inputs'
+import type { EvidenceDependencyGraph } from '@shared/ragCore'
+import { capturePhaseEvidence } from '../plan/phaseEvidence'
 
 const Details = z
   .object({
@@ -31,7 +33,8 @@ function boundedPage<T>(
   offset: number,
   limit: number,
   next: (offset: number) => unknown,
-  project: (row: T) => unknown = (row) => row
+  project: (row: T) => unknown = (row) => row,
+  omittedInputs: () => boolean = () => false
 ) {
   let count = Math.min(limit, Math.max(0, rows.length - offset))
   const projected = rows.slice(offset, offset + count).map(project)
@@ -44,19 +47,20 @@ function boundedPage<T>(
       hasMore,
       nextOffset: hasMore ? offset + count : null,
       next: hasMore ? next(offset + count) : null,
-      ...context
+      ...context,
+      omittedInputs: omittedInputs()
     }
     if (JSON.stringify(result).length <= MAX_JSON) return result
     if (count <= 1) throw new Error('Goal metadata record exceeds the supported output size')
     count--
   }
 }
-function phaseRows(goalId: string) {
-  return phases(goalId)
+function phaseRows(goalId: string, facts: NonNullable<ReturnType<ReturnType<typeof createPlanInputScope>['goalFacts']>>) {
+  return facts.phases
     .sort((a, b) => a.position - b.position || a.startAt - b.startAt || a.id.localeCompare(b.id))
     .map((p) => {
-      const noteIds = readableReferenceIds('note', p.noteIds),
-        sourceIds = readableReferenceIds('source', p.sourceIds)
+      const noteIds = p.noteIds,
+        sourceIds = p.sourceIds
       return {
         ...p,
         noteIds: [] as string[],
@@ -68,57 +72,105 @@ function phaseRows(goalId: string) {
       }
     })
 }
-function milestoneRows(goalId: string) {
-  return milestones(goalId).sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
-}
-export function readGoalMetadata(input: z.infer<typeof GoalListInput>) {
-  const goals = listGoals().filter((g) => g.status === 'active'),
-    limit = input.limit ?? 50
+type ReadScope = { onEvidence?(input: { graph: EvidenceDependencyGraph; assertCurrent(): void }): void }
+export function readGoalMetadata(input: z.infer<typeof GoalListInput>, privacy: ReadScope = {}) {
+  const scope = createPlanInputScope(),
+    now = Date.now(),
+    goals = listGoals().filter((g) => g.status === 'active' && scope.goal(g.id)),
+    limit = input.limit ?? 50,
+    finish = <T>(value: T) => {
+      const captured = scope.finish(value)
+      privacy.onEvidence?.(captured)
+      return { ...value, omittedInputs: captured.omittedInputs }
+    }
   if (input.details) {
     const d = input.details,
       goal = goals.find((g) => g.id === d.goalId)
-    if (!goal) throw new Error('Active goal not found')
+    if (!goal) throw new Error('Active goal input unavailable')
+    if (d.kind === 'goalNoteIds' || d.kind === 'noteIds' || d.kind === 'sourceIds') {
+      let ids: string[]
+      if (d.kind === 'goalNoteIds') {
+        scope.watch('goal-references:' + goal.id, () => listGoals().find((g) => g.id === goal.id)?.noteIds)
+        ids = goal.noteIds.filter((id) => scope.root('note', id))
+      } else {
+        const phase = capturePhaseEvidence(d.phaseId!)
+        if (!phase || phase.row.goalId !== goal.id || !scope.include('phase:' + phase.row.id, phase))
+          throw new Error('Phase input unavailable')
+        ids = (JSON.parse(phase.row[d.kind]) as string[]).filter((id) => scope.root(d.kind === 'noteIds' ? 'note' : 'source', id))
+      }
+      return finish(
+        boundedPage(
+          ids,
+          d.offset,
+          limit,
+          (offset) => request({ ...d, offset }),
+          undefined,
+          () => scope.omittedInputs
+        )
+      )
+    }
+    const facts = scope.goalFacts(goal.id, now)!
     let rows: unknown[]
-    if (d.kind === 'phases') rows = phaseRows(goal.id)
-    else if (d.kind === 'milestones') rows = milestoneRows(goal.id)
-    else if (d.kind === 'goalNoteIds') rows = readableReferenceIds('note', goal.noteIds)
-    else {
-      const phase = phases(goal.id).find((p) => p.id === d.phaseId)
-      if (!phase) throw new Error('Phase not found in goal')
-      rows = readableReferenceIds(d.kind === 'noteIds' ? 'note' : 'source', phase[d.kind])
-    }
+    if (d.kind === 'phases') rows = phaseRows(goal.id, facts)
+    else rows = facts.milestones
     // 引用权限每次重查，offset是在允许的数据中计数，而不是在原始私有数组中计数。
-    return boundedPage(rows, d.offset, limit, (offset) => request({ ...d, offset }))
+    return finish(
+      boundedPage(
+        rows,
+        d.offset,
+        limit,
+        (offset) => request({ ...d, offset }),
+        undefined,
+        () => scope.omittedInputs
+      )
+    )
   }
-  return boundedPage(
-    goals,
-    input.offset ?? 0,
-    limit,
-    (offset) => ({ includeMetadata: true, limit, offset }),
-    (g) => {
-      const ps = phaseRows(g.id),
-        ms = milestoneRows(g.id),
-        ids = readableReferenceIds('note', g.noteIds)
-      const { goal: _goal, ...progress } = goalProgress(g.id)
-      // goalProgress.goal 与外层重复，且包含未经分页的noteIds；只保留实际进度数值。
-      const item = {
-        ...g,
-        noteIds: [] as string[],
-        noteIdsPage: coverage(ids.length, 0, { goalId: g.id, kind: 'goalNoteIds', offset: 0 }),
-        progress,
-        phases: ps.slice(0, 1),
-        milestones: ms.slice(0, 1),
-        phasesPage: coverage(ps.length, Math.min(1, ps.length), { goalId: g.id, kind: 'phases', offset: 0 }),
-        milestonesPage: coverage(ms.length, Math.min(1, ms.length), { goalId: g.id, kind: 'milestones', offset: 0 })
-      }
-      // 合法目标描述与首个阶段可能同时很长：概览退到纯目标，嵌套数据仍可从0继续。
-      if (JSON.stringify(item).length > MAX_JSON - 1500) {
-        item.phases = []
-        item.milestones = []
-        item.phasesPage = coverage(ps.length, 0, { goalId: g.id, kind: 'phases', offset: 0 })
-        item.milestonesPage = coverage(ms.length, 0, { goalId: g.id, kind: 'milestones', offset: 0 })
-      }
-      return item
-    }
+  return finish(
+    boundedPage(
+      goals,
+      input.offset ?? 0,
+      limit,
+      (offset) => ({ includeMetadata: true, limit, offset }),
+      (g) => {
+        const facts = scope.goalFacts(g.id, now)!,
+          ps = phaseRows(g.id, facts),
+          ms = facts.milestones,
+          ids = facts.goal.noteIds,
+          progress = facts.progress
+        // goalProgress.goal 与外层重复，且包含未经分页的noteIds；只保留实际进度数值。
+        const item = {
+          ...facts.goal,
+          noteIds: [] as string[],
+          noteIdsPage: coverage(ids.length, 0, { goalId: g.id, kind: 'goalNoteIds', offset: 0 }),
+          progress,
+          phases: ps.slice(0, 1),
+          milestones: ms.slice(0, 1),
+          phasesPage: coverage(ps.length, Math.min(1, ps.length), { goalId: g.id, kind: 'phases', offset: 0 }),
+          milestonesPage: coverage(ms.length, Math.min(1, ms.length), { goalId: g.id, kind: 'milestones', offset: 0 })
+        }
+        // 合法目标描述与首个阶段可能同时很长：概览退到纯目标，嵌套数据仍可从0继续。
+        if (JSON.stringify(item).length > MAX_JSON - 1500) {
+          item.phases = []
+          item.milestones = []
+          item.phasesPage = coverage(ps.length, 0, { goalId: g.id, kind: 'phases', offset: 0 })
+          item.milestonesPage = coverage(ms.length, 0, { goalId: g.id, kind: 'milestones', offset: 0 })
+        }
+        return item
+      },
+      () => scope.omittedInputs
+    )
   )
+}
+export function readGoalSummaries(privacy: ReadScope = {}) {
+  const scope = createPlanInputScope(),
+    now = Date.now(),
+    items = listGoals()
+      .filter((g) => g.status === 'active')
+      .flatMap((g) => {
+        const facts = scope.goalFacts(g.id, now)
+        return facts ? [{ goal: facts.goal, progress: facts.progress }] : []
+      }),
+    captured = scope.finish(items)
+  privacy.onEvidence?.(captured)
+  return { items, omittedInputs: captured.omittedInputs }
 }

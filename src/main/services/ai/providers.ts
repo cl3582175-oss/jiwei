@@ -1,3 +1,6 @@
+import type Database from 'better-sqlite3'
+import { drizzle } from 'drizzle-orm/better-sqlite3'
+import { assertKnowledgeConnection } from '../../db/knowledgeConnection'
 import { net, safeStorage } from 'electron'
 import { and, asc, eq, isNull } from 'drizzle-orm'
 import log from 'electron-log/main'
@@ -75,8 +78,9 @@ export function listProviders(): ProviderInfo[] {
   return getDb().select().from(providers).where(isNull(providers.deletedAt)).orderBy(asc(providers.createdAt)).all().map(toInfo)
 }
 
-export function getProviderRow(id: string): Row {
-  const r = getDb()
+export function getProviderRow(id: string, connection?: Database.Database): Row {
+  if (connection) assertKnowledgeConnection(connection)
+  const r = (connection ? drizzle(connection) : getDb())
     .select()
     .from(providers)
     .where(and(eq(providers.id, id), isNull(providers.deletedAt)))

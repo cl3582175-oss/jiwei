@@ -47,6 +47,8 @@ export type Anchor = z.infer<typeof AnchorSchema>
 
 export const ContextPacketSchema = z.object({
   targets: z.array(AnchorSchema).max(8),
+  /** Opaque main-owned frozen browser frame; no caller-supplied provenance. */
+  browserCaptureId: Id.optional(),
   viewport: AnchorSchema.nullable().optional(),
   noteId: Id.nullable().optional(),
   sourceId: Id.nullable().optional(),
@@ -54,7 +56,17 @@ export const ContextPacketSchema = z.object({
   cursorRowId: Id.nullable().optional(),
   /** 用户在积微助手侧栏提问时所在的页面（v0.6.7）：「今日」、复习卡片、错题……由该页面整理成简短文字 */
   page: z
-    .object({ title: z.string().max(60), text: z.string().max(4000) })
+    .object({
+      title: z.string().max(60),
+      text: z.string().max(4000),
+      /** A locator only. Main reconstructs this view; renderer text is ignored. */
+      owner: z
+        .discriminatedUnion('type', [
+          z.object({ type: z.literal('today'), view: z.enum(['overview', 'briefing']), briefingId: Id.optional() }),
+          z.object({ type: z.literal('review'), cardId: Id, variantId: Id.nullable().optional(), revealed: z.boolean() })
+        ])
+        .optional()
+    })
     .nullable()
     .optional()
 })

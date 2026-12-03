@@ -6,6 +6,7 @@ import {
   allocate,
   authorityOf,
   coverage,
+  relevance,
   fresh,
   lexical,
   scoreKb,
@@ -116,17 +117,20 @@ describe('retrieval score tuning and coverage', () => {
       SLOTS: 12,
       KB_MIN: 3,
       WEB_MIN: 3,
-      PER_PAGE: 2,
-      PER_PARENT: 3,
       HALF_LIFE_DAYS: 90,
       FRESH_MIN: 0.5,
       FRESH_UNKNOWN: 0.8
     })
   })
   it('returns none for an empty knowledge set', () => expect(coverage([])).toBe('none'))
+  it('T050 two high similarities alone cannot establish complete question coverage', () =>
+    expect(coverage([kb({ text: 'Only A is discussed', sim: 0.9 }), kb({ text: 'More about A', sim: 0.95 })])).toBe('partial'))
   it('returns partial when all hits lack semantic similarity', () => expect(coverage([kb(), kb({ score: 2 })])).toBe('partial'))
-  it('returns enough for two semantic hits at the inclusive REL threshold', () =>
-    expect(coverage([kb({ sim: 0.65 }), kb({ sim: 0.8 })])).toBe('enough'))
+  it('preserves the inclusive relevance threshold without claiming evidence sufficiency', () => {
+    const hits = [kb({ sim: 0.65 }), kb({ sim: 0.8 })]
+    expect(relevance(hits).state).toBe('strong')
+    expect(coverage(hits)).toBe('partial')
+  })
   it('returns partial for exactly one semantic hit above REL', () =>
     expect(coverage([kb({ sim: 0.65 }), kb({ sim: 0.64 }), kb()])).toBe('partial'))
   it('returns none when existing semantic similarities are all below REL', () => expect(coverage([kb({ sim: 0.64 }), kb()])).toBe('none'))
@@ -267,19 +271,26 @@ describe('lexical relevance fallback', () => {
 })
 
 describe('knowledge scoring', () => {
-  it('reuses the existing status/origin weight and prefer multiplier for semantic hits', () => {
-    const result = scoreKb([kb({ sim: 0.8, status: 'outdated', origin: 'ai', parentId: 'preferred' })], 'preferred')
-    expect(result[0]?.score).toBeCloseTo(0.5984)
+  it('preserves a semantic hit ranking after its metadata priors have already been applied', () => {
+    const result = scoreKb([kb({ score: 0.017, sim: 0.8, status: 'outdated', origin: 'ai', parentId: 'preferred' })], 'preferred')
+    expect(result[0]?.score).toBe(0.017)
+    expect(result[0]?.hit.sim).toBe(0.8)
     expect(result[0]?.fallback).toBe(false)
   })
-  it('reuses the existing recent-update boost', () => expect(scoreKb([kb({ sim: 0.5, updatedAt: NOW })])[0]?.score).toBeCloseTo(0.575))
-  it('normalizes missing semantic scores by the largest RRF score before weight and prefer', () => {
+  it('does not apply the recent-update boost a second time', () =>
+    expect(scoreKb([kb({ score: 0.025, sim: 0.5, updatedAt: NOW })])[0]?.score).toBe(0.025))
+  it('preserves ranking units independently of semantic availability and batch maxima', () => {
     const result = scoreKb([kb({ score: 10, sim: 0.1 }), kb({ score: 5, status: 'disputed', parentId: 'preferred' })], 'preferred')
-    expect(result[0]?.score).toBeCloseTo(0.1)
-    expect(result[1]?.score).toBeCloseTo(0.68)
+    expect(result[0]?.score).toBe(10)
+    expect(result[1]?.score).toBe(5)
     expect(result.map((entry) => entry.fallback)).toEqual([false, true])
   })
-  it('keeps a real zero similarity instead of replacing it with RRF', () => expect(scoreKb([kb({ sim: 0, score: 10 })])[0]?.score).toBe(0))
+  it('keeps a real zero similarity separate from the ranking score', () => {
+    const result = scoreKb([kb({ sim: 0, score: 10 })])[0]
+    expect(result.hit.sim).toBe(0)
+    expect(result.fallback).toBe(false)
+    expect(result.score).toBe(10)
+  })
   it('handles zero RRF scores and an empty list without NaN', () => {
     expect(scoreKb([kb({ score: 0 })])[0]?.score).toBe(0)
     expect(scoreKb([])).toEqual([])
@@ -292,6 +303,65 @@ describe('knowledge scoring', () => {
     expect(result[0]?.hit).toBe(low)
     expect(low.score).toBe(3)
     expect(high.score).toBe(2)
+  })
+})
+
+describe('T047 single knowledge evidence selection', () => {
+  it('does not turn the largest RRF candidate into a confidence score of one', () => {
+    const hit = kb({ score: 0.025 })
+    expect(scoreKb([hit])[0].score).toBe(0.025)
+  })
+
+  it('does not reapply metadata and preferred-source weights after retrieval already scored the hit', () => {
+    const hit = kb({ score: 0.025, sim: 0.8, parentId: 'preferred', status: 'outdated', origin: 'ai', updatedAt: NOW })
+    expect(scoreKb([hit], 'preferred')[0].score).toBe(0.025)
+  })
+
+  it('does not cut six distinct selected facts to three merely because they share one parent', () => {
+    const knowledge = Array.from({ length: 6 }, (_, i) =>
+      scoredKb(`fact-${i}`, 0.9 - i / 20, { parentId: 'one-source', text: `Independent required fact ${i}` })
+    )
+    expect(allocate(knowledge, [], 8).kb.map((entry) => entry.hit.ownerId)).toEqual([
+      'fact-0',
+      'fact-1',
+      'fact-2',
+      'fact-3',
+      'fact-4',
+      'fact-5'
+    ])
+  })
+
+  it('preserves the eight already selected low-RRF facts when adding web evidence', () => {
+    const hits = Array.from({ length: 8 }, (_, i) => kb({ ownerId: `fact-${i}`, text: `Required fact ${i}`, score: 0.025 - i / 10000 }))
+    const webpages = Array.from({ length: 8 }, (_, i) => scoredWeb(`page-${i}`, 0.9))
+    const result = allocate(scoreKb(hits), webpages, 12)
+    expect(result.kb.map((entry) => entry.hit.ownerId)).toEqual([
+      'fact-0',
+      'fact-1',
+      'fact-2',
+      'fact-3',
+      'fact-4',
+      'fact-5',
+      'fact-6',
+      'fact-7'
+    ])
+    expect(result.web).toHaveLength(4)
+  })
+
+  it('does not silently discard an input mixed with already selected and unselected knowledge', () => {
+    const selected = scoreKb([kb({ ownerId: 'selected' })])[0]
+    expect(() => allocate([selected, scoredKb('unselected', 0.9)], [])).toThrow('MIXED_EVIDENCE_SELECTION_STAGES')
+  })
+
+  it('keeps four relevant passages from one page within the actual remaining budget', () => {
+    const selected = scoreKb([kb()])
+    const passages = [0.9, 0.8, 0.7, 0.6].map((score, i) => scoredWeb('same-page', score, { text: `Independent page fact ${i}` }))
+    expect(allocate(selected, passages, 5).web.map((entry) => entry.hit.text)).toEqual([
+      'Independent page fact 0',
+      'Independent page fact 1',
+      'Independent page fact 2',
+      'Independent page fact 3'
+    ])
   })
 })
 
@@ -396,7 +466,7 @@ describe('context slot allocation', () => {
     const webpages = Array.from({ length: 12 }, (_, i) => scoredWeb(`w${i}`, 0.8))
     expect(allocate([scoredKb('low', 0.39)], webpages).web).toHaveLength(12)
   })
-  it('caps one knowledge parent at three and one webpage at two', () => {
+  it('retains distinct evidence from one parent or webpage within the total capacity', () => {
     const result = allocate(
       [
         scoredKb('k0', 0.9, { parentId: 'same' }),
@@ -406,10 +476,10 @@ describe('context slot allocation', () => {
       ],
       [scoredWeb('same', 0.9), scoredWeb('same', 0.8), scoredWeb('same', 0.7)]
     )
-    expect(result.kb.map((entry) => entry.hit.ownerId)).toEqual(['k0', 'k1', 'k2'])
-    expect(result.web.map((entry) => entry.score)).toEqual([0.9, 0.8])
+    expect(result.kb.map((entry) => entry.hit.ownerId)).toEqual(['k0', 'k1', 'k2', 'k3'])
+    expect(result.web.map((entry) => entry.score)).toEqual([0.9, 0.8, 0.7])
   })
-  it('uses canonical URL keys when snippet candidates have no page ID', () => {
+  it('does not use a shared canonical URL as a quota that deletes evidence members', () => {
     const result = allocate(
       [],
       [
@@ -419,7 +489,7 @@ describe('context slot allocation', () => {
         scoredWeb('d', 0.6, { pageId: '', url: 'https://example.org/different' })
       ]
     )
-    expect(result.web.map((entry) => entry.score)).toEqual([0.9, 0.8, 0.6])
+    expect(result.web.map((entry) => entry.score)).toEqual([0.9, 0.8, 0.7, 0.6])
   })
   it('uses 0.2 as the inclusive fallback floor without weakening semantic floor', () => {
     const result = allocate(

@@ -68,8 +68,6 @@ import { SourcePicker } from '../workspace/SourcePicker'
 import { modKey } from '@/lib/utils'
 import { NoteAnnotations } from '../annotate/NoteAnnotations'
 
-const TITLE_DELAY = 500
-
 export const STATUS_META: Record<KnowledgeStatus, { icon: ReactNode; cls: string }> = {
   active: { icon: <CircleCheck />, cls: 'text-accent' },
   disputed: { icon: <CircleAlert />, cls: 'text-[#b8862b] dark:text-[#d9a74a]' },
@@ -228,7 +226,7 @@ function EditorBody({ note: initial }: { note: NoteSummary }) {
       browserOpen: state.browserOpen
     }))
   )
-  const { ydoc, saving } = useNoteDoc(initial.id)
+  const { ydoc, saving, editTitle, flushTitle } = useNoteDoc(initial.id)
   const [note, setNote] = useState(initial)
   const editorRef = useRef<Editor | null>(null)
   const [editor, setEditor] = useState<Editor | null>(null)
@@ -236,7 +234,6 @@ function EditorBody({ note: initial }: { note: NoteSummary }) {
   const [sourcePickerOpen, setSourcePickerOpen] = useState(false)
   /** 标题回车时编辑器仍在加载：缓冲随后的输入，就绪后转入正文 */
   const pendingInput = useRef<QueuedInput[] | null>(null)
-  const titleTimer = useRef<number | undefined>(undefined)
   const [historyOpen, setHistoryOpen] = useState(false)
   const { data: goals = [] } = useQuery({
     queryKey: ['goals', 'active'],
@@ -257,18 +254,6 @@ function EditorBody({ note: initial }: { note: NoteSummary }) {
     invalidate(qc, 'notes', 'note')
   }
 
-  // 标题：防抖保存；离开时立即保存
-  const pendingTitle = useRef<string | null>(null)
-  const flushTitle = (): void => {
-    window.clearTimeout(titleTimer.current)
-    if (pendingTitle.current !== null) {
-      const title = pendingTitle.current
-      pendingTitle.current = null
-      void api.notes.update(note.id, { title }).then(() => invalidate(qc, 'notes', 'note'))
-    }
-  }
-  useEffect(() => flushTitle, []) // eslint-disable-line react-hooks/exhaustive-deps
-
   const remove = async (): Promise<void> => {
     const operationKey = `note:${note.id}:delete`
     await withActionLock(operationKey, async () => {
@@ -281,7 +266,7 @@ function EditorBody({ note: initial }: { note: NoteSummary }) {
         danger: true
       })
       if (!ok || confirmSignal.aborted) return
-      flushTitle()
+      await flushTitle()
       await api.notes.trash(note.id)
       invalidate(qc, 'notes', 'trash')
       if (useApp.getState().noteId === note.id) openNote(null)
@@ -521,11 +506,7 @@ function EditorBody({ note: initial }: { note: NoteSummary }) {
 
           <TitleInput
             initial={note.title}
-            onChange={(title) => {
-              pendingTitle.current = title
-              window.clearTimeout(titleTimer.current)
-              titleTimer.current = window.setTimeout(flushTitle, TITLE_DELAY)
-            }}
+            onChange={editTitle}
             captureRef={pendingInput}
             onEnter={() => {
               const ed = editorRef.current

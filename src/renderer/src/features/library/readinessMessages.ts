@@ -1,6 +1,7 @@
 export const readyZh = {
   readyParsing: '正在读取内容',
   readyIndexing: '正在建立检索索引 {{p}}%',
+  readyNativeFieldsPartial: '有 {{n}} 个原生字段尚未编码，仍可按原件读取',
   readyScanPartial: '{{total}} 页扫描页中还有 {{n}} 页没识别，这些页搜不到',
   readyScanPartialRunning: '正在识别扫描页，还剩 {{n}} 页，识别完成前这些页搜不到',
   readyScanAll: '这是扫描件，还没有识别，内容暂时搜不到',
@@ -31,6 +32,7 @@ export const readyZh = {
 export const readyEn: Record<keyof typeof readyZh, string> = {
   readyParsing: 'Reading content',
   readyIndexing: 'Building search index {{p}}%',
+  readyNativeFieldsPartial: '{{n}} native fields are not encoded; original cell facts remain readable',
   readyScanPartial: "{{n}} of {{total}} scanned pages not recognized yet; they can't be searched",
   readyScanPartialRunning: "Recognizing scanned pages, {{n}} left; they can't be searched until done",
   readyScanAll: "Scanned document not recognized yet; its content can't be searched",

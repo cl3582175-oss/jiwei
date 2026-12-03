@@ -18,9 +18,9 @@ describe('规范化、精确词和两字词', () => {
   it('允许数字编码、连字符、斜杠、点和标准编号空格', () => {
     expect(exactTerms('DX-2046-041 A_12.3/XY DX/T 2046')).toEqual(['DX-2046-041', 'A_12.3/XY', 'DX/T 2046'])
   })
-  it('不收短编码与无数字普通英文，最多五个精确词', () => {
-    expect(exactTerms('abc A12 单字 "甲"')).toEqual([])
-    expect(exactTerms('"甲乙" "丙丁" "戊己" "庚辛" "壬癸" "子丑"')).toHaveLength(5)
+  it('识别三字符混合编号，不收普通英文和单字；提取阶段不静默截断条件', () => {
+    expect(exactTerms('abc A12 单字 "甲"')).toEqual(['A12'])
+    expect(exactTerms('"甲乙" "丙丁" "戊己" "庚辛" "壬癸" "子丑"')).toHaveLength(6)
   })
   it('两字整段与虚词拆分的两字片段', () => {
     expect(shortTerms('冷却 温度是多少 气压呢 精度和承重')).toEqual(['冷却', '温度', '气压', '精度', '承重'])

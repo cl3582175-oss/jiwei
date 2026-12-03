@@ -24,9 +24,9 @@ const render = (parts: TableParts | null, rows: string[], notice: string): strin
   [...(parts?.head ?? []), ...rows, ...(parts?.html ? ['</table>'] : []), notice].join('\n')
 
 /** 存储保留全部行，给模型的表格预览每表仅前200行，并说明总行数。结构表按原块位置累计。 */
-export function tablePreview(segments: Segment[]): Segment[] {
+export function tablePreview<T extends Pick<Segment, 'sourceId' | 'kind' | 'text' | 'locator'>>(segments: readonly T[]): T[] {
   const counts = new Map<string, number>()
-  const tableKey = (s: Segment): string => s.sourceId + ':' + String(s.locator.value)
+  const tableKey = (s: T): string => s.sourceId + ':' + String(s.locator.value)
   const totals = new Map<string, number>()
   for (const s of segments)
     if (s.kind === 'table' && typeof s.locator.dataStart !== 'number' && typeof s.locator.value === 'string') {

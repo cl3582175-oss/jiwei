@@ -22,7 +22,11 @@ describe('编号标题与条款正文', () => {
     ['Chapter 7 Results', 1],
     ['2 Introduction', 1],
     ['2.1 Methods', 2],
-    ['  2.1 Methods  ', 2]
+    ['  2.1 Methods  ', 2],
+    ['2．3 技术参数', 2],
+    ['2.3.1 Input conditions', 3],
+    ['2.3.1.1 Recovery', 4],
+    ['2.3 (Overview)', 2]
   ])('%s 的层级为 %s', (line, level) => {
     expect(headingLevel(line as string)).toBe(level)
   })
@@ -35,6 +39,12 @@ describe('编号标题与条款正文', () => {
     '第一节 … 8',
     '普通正文',
     '1 plain body',
+    '170.5',
+    '42.67',
+    '  170.5  ',
+    '170．5',
+    '2.3',
+    '2.3.1',
     '',
     '1. ' + '合成标题'.repeat(20)
   ])('正文或目录不算标题：%s', (line) => {

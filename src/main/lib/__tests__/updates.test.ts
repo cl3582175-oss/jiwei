@@ -1,9 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { chmod, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { compareVersions, updateMode } from '@shared/updates'
-import { upgradeSnapshot } from '../updateBackup'
+import { upgradeSnapshot, writePrivateSnapshot } from '../updateBackup'
 import { verifyUpdateSha512 } from '../updateIntegrity'
 
 describe('update decisions and integrity', () => {
@@ -64,6 +64,27 @@ describe('update decisions and integrity', () => {
       })
       expect(failure?.backupFailed).toBe(true)
       expect(await readdir(directory)).toHaveLength(2)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+  it('keeps an incomplete snapshot private and removes it after a write failure', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'jiwei-incomplete-snapshot-'))
+    const target = join(directory, 'backup.db')
+    try {
+      if (process.platform !== 'win32') await chmod(directory, 0o755)
+      await expect(
+        writePrivateSnapshot(target, async (partial) => {
+          if (process.platform !== 'win32') {
+            expect((await stat(dirname(partial))).mode & 0o777).toBe(0o700)
+            expect((await stat(partial)).mode & 0o777).toBe(0o600)
+          }
+          await writeFile(partial, 'incomplete')
+          await expect(stat(target)).rejects.toMatchObject({ code: 'ENOENT' })
+          throw new Error('interrupted backup')
+        })
+      ).rejects.toThrow('interrupted backup')
+      expect(await readdir(directory)).toEqual([])
     } finally {
       await rm(directory, { recursive: true, force: true })
     }

@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm'
 import log from 'electron-log/main'
 import { dynamicTool, jsonSchema, tool, type ToolSet } from 'ai'
 import { z } from 'zod'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
@@ -31,6 +32,10 @@ import { registeredPlugin } from '../plugins/registry'
 import { assertPluginDomain, assertPluginMcpReady, resolveInstalledMcp } from '../plugins/config'
 import { pluginMutation, pluginOperationInProgress } from '../plugins/state'
 import { clearOAuth, hasOAuth, JiweiOAuthProvider } from './oauth'
+import { captureMcpInputOwner, McpInputChangedError } from './inputOwner'
+import { payloadHash } from '../../db/derivedPayloads'
+import { mergeEvidenceDependencies } from '../ai/evidenceDependencies'
+import type { EvidenceDependencyGraph } from '@shared/ragCore'
 
 // 积微作为 MCP 客户端（v0.7）：接入外部 MCP 服务器（本地命令或远程地址），把它们的工具交给助手使用。
 // 连接在第一次需要时建立并保持；每个工具按级别和用户策略（自动 / 每次询问 / 禁止）执行，结果一律作为外部数据。
@@ -41,12 +46,34 @@ interface Conn {
   client: Client
   transport: Transport
   tools: McpTool[]
+  assertCurrent(): void
 }
 const conns = new Map<string, Conn>()
-const status = new Map<string, { state: McpServerState; error: string | null }>()
+const status = new Map<string, { state: McpServerState; error: string | null; assertCurrent?: () => void }>()
 const connecting = new Map<string, Promise<void>>()
+const connectingOwners = new Map<string, { assertCurrent(): void }>()
 const epochs = new Map<string, number>()
 const pendingTransports = new Map<string, { epoch: number; transport: Transport }>()
+const callInputs = new AsyncLocalStorage<() => void>()
+
+/** SDK authentication may replay tools/call after awaiting token refresh. Bind
+ * that actual wire request to its original tool policy, while allowing a valid
+ * server owner to retain refreshed credentials for other independent tools. */
+async function assertToolRequest(input: RequestInfo | URL, init?: RequestInit): Promise<void> {
+  const guard = callInputs.getStore()
+  if (!guard) return
+  const request = new Request(input instanceof Request ? input.clone() : input, init)
+  if (!/^application\/json(?:\s*;|$)/i.test(request.headers.get('content-type') ?? '')) return
+  let body: unknown
+  try {
+    body = await request.clone().json()
+  } catch {
+    guard()
+    return
+  }
+  const messages: unknown[] = Array.isArray(body) ? body : [body]
+  if (messages.some((message) => message && typeof message === 'object' && 'method' in message && message.method === 'tools/call')) guard()
+}
 
 /** 工具多于这个数时，只给助手“找工具 / 调用工具”两个入口，避免工具描述占满上下文 */
 /** 策略表里的 "*" 是服务器级默认（收费 / 数据出本机的插件装好时设为每次询问），单个工具的设置优先 */
@@ -54,8 +81,8 @@ const DIRECT_LIMIT = 24
 const CONNECT_TIMEOUT_MS = 30_000
 
 const changed = (): void => emit('mcp:changed', {})
-const setStatus = (id: string, state: McpServerState, error: string | null = null): void => {
-  status.set(id, { state, error })
+const setStatus = (id: string, state: McpServerState, error: string | null = null, assertCurrent?: () => void): void => {
+  status.set(id, { state, error, assertCurrent })
   changed()
 }
 
@@ -66,10 +93,27 @@ const row = (id: string): Row => {
   return r
 }
 const policies = (r: Row): Record<string, ToolPolicy> => JSON.parse(r.toolPolicies) as Record<string, ToolPolicy>
+const currentConnection = (conn: Conn | undefined): Conn | undefined => {
+  try {
+    conn?.assertCurrent()
+    return conn
+  } catch {
+    return undefined
+  }
+}
+const currentStatus = (id: string) => {
+  const value = status.get(id)
+  try {
+    value?.assertCurrent?.()
+    return value
+  } catch {
+    return undefined
+  }
+}
 
 function toInfo(r: Row): McpServerInfo {
-  const conn = conns.get(r.id)
-  const st = status.get(r.id)
+  const conn = currentConnection(conns.get(r.id))
+  const st = currentStatus(r.id)
   const p = policies(r)
   return {
     id: r.id,
@@ -232,7 +276,12 @@ export async function logoutServer(id: string): Promise<McpServerInfo> {
 
 /* ——— 连接 ——— */
 
-async function makeTransport(r: Row, oauth: JiweiOAuthProvider): Promise<{ transport: Transport; stderr: () => string }> {
+async function makeTransport(
+  r: Row,
+  oauth: JiweiOAuthProvider,
+  guard: () => void
+): Promise<{ transport: Transport; stderr: () => string }> {
+  guard()
   const resolved = r.pluginId ? resolveInstalledMcp(r) : undefined
   if (r.transport === 'stdio') {
     const env = {
@@ -240,6 +289,7 @@ async function makeTransport(r: Row, oauth: JiweiOAuthProvider): Promise<{ trans
       PATH: await loginPath(),
       ...(resolved?.env ?? openJson<Record<string, string>>(r.envEnc, {}))
     }
+    guard()
     const transport = new StdioClientTransport({
       command: resolved?.command ?? r.command!,
       args: resolved?.args ?? (JSON.parse(r.args) as string[]),
@@ -257,35 +307,53 @@ async function makeTransport(r: Row, oauth: JiweiOAuthProvider): Promise<{ trans
   const hasAuthHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')
   const transport = new StreamableHTTPClientTransport(new URL(resolved?.url ?? r.url!), {
     requestInit: { headers },
-    fetch: r.pluginId ? pluginFetch(r.pluginId) : (net.fetch as unknown as typeof fetch),
+    fetch: guardedMcpFetch(guard, r.pluginId ?? undefined),
     ...(hasAuthHeader ? {} : { authProvider: oauth })
   })
   return { transport, stderr: () => '' }
 }
 
 /** SDK 的 OAuth discovery/token 请求也使用此 fetch；每跳重定向重新校验。 */
-export function pluginFetch(pluginId: string): typeof fetch {
+export function pluginFetch(pluginId: string, guard?: () => void): typeof fetch {
+  return guardedMcpFetch(guard, pluginId)
+}
+
+function guardedMcpFetch(guard?: () => void, pluginId?: string): typeof fetch {
   return async (input, init) => {
     let request = new Request(input, init)
-    for (let hop = 0; hop < 6; hop++) {
-      assertPluginDomain(pluginId, request.url)
+    for (let hop = 0; hop < (pluginId ? 6 : 20); hop++) {
+      guard?.()
+      if (pluginId) assertPluginDomain(pluginId, request.url)
+      await assertToolRequest(request)
+      guard?.()
       const response = await net.fetch(request.clone(), { redirect: 'manual' })
+      guard?.()
       if (![301, 302, 303, 307, 308].includes(response.status)) return response
       const location = response.headers.get('location')
       if (!location) return response
+      if (!pluginId && request.redirect === 'manual') return response
+      await response.body?.cancel()
+      if (!pluginId && request.redirect === 'error') throw new Error('MCP redirect rejected')
       const target = new URL(location, request.url)
-      assertPluginDomain(pluginId, target.toString())
+      if (pluginId) assertPluginDomain(pluginId, target.toString())
       // 改 host 的时候不转发调用凭据。静态 confirmed domain 列表不能授权跨域泄露。
-      if (target.origin !== new URL(request.url).origin) throw new Error('Cross-origin plugin MCP redirect rejected')
+      const headers = new Headers(request.headers)
+      if (target.origin !== new URL(request.url).origin) {
+        if (pluginId) throw new Error('Cross-origin plugin MCP redirect rejected')
+        for (const name of ['authorization', 'proxy-authorization', 'cookie', 'cookie2']) headers.delete(name)
+      }
       const method = response.status === 303 || ([301, 302].includes(response.status) && request.method === 'POST') ? 'GET' : request.method
+      if (method !== request.method)
+        for (const name of ['content-type', 'content-length', 'content-encoding', 'content-language', 'content-location'])
+          headers.delete(name)
       request = new Request(target, {
         method,
-        headers: request.headers,
+        headers,
         body: method === 'GET' || method === 'HEAD' ? undefined : await request.clone().arrayBuffer(),
         signal: request.signal
       })
     }
-    throw new Error('Plugin MCP redirect limit exceeded')
+    throw new Error(pluginId ? 'Plugin MCP redirect limit exceeded' : 'MCP redirect limit exceeded')
   }
 }
 
@@ -305,11 +373,13 @@ function friendly(e: unknown, r: Row, stderr: string): string {
   return stderr ? `${msg}\n${stderr}` : msg
 }
 
-async function attach(id: string, r: Row, made: { transport: Transport; stderr: () => string }): Promise<Conn> {
+async function attach(id: string, r: Row, made: { transport: Transport; stderr: () => string }, guard: () => void): Promise<Conn> {
   const { transport, stderr } = made
   const client = new Client({ name: 'jiwei', version: app.getVersion() }, { capabilities: {} })
   try {
+    guard()
     await client.connect(transport, { timeout: CONNECT_TIMEOUT_MS })
+    guard()
   } catch (e) {
     if (e instanceof UnauthorizedError) throw e
     await transport.close().catch(() => undefined)
@@ -320,7 +390,9 @@ async function attach(id: string, r: Row, made: { transport: Transport; stderr: 
   try {
     let cursor: string | undefined
     do {
+      guard()
       const page = await client.listTools(cursor ? { cursor } : undefined, { timeout: CONNECT_TIMEOUT_MS })
+      guard()
       tools.push(...page.tools)
       cursor = page.nextCursor
     } while (cursor && tools.length < 500)
@@ -328,19 +400,32 @@ async function attach(id: string, r: Row, made: { transport: Transport; stderr: 
     await client.close().catch(() => undefined)
     throw e
   }
-  const conn: Conn = { client, transport, tools }
+  const conn: Conn = { client, transport, tools, assertCurrent: guard }
   client.setNotificationHandler(ToolListChangedNotificationSchema, async () => {
     try {
-      conn.tools = (await client.listTools()).tools
+      guard()
+      const updated = (await client.listTools()).tools
+      guard()
+      conn.tools = updated
       changed()
     } catch (e) {
+      try {
+        guard()
+      } catch {
+        return
+      }
       log.warn('[mcp] refresh tools failed', r.pluginId ? 'Plugin MCP refresh failed' : e)
     }
   })
   transport.onclose = () => {
     if (conns.get(id) === conn) {
       conns.delete(id)
-      setStatus(id, 'idle')
+      try {
+        guard()
+        setStatus(id, 'idle', null, guard)
+      } catch {
+        /* This closed owner cannot update another library's status. */
+      }
     }
   }
   return conn
@@ -360,16 +445,44 @@ export function connectServer(
     if (pluginOperationInProgress()) return Promise.reject(new Error('Plugin operation in progress'))
     assertPluginMcpReady(current)
   }
-  if (conns.has(id)) return Promise.resolve()
+  const owner = captureMcpInputOwner(id, (value) => (value.pluginId ? resolveInstalledMcp(value) : null))
+  const existing = conns.get(id)
+  if (existing) {
+    if (currentConnection(existing)) return Promise.resolve()
+    return disconnect(id).then(() => {
+      owner.assertCurrent()
+      return connectServer(id, opts)
+    })
+  }
   const running = connecting.get(id)
-  if (running) return running
+  if (running) {
+    try {
+      connectingOwners.get(id)!.assertCurrent()
+      return running
+    } catch {
+      return disconnect(id).then(() => {
+        owner.assertCurrent()
+        return connectServer(id, opts)
+      })
+    }
+  }
   const epoch = epochs.get(id) ?? 0
-  const valid = (): boolean =>
-    (epochs.get(id) ?? 0) === epoch && !!getDb().select().from(mcpServers).where(eq(mcpServers.id, id)).get()?.enabled
+  const guard = (): void => {
+      owner.assertCurrent()
+      if ((epochs.get(id) ?? 0) !== epoch) throw new McpInputChangedError()
+    },
+    valid = (): boolean => {
+      try {
+        guard()
+        return true
+      } catch {
+        return false
+      }
+    }
   const job = (async () => {
     const r = row(id)
     if (!r.enabled) throw new Error(tr('这个服务器已停用', 'This server is disabled'))
-    setStatus(id, 'connecting')
+    setStatus(id, 'connecting', null, guard)
     const oauth = new JiweiOAuthProvider(
       id,
       opts.openBrowser,
@@ -378,29 +491,32 @@ export function connectServer(
             if (!valid()) throw new Error('Connection canceled')
             assertPluginDomain(r.pluginId!, url.toString())
           }
-        : undefined
+        : undefined,
+      guard
     )
     try {
       let conn: Conn
-      const made = await makeTransport(r, oauth)
+      const made = await makeTransport(r, oauth, guard)
       if (!valid()) {
         await made.transport.close().catch(() => undefined)
         throw new Error('Connection canceled')
       }
       pendingTransports.set(id, { epoch, transport: made.transport })
       try {
-        conn = await attach(id, r, made)
+        conn = await attach(id, r, made, guard)
       } catch (e) {
+        guard()
         if (!(e instanceof UnauthorizedError)) throw e
         if (!opts.interactive) {
           setStatus(
             id,
             'auth',
-            tr('需要登录：在「连接」设置里点“连接”完成授权。', 'Sign-in required: connect it in Settings → Connections.')
+            tr('需要登录：在「连接」设置里点“连接”完成授权。', 'Sign-in required: connect it in Settings → Connections.'),
+            guard
           )
           throw new Error(tr('需要登录', 'Sign-in required'), { cause: e })
         }
-        setStatus(id, 'auth', tr('请在浏览器中完成登录……', 'Finish signing in in your browser…'))
+        setStatus(id, 'auth', tr('请在浏览器中完成登录……', 'Finish signing in in your browser…'), guard)
         const code = await oauth.waitForCode()
         if (!valid()) {
           await made.transport.close().catch(() => undefined)
@@ -409,26 +525,32 @@ export function connectServer(
         }
         await (made.transport as StreamableHTTPClientTransport).finishAuth(code)
         await made.transport.close().catch(() => undefined)
-        const refreshed = await makeTransport(r, oauth)
+        const refreshed = await makeTransport(r, oauth, guard)
         if (!valid()) {
           await refreshed.transport.close().catch(() => undefined)
           // eslint-disable-next-line preserve-caught-error -- Do not propagate the original OAuth credential-bearing error.
           throw new Error('Connection canceled')
         }
         pendingTransports.set(id, { epoch, transport: refreshed.transport })
-        conn = await attach(id, r, refreshed)
+        conn = await attach(id, r, refreshed, guard)
       }
       if (!valid()) {
         await conn.client.close().catch(() => undefined)
         throw new Error('Connection canceled')
       }
       conns.set(id, conn)
-      setStatus(id, 'ready')
+      setStatus(id, 'ready', null, guard)
     } catch (e) {
+      // Do not return an old connection/account's error body after its owner ended.
+      if (!valid()) {
+        throw r.pluginId
+          ? new Error('Plugin connection failed; check configuration and confirmed capabilities')
+          : new McpInputChangedError()
+      }
       const st = status.get(id)
       const error = r.pluginId ? new Error('Plugin connection failed; check configuration and confirmed capabilities') : e
       if (valid() && (st?.state !== 'auth' || opts.interactive))
-        setStatus(id, 'error', error instanceof Error ? error.message : String(error))
+        setStatus(id, 'error', error instanceof Error ? error.message : String(error), guard)
       throw error
     } finally {
       const pending = pendingTransports.get(id)
@@ -436,10 +558,14 @@ export function connectServer(
         pendingTransports.delete(id)
         if (!conns.has(id)) await pending.transport.close().catch(() => undefined)
       }
-      if ((epochs.get(id) ?? 0) === epoch) connecting.delete(id)
+      if ((epochs.get(id) ?? 0) === epoch) {
+        connecting.delete(id)
+        connectingOwners.delete(id)
+      }
     }
   })()
   connecting.set(id, job)
+  connectingOwners.set(id, { assertCurrent: guard })
   return job
 }
 
@@ -454,15 +580,17 @@ export async function testServer(id: string): Promise<McpServerInfo> {
 }
 
 export async function disconnect(id: string): Promise<void> {
-  epochs.set(id, (epochs.get(id) ?? 0) + 1)
+  const epoch = (epochs.get(id) ?? 0) + 1
+  epochs.set(id, epoch)
   connecting.delete(id)
+  connectingOwners.delete(id)
   const pending = pendingTransports.get(id)
   pendingTransports.delete(id)
   if (pending) await pending.transport.close().catch(() => undefined)
   const c = conns.get(id)
   conns.delete(id)
   if (c) await c.client.close().catch(() => undefined)
-  status.set(id, { state: 'idle', error: null })
+  if (epochs.get(id) === epoch && !conns.has(id) && !connecting.has(id)) status.set(id, { state: 'idle', error: null })
 }
 
 export async function closeAllMcp(): Promise<void> {
@@ -471,35 +599,24 @@ export async function closeAllMcp(): Promise<void> {
 
 /* ——— 给助手的工具 ——— */
 
-async function callTool(
-  serverId: string,
-  name: string,
-  args: Record<string, unknown>,
-  zh: boolean,
-  signal?: AbortSignal,
-  readOnly = false
-): Promise<string> {
-  await connectServer(serverId)
-  const conn = conns.get(serverId)!
-  if (readOnly) {
-    const current = row(serverId),
-      tool = conn.tools.find((t) => t.name === name)
-    if (
-      !current.enabled ||
-      !tool ||
-      levelFromAnnotations(tool.annotations) !== 'read' ||
-      effectivePolicy('read', policies(current)[name] ?? policies(current)['*']) !== 'auto'
-    )
-      throw new Error(tr('工具权限已改变，后台调用已跳过', 'Tool permissions changed; background call skipped'))
-  }
+async function callTool(entry: Entry, args: Record<string, unknown>, zh: boolean, signal?: AbortSignal): Promise<string> {
+  entry.assertCurrent(false)
+  await connectServer(entry.serverId)
+  entry.assertCurrent(true)
+  const conn = conns.get(entry.serverId)!
   // 在调用前保留来源，停用/卸载并发也不能让 SDK 的含密文错误越过 guard/audit 边界。
-  const pluginOrigin = !!row(serverId).pluginId
+  const pluginOrigin = !!row(entry.serverId).pluginId
   try {
-    const r = await conn.client.callTool({ name, arguments: args }, undefined, { timeout: 110_000, signal })
+    const r = await callInputs.run(
+      () => entry.assertCurrent(true),
+      () => conn.client.callTool({ name: entry.tool.name, arguments: args }, undefined, { timeout: 110_000, signal })
+    )
+    entry.assertCurrent(true)
     const text = resultText(r as never, zh)
     if (r.isError) throw new Error(text)
     return text
   } catch (error) {
+    entry.assertCurrent(true)
     if (!pluginOrigin) throw error
     // eslint-disable-next-line preserve-caught-error -- 插件 SDK 错误可能包含注入的凭证，不能通过 cause 泄漏。
     throw new Error(
@@ -522,17 +639,32 @@ interface Entry {
   tool: McpTool
   exposed: string
   meta: ToolMeta
+  assertCurrent(requireConnection?: boolean): void
 }
 
 export async function assistantMcpTools(
   zh: boolean,
-  options: { readOnly?: boolean; direct?: boolean } = {}
+  options: {
+    readOnly?: boolean
+    direct?: boolean
+    selectedTools?: readonly string[]
+    onInput?: (input: { graph: EvidenceDependencyGraph; assertCurrent(): void }) => void
+  } = {}
 ): Promise<{ tools: ToolSet; meta: Record<string, ToolMeta> }> {
   const enabled = rows().filter((r) => r.enabled)
   if (!enabled.length) return { tools: {}, meta: {} }
+  const candidates = enabled.flatMap((r) => {
+    try {
+      return [{ row: r, owner: captureMcpInputOwner(r.id, (value) => (value.pluginId ? resolveInstalledMcp(value) : null)) }]
+    } catch {
+      // One incomplete restored connector cannot take independent tools down.
+      log.warn('[mcp] skip unavailable server input')
+      return []
+    }
+  })
   await Promise.all(
-    enabled.map((r) =>
-      conns.has(r.id) || status.get(r.id)?.state === 'auth'
+    candidates.map(({ row: r }) =>
+      currentConnection(conns.get(r.id)) || currentStatus(r.id)?.state === 'auth'
         ? null
         : Promise.race([connectServer(r.id), new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 12_000))]).catch((e) =>
             log.warn('[mcp] skip', r.name, e instanceof Error ? e.message : e)
@@ -540,59 +672,91 @@ export async function assistantMcpTools(
     )
   )
   const entries: Entry[] = []
-  for (const r of enabled) {
-    const conn = conns.get(r.id)
+  for (const { row: r, owner } of candidates) {
+    try {
+      owner.assertCurrent()
+    } catch {
+      continue
+    }
+    const conn = currentConnection(conns.get(r.id))
     if (!conn) continue
-    const p = policies(r)
+    const p = policies(row(r.id)),
+      epoch = epochs.get(r.id) ?? 0
     for (const t of conn.tools) {
       const level = levelFromAnnotations(t.annotations)
       if (options.readOnly && level !== 'read') continue
       const policy = effectivePolicy(level, p[t.name] ?? p['*'])
       if (policy === 'deny') continue
-      const title = t.title ?? t.annotations?.title ?? t.name
-      entries.push({
-        serverId: r.id,
-        server: r.name,
-        tool: t,
-        exposed: exposedName(r.name, r.id, t.name),
-        meta: {
+      const exposed = exposedName(r.name, r.id, t.name)
+      // The background runner sends only its selected, automatically allowed
+      // tools. Unselected metadata must not taint or invalidate that request.
+      if (options.selectedTools && (!options.selectedTools.includes(exposed) || (options.readOnly && policy !== 'auto'))) continue
+      const title = t.title ?? t.annotations?.title ?? t.name,
+        toolHash = payloadHash(JSON.stringify(t)),
+        assertCurrent = (requireConnection = false): void => {
+          owner.assertCurrent()
+          if ((epochs.get(r.id) ?? 0) !== epoch) throw new McpInputChangedError()
+          const current = row(r.id),
+            currentConn = currentConnection(conns.get(r.id)),
+            actualTool = currentConn ? currentConn.tools.find((value) => value.name === t.name) : requireConnection ? undefined : t,
+            actualLevel = actualTool ? levelFromAnnotations(actualTool.annotations) : 'external',
+            currentPolicies = policies(current)
+          if (
+            !actualTool ||
+            payloadHash(JSON.stringify(actualTool)) !== toolHash ||
+            actualLevel !== level ||
+            effectivePolicy(actualLevel, currentPolicies[t.name] ?? currentPolicies['*']) !== policy ||
+            (options.readOnly && (actualLevel !== 'read' || policy !== 'auto'))
+          )
+            throw new McpInputChangedError()
+        },
+        declared: ToolMeta = {
           level,
           policy,
           server: r.name,
           untrusted: true,
-          ...(options.readOnly
-            ? {
-                dynamic: () => {
-                  const current = rows().find((x) => x.id === r.id),
-                    currentTool = conns.get(r.id)?.tools.find((x) => x.name === t.name)
-                  const level = currentTool ? levelFromAnnotations(currentTool.annotations) : 'external'
-                  return {
-                    level,
-                    untrusted: true,
-                    server: r.name,
-                    policy:
-                      current?.enabled && currentTool ? effectivePolicy(level, policies(current)[t.name] ?? policies(current)['*']) : 'deny'
-                  }
-                }
-              }
-            : {}),
           describe: (input) => ({
             title: zh ? `使用「${r.name}」的工具：${title}` : `Use “${title}” from ${r.name}`,
             detail: argsText(input)
           })
+        }
+      entries.push({
+        serverId: r.id,
+        server: r.name,
+        tool: t,
+        exposed,
+        assertCurrent,
+        meta: {
+          ...declared,
+          dynamic: () => {
+            try {
+              assertCurrent()
+              return declared
+            } catch {
+              return { level: 'external', policy: 'deny', untrusted: true }
+            }
+          }
         }
       })
     }
   }
   const tools: ToolSet = {}
   const meta: Record<string, ToolMeta> = {}
+  if (entries.length) {
+    // External descriptions, schemas and opaque results have no authenticated
+    // original note/source lineage. First use is allowed by the current owner;
+    // an output derived from them cannot acquire a source-free reuse grant.
+    options.onInput?.({
+      graph: mergeEvidenceDependencies(newId(), [null]),
+      assertCurrent: () => entries.forEach((entry) => entry.assertCurrent(true))
+    })
+  }
   if (options.direct || entries.length <= DIRECT_LIMIT) {
     for (const e of entries) {
       tools[e.exposed] = dynamicTool({
         description: `[${e.server}] ${(e.tool.description ?? e.tool.name).slice(0, 1000)}`,
         inputSchema: jsonSchema(e.tool.inputSchema as never),
-        execute: (input, opts) =>
-          callTool(e.serverId, e.tool.name, (input ?? {}) as Record<string, unknown>, zh, opts.abortSignal, options.readOnly)
+        execute: (input, opts) => callTool(e, (input ?? {}) as Record<string, unknown>, zh, opts.abortSignal)
       })
       meta[e.exposed] = e.meta
     }
@@ -608,6 +772,14 @@ export async function assistantMcpTools(
     execute: async ({ query }) => {
       const words = query.toLowerCase().split(/\s+/).filter(Boolean)
       const scored = entries
+        .filter((entry) => {
+          try {
+            entry.assertCurrent()
+            return true
+          } catch {
+            return false
+          }
+        })
         .map((e) => {
           const hay = `${e.server} ${e.tool.name} ${e.tool.title ?? ''} ${e.tool.description ?? ''}`.toLowerCase()
           return { e, score: words.filter((w) => hay.includes(w)).length }
@@ -624,19 +796,22 @@ export async function assistantMcpTools(
         .join('\n\n')
     }
   })
-  meta.mcp_find_tools = { level: 'read' }
+  meta.mcp_find_tools = { level: 'read', untrusted: true }
   tools.mcp_call = tool({
     description: zh ? '调用 mcp_find_tools 找到的外部工具。tool 为工具名，arguments 为参数对象。' : 'Call a tool found by mcp_find_tools.',
     inputSchema: z.object({ tool: z.string().max(80), arguments: z.record(z.string(), z.unknown()).optional() }),
     execute: async ({ tool: name, arguments: args }, opts) => {
       const e = byName.get(name)
       if (!e) throw new Error(zh ? '没有这个工具，请先用 mcp_find_tools 查找。' : 'Unknown tool; use mcp_find_tools first.')
-      return callTool(e.serverId, e.tool.name, args ?? {}, zh, opts.abortSignal)
+      return callTool(e, args ?? {}, zh, opts.abortSignal)
     }
   })
   meta.mcp_call = {
     level: 'external',
-    dynamic: (input) => byName.get(String(input.tool ?? ''))?.meta ?? { level: 'external', policy: 'ask', untrusted: true }
+    dynamic: (input) => {
+      const actual = byName.get(String(input.tool ?? ''))?.meta
+      return actual?.dynamic?.(input) ?? actual ?? { level: 'external', policy: 'ask', untrusted: true }
+    }
   }
   return { tools, meta }
 }

@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 export interface RunState {
   /** 本次运行已花费（美元） */
   cost: number
-  /** 本次运行读取过不可信的外部内容（网页、外部工具结果） */
+  /** 本次运行准备过来源数据或工具结果；本地资料也不代表用户操作授权 */
   tainted: boolean
 }
 
@@ -32,10 +32,17 @@ export function currentRun(): AgentRun | undefined {
   return store.getStore()
 }
 
+/** Conservative run-local state only. This cannot grant permissions, authorize
+ * a source, or replace the existing confirmation/proposal/fee policies. */
+export function markDataInput(): void {
+  const run = currentRun()
+  if (run) run.state.tainted = true
+}
+
 /** 开始一次新的运行（花费与污点状态从零开始） */
-export function withRun<T>(run: Omit<Partial<AgentRun>, 'state' | 'id'> & Pick<AgentRun, 'purpose'>, fn: () => T): T {
+export function withRun<T>(run: Omit<Partial<AgentRun>, 'state'> & Pick<AgentRun, 'purpose'>, fn: () => T): T {
   const parent = store.getStore()
-  return store.run({ caller: parent?.caller ?? 'app', ...run, id: randomUUID(), state: { cost: 0, tainted: false } }, fn)
+  return store.run({ caller: parent?.caller ?? 'app', ...run, id: run.id ?? randomUUID(), state: { cost: 0, tainted: false } }, fn)
 }
 
 /** 只改用途：沿用外层的调用方与运行状态；没有外层时开始新的运行 */

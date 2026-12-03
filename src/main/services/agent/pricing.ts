@@ -3,6 +3,7 @@ import { toUsd } from '@shared/money'
 import type { Budget } from '@shared/agent'
 import { getProviderRow } from '../ai/providers'
 import { getSettings } from '../settings'
+export { exceedsUsdBudget } from '@shared/money'
 
 // 价格与汇率（v0.7.5）：用户在「AI 模型」里填写的价格优先，否则用内置价格；标价币种按设置里的汇率换成美元记账。
 

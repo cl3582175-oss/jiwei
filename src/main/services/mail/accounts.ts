@@ -1,6 +1,7 @@
 import { eq, isNull } from 'drizzle-orm'
 import { MailSave, MAIL_PRESETS, type MailAccount, type MailInput } from '@shared/mail'
-import { getDb } from '../../db'
+import { getDb, getSqlite } from '../../db'
+import { payloadHash } from '../../db/derivedPayloads'
 import { mailAccounts, mailSeen } from '../../db/schema'
 import { emit } from '../../events'
 import { newId } from '../../lib/ids'
@@ -29,6 +30,39 @@ export function accountRow(id: string): Row {
   const r = getDb().select().from(mailAccounts).where(eq(mailAccounts.id, id)).get()
   if (!r || r.deletedAt || !r.enabled) throw new Error(tr('邮箱不可用或已停用', 'Mail account is unavailable or disabled'))
   return r
+}
+/** Connection and actual account configuration, never only a timestamp/id.
+ * Poll error status is operational and cannot invalidate its own reader. */
+export function captureMailAccountOwner(id: string) {
+  const db = getDb(),
+    connection = getSqlite(),
+    value = accountRow(id),
+    fingerprint = (row: Row) =>
+      payloadHash(
+        JSON.stringify([
+          row.id,
+          row.name,
+          row.preset,
+          row.host,
+          row.port,
+          row.tls,
+          row.username,
+          row.secretEnc,
+          row.enabled,
+          row.createdAt,
+          row.updatedAt,
+          row.deletedAt
+        ])
+      ),
+    expected = fingerprint(value)
+  return {
+    value,
+    snapshotHash: expected,
+    assertCurrent(): void {
+      if (getDb() !== db || getSqlite() !== connection || !connection.open || fingerprint(accountRow(id)) !== expected)
+        throw new Error('MAIL_ACCOUNT_INPUT_CHANGED')
+    }
+  }
 }
 export function accounts(): MailAccount[] {
   return getDb().select().from(mailAccounts).where(isNull(mailAccounts.deletedAt)).all().map(info)
@@ -92,12 +126,20 @@ export function setMailError(id: string, failed: boolean): void {
   mailChanged()
 }
 export async function testAccount(id: string): Promise<{ ok: boolean; message: string }> {
+  let owner: ReturnType<typeof captureMailAccountOwner> | undefined
   try {
+    owner = captureMailAccountOwner(id)
     await listMail({ accountId: id, limit: 1 })
+    owner.assertCurrent()
     setMailError(id, false)
     return { ok: true, message: tr('连接成功（只读）', 'Connected (read-only)') }
   } catch {
-    setMailError(id, true)
+    try {
+      owner?.assertCurrent()
+      if (owner) setMailError(id, true)
+    } catch {
+      /* A stale attempt cannot change the replacement account. */
+    }
     return { ok: false, message: tr('连接失败，请检查邮箱设置', 'Connection failed; check mailbox settings') }
   }
 }

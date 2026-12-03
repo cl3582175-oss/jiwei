@@ -1,7 +1,21 @@
+import { z } from 'zod'
+
 export type ComputeMode = 'auto' | 'cpu'
 export type RuntimeVariant = 'metal' | 'cpu' | 'vulkan' | 'cuda12' | 'cuda13'
 export type ComputeService = 'embedding' | 'recognition'
 export type ComputeBackend = 'cpu' | 'metal' | 'cuda' | 'vulkan'
+
+export const LocalRerankerActionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('choose'), sha256: z.string().regex(/^[a-fA-F0-9]{64}$/) }),
+  z.strictObject({ kind: z.literal('retry') }),
+  z.strictObject({ kind: z.literal('disable') })
+])
+export type LocalRerankerAction = z.infer<typeof LocalRerankerActionSchema>
+
+export type LocalRerankerProblem = 'cpu' | 'runtime' | 'calibration' | 'model' | 'changed' | 'storage' | 'startup'
+export type LocalRerankerStatus =
+  | { state: 'unsupported' | 'off' | 'loading' | 'ready'; configured: boolean }
+  | { state: 'unavailable'; configured: boolean; problem: LocalRerankerProblem }
 
 export interface GpuDevice {
   id: string

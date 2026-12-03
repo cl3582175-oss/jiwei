@@ -1,3 +1,5 @@
+import { Button } from '@/components/ui/shadcn-button'
+import { useTranslation } from 'react-i18next'
 import { useShallow } from 'zustand/react/shallow'
 import { useEffect } from 'react'
 import { usePanelRef } from 'react-resizable-panels'
@@ -20,6 +22,15 @@ import { usePanel } from '../assist/store'
  * 资料栏可拖动，默认按黄金比例 0.382；AI 面板未钉住时浮在右下角。
  */
 export function NotesView() {
+  const { t } = useTranslation()
+  const healthReturn = useApp((state) => state.healthReturn)
+  const showHealthReturn = useApp(
+    (state) =>
+      !!state.healthReturn &&
+      (state.healthReturn.ref.entityType === 'source'
+        ? state.sourceId === state.healthReturn.ref.entityId
+        : state.noteId === state.healthReturn.ref.entityId)
+  )
   const { noteId, sourceId, browserOpen, sourcePaneSize, setSourcePaneSize, sourceFocus } = useApp(
     useShallow((state) => ({
       noteId: state.noteId,
@@ -49,48 +60,62 @@ export function NotesView() {
   // 浏览器（v0.7.2）：独立工作区，不显示笔记分类与搜索栏；笔记按需出现在浏览器旁边
   if (browserOpen) return <BrowserWorkspace />
   return (
-    <div className="flex h-full">
-      <PageSidebar page="notes" auto={cramped} label={filterLabel}>
-        <NotesSidebar />
-      </PageSidebar>
-      <FloatingPanel flushLeft>
-        {left || pinned ? (
-          <Group
-            orientation="horizontal"
-            className="h-full"
-            onLayoutChanged={(layout) => layout.source && !focus && setSourcePaneSize(layout.source)}
+    <div className="flex h-full min-h-0 flex-col">
+      {healthReturn && showHealthReturn && (
+        <div className="shrink-0 px-3 py-2">
+          <Button
+            size="sm"
+            onClick={() => {
+              void useApp.getState().returnToHealth()
+            }}
           >
-            {left && (
-              <>
-                <Panel id="source" panelRef={sourceRef} defaultSize={`${sourcePaneSize}%`} minSize="20%" maxSize="70%">
-                  <div className="h-full" data-activity-area="source">
-                    {left}
-                  </div>
-                </Panel>
-                <Separator className="workspace-sep" />
-              </>
-            )}
-            <Panel id="main" minSize="30%">
-              <div className="h-full" data-activity-area="note">
-                {main}
-              </div>
-            </Panel>
-            {pinned && (
-              <>
-                <Separator className="workspace-sep" />
-                <Panel id="assist" defaultSize="28%" minSize="20%" maxSize="45%">
-                  <div className="h-full bg-sunken/40">
-                    <AiPanelBody pinned />
-                  </div>
-                </Panel>
-              </>
-            )}
-          </Group>
-        ) : (
-          main
-        )}
-        <AiPanelFloat />
-      </FloatingPanel>
+            {t('knowledgeHealth.overview.return')}
+          </Button>
+        </div>
+      )}
+      <div className="flex min-h-0 flex-1">
+        <PageSidebar page="notes" auto={cramped} label={filterLabel}>
+          <NotesSidebar />
+        </PageSidebar>
+        <FloatingPanel flushLeft>
+          {left || pinned ? (
+            <Group
+              orientation="horizontal"
+              className="h-full"
+              onLayoutChanged={(layout) => layout.source && !focus && setSourcePaneSize(layout.source)}
+            >
+              {left && (
+                <>
+                  <Panel id="source" panelRef={sourceRef} defaultSize={`${sourcePaneSize}%`} minSize="20%" maxSize="70%">
+                    <div className="h-full" data-activity-area="source">
+                      {left}
+                    </div>
+                  </Panel>
+                  <Separator className="workspace-sep" />
+                </>
+              )}
+              <Panel id="main" minSize="30%">
+                <div className="h-full" data-activity-area="note">
+                  {main}
+                </div>
+              </Panel>
+              {pinned && (
+                <>
+                  <Separator className="workspace-sep" />
+                  <Panel id="assist" defaultSize="28%" minSize="20%" maxSize="45%">
+                    <div className="h-full bg-sunken/40">
+                      <AiPanelBody pinned />
+                    </div>
+                  </Panel>
+                </>
+              )}
+            </Group>
+          ) : (
+            main
+          )}
+          <AiPanelFloat />
+        </FloatingPanel>
+      </div>
     </div>
   )
 }

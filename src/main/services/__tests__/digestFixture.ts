@@ -1,32 +1,50 @@
+import { tmpdir } from 'node:os'
+import { storedAssetPath } from '../assetPaths'
+import { openKnowledgeConnection } from '../../db/knowledgeConnection'
+import { registerPayloadFunctions } from '../../db/derivedPayloads'
 import { afterEach, beforeEach, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { getLoadablePath } from 'sqlite-vec'
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync, readdirSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { MockLanguageModelV4 } from 'ai/test'
 import type { LanguageModelV4CallOptions, LanguageModelV4StreamPart } from '@ai-sdk/provider'
+import { controlledContextProfile } from '../ai/__tests__/contextBudgetFixture'
 
 const f = vi.hoisted(() => ({
+  dir: '',
   sql: null as Database.Database | null,
   db: null as ReturnType<typeof drizzle> | null,
   model: null as MockLanguageModelV4 | null,
   calls: [] as string[],
+  logs: [] as unknown[],
   events: [] as { name: string; payload: Record<string, unknown> }[],
   listeners: new Map<string, Set<() => void>>(),
   language: 'zh-CN',
+  task: 'summary' as 'summary' | 'mindmap' | 'outline',
   recognition: { mode: 'off' as 'off' | 'cloud' | 'local', auto: false, figures: true, providerId: 'controlled', model: 'controlled' },
   vision: true,
+  context: 1_000_000,
+  pointsPerMap: 1,
   recognized: [] as number[],
   beforePage: async (_page: number): Promise<void> => {},
   parseResult: {
     segments: [] as { kind: string; text: string; locator: Record<string, string> }[],
     pages: [] as { page: number; need: 'scan' }[]
   },
-  beforeOutput: (_prompt: string, _map: boolean): void => {}
+  beforeOutput: (_prompt: string, _map: boolean): void => {},
+  native: false,
+  nativeFetch: null as typeof globalThis.fetch | null
 }))
 export { f }
-vi.mock('../../db', () => ({ getDb: () => f.db, getSqlite: () => f.sql }))
+vi.mock('../../db', async (original) => ({
+  ...(await original<object>()),
+  getDb: () => f.db,
+  getSqlite: () => f.sql,
+  assetsDir: () => join(f.dir, 'vault', 'assets'),
+  dataDir: () => join(f.dir, 'vault')
+}))
 vi.mock('../../events', () => ({
   emit: (name: string, payload: Record<string, unknown>) => {
     f.events.push({ name, payload })
@@ -40,6 +58,16 @@ vi.mock('../../events', () => ({
   }
 }))
 vi.mock('electron', () => ({
+  net: {
+    fetch: (...args: Parameters<typeof globalThis.fetch>) => {
+      if (!f.nativeFetch) throw new Error('Native digest transport is not configured')
+      return f.nativeFetch(...args)
+    }
+  },
+  // The controlled worker emits non-image sentinels; they carry no raster proof.
+  nativeImage: { createFromBuffer: () => ({ getSize: () => ({ width: 0, height: 0 }), isEmpty: () => true }) },
+  app: { getPath: () => f.dir, getAppPath: () => process.cwd(), once() {}, on() {} },
+  ipcMain: { on() {}, handle() {} },
   utilityProcess: {
     fork: () => {
       const listeners = new Map<string, (message: unknown) => void>()
@@ -66,7 +94,13 @@ vi.mock('electron', () => ({
     }
   }
 }))
-vi.mock('electron-log/main', () => ({ default: { warn: vi.fn(), error: vi.fn(), info: vi.fn() } }))
+vi.mock('electron-log/main', () => ({
+  default: {
+    warn: (...args: unknown[]) => f.logs.push(args),
+    error: (...args: unknown[]) => f.logs.push(args),
+    info: (...args: unknown[]) => f.logs.push(args)
+  }
+}))
 vi.mock('../device', () => ({ deviceId: () => 'controlled' }))
 vi.mock('../stats', () => ({ recordActivity: () => {} }))
 vi.mock('../docs', () => ({ initDoc: () => {}, replaceDoc: () => {} }))
@@ -86,12 +120,27 @@ vi.mock('../settings', () => ({
     }
   })
 }))
-vi.mock('../ai/model', () => ({ buildModel: () => ({ model: f.model!, maxOutputTokens: 8192 }) }))
-vi.mock('../ai/providers', () => ({
-  getProviderRow: () => ({ enabled: true, modelCaps: '{}', models: '["controlled"]' }),
-  capsFor: () => ({ vision: f.vision })
+vi.mock('../ai/model', async (original) => {
+  const actual = await original<typeof import('../ai/model')>()
+  return {
+    ...actual,
+    buildModel: (input: Parameters<typeof actual.buildModel>[0]) =>
+      f.native
+        ? actual.buildModel(input)
+        : { model: f.model!, maxOutputTokens: 8192, contextProfile: controlledContextProfile('controlled', f.context) }
+  }
+})
+vi.mock('../ai/providers', async (original) => {
+  const actual = await original<typeof import('../ai/providers')>()
+  return {
+    ...actual,
+    capsFor: () => ({ vision: f.vision }),
+    decryptKey: (...args: Parameters<typeof actual.decryptKey>) => (f.native ? 'controlled-native-test-key' : actual.decryptKey(...args))
+  }
+})
+vi.mock('../assets', () => ({
+  assetPath: (id: string, ext: string) => (f.dir ? storedAssetPath(join(f.dir, 'vault', 'assets'), id, ext) : `${id}.${ext}`)
 }))
-vi.mock('../assets', () => ({ assetPath: (id: string, ext: string) => `${id}.${ext}` }))
 vi.mock('../ai/localEmbedding', () => ({
   modelsDir: () => '.controlled-empty-model-cache',
   isInstalled: async () => false,
@@ -124,17 +173,35 @@ function output(opts: LanguageModelV4CallOptions) {
   }
   const prompt = opts.prompt
     .filter((p) => p.role === 'user')
-    .map((p) => JSON.stringify(p.content))
+    .flatMap((p) => (p.role === 'user' ? p.content.flatMap((c) => (c.type === 'text' ? [c.text] : [])) : []))
     .join('\n')
-  const map = /\[[^\]]+\]/.test(prompt) && !prompt.includes('## 1.')
+  const system = opts.prompt
+    .filter((p) => p.role === 'system')
+    .map((p) => p.content)
+    .join('\n')
+  const map = /5[～–]12/.test(system)
   f.calls.push(prompt)
   f.beforeOutput(prompt, map)
-  const id = /\[([^\s\]]+)/.exec(prompt)?.[1] ?? ''
+  const id = (map ? /^\[([^\s\]]+)/m.exec(prompt)?.[1] : /\{([0-9a-f-]{36})\}/.exec(prompt)?.[1]) ?? ''
   const markdown = '# 总结\n\n' + '这是一份用于验证后台任务真实落库路径的受控总结，包含核心结论与解释。'.repeat(3)
-  const result = map ? { topic: '主题', points: [{ text: '核心要点', segmentId: id }] } : { markdown }
+  const result = map
+    ? {
+        topic: '主题',
+        points: Array.from({ length: f.pointsPerMap }, () => ({ text: '核心要点'.repeat(f.pointsPerMap > 1 ? 12 : 1), segmentId: id }))
+      }
+    : f.task === 'mindmap'
+      ? { tree: { text: '主题', children: [{ text: '要点', segmentId: id }] } }
+      : f.task === 'outline'
+        ? { rows: [{ cue: '复习问题', body: '核心要点', segmentIds: [id] }] }
+        : { markdown }
   return opts.tools?.some((t) => t.type === 'function' && t.name === 'submit')
     ? { type: 'tool-call' as const, toolCallId: 'submit-1', toolName: 'submit', input: JSON.stringify(result) }
-    : { type: 'text' as const, text: map ? `# 主题\n- 核心要点 {${id}}` : markdown }
+    : {
+        type: 'text' as const,
+        text: map
+          ? `# 主题\n${Array.from({ length: f.pointsPerMap }, () => `- ${'核心要点'.repeat(f.pointsPerMap > 1 ? 12 : 1)} {${id}}`).join('\n')}`
+          : markdown
+      }
 }
 
 beforeEach(() => {
@@ -145,15 +212,36 @@ beforeEach(() => {
     .filter((p) => p.endsWith('.sql'))
     .sort())
     f.sql.exec(readFileSync(join(process.cwd(), 'resources/migrations', file), 'utf8'))
+  f.dir = mkdtempSync(join(tmpdir(), 'jiwei-digest-owned-'))
+  const vault = join(f.dir, 'vault')
+  mkdirSync(vault)
+  writeFileSync(join(vault, 'jiwei.db'), f.sql.serialize())
+  f.sql.close()
+  f.sql = openKnowledgeConnection(join(vault, 'jiwei.db'))
+  f.sql.loadExtension(getLoadablePath())
+  registerPayloadFunctions(f.sql)
+  writeFileSync(join(f.dir, 'jiwei-config.json'), JSON.stringify({ vaults: [{ id: 'fixture', name: 'Fixture', path: vault }] }))
   f.db = drizzle(f.sql)
+  f.sql.exec(
+    "INSERT INTO providers(id,kind,name,base_url,models,created_at,updated_at,updated_by) VALUES('controlled','custom','Controlled','https://controlled.invalid','[\"controlled\"]',1,1,'controlled')"
+  )
+  f.sql
+    .prepare('INSERT INTO settings(key,value) VALUES(?,?)')
+    .run('ai', JSON.stringify({ chat: { providerId: 'controlled', model: 'controlled' }, embedding: { mode: 'local' } }))
   f.calls = []
+  f.logs = []
   f.events = []
   f.listeners.clear()
   f.beforeOutput = () => {}
   f.beforePage = async () => {}
   f.language = 'zh-CN'
+  f.task = 'summary'
   f.recognition = { mode: 'off', auto: false, figures: true, providerId: 'controlled', model: 'controlled' }
   f.vision = true
+  f.context = 1_000_000
+  f.pointsPerMap = 1
+  f.native = false
+  f.nativeFetch = null
   f.recognized = []
   f.parseResult = { segments: [], pages: [] }
   f.model = new MockLanguageModelV4({
@@ -187,6 +275,10 @@ afterEach(async () => {
   vi.clearAllTimers()
   vi.useRealTimers()
   f.sql?.close()
+  if (f.dir) {
+    rmSync(f.dir, { recursive: true, force: true })
+    f.dir = ''
+  }
 })
 
 export async function source(attachment = true, count = 1): Promise<string[]> {
@@ -221,4 +313,11 @@ export async function settle(jobId: string) {
     if (['done', 'failed'].includes(row.status)) return row
   }
   throw new Error('Controlled job did not settle')
+}
+
+/** Opt in only when a test exercises the real original-input guarded parser. */
+export async function attestParserOriginal(): Promise<void> {
+  const assets = await vi.importActual<typeof import('../assets')>('../assets')
+  const ref = await assets.importBytes('controlled.pdf', 'application/pdf', Buffer.from('controlled-original-pdf'))
+  f.sql!.prepare("UPDATE sources SET asset_id=? WHERE id='source'").run(ref.id)
 }

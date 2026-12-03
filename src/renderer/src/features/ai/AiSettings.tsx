@@ -1,5 +1,6 @@
 import { SourceUpgradeSettings } from '../library/SourceUpgradeSettings'
 import { LocalComputeSettings } from './LocalComputeSettings'
+import { DocumentComponentSettings } from './DocumentComponentSettings'
 import { VoiceSettings } from '../recording/VoiceSettings'
 import { UiSettingsControls } from '../ui/UiSettings'
 import { useEffect, useState } from 'react'
@@ -38,6 +39,7 @@ import { confirm } from '@/components/ui/confirm'
 import { EffortPicker } from './EffortPicker'
 import { PriceChip } from './PriceEditor'
 import { ModelPicker } from './ModelPicker'
+import { createEmbeddingReindexActions } from './embeddingReindex'
 import { ContextChip } from './ContextChip'
 import { Switch } from '@/components/ui/switch'
 import { useRecognitionEvents } from '../workspace/RecognitionBar'
@@ -53,11 +55,13 @@ const errText = (e: unknown): string =>
 function ModelRow({
   p,
   model,
+  cloudEmbedding,
   onCaps,
   onRemove
 }: {
   p: ProviderInfo
   model: string
+  cloudEmbedding: boolean
   onCaps: (caps: Record<string, ModelCapsOverride>) => void
   onRemove: () => void
 }) {
@@ -91,6 +95,7 @@ function ModelRow({
       <PriceChip
         model={model}
         custom={p.modelCaps[model]?.price}
+        showEmbeddingTokenizer={cloudEmbedding}
         onSave={(price) => {
           set({ price })
           toast.success(t('spend.price.saved'))
@@ -140,7 +145,15 @@ function ModelRow({
   )
 }
 
-function ProviderCard({ p, defaultOpen }: { p: ProviderInfo; defaultOpen: boolean }) {
+function ProviderCard({
+  p,
+  defaultOpen,
+  cloudEmbeddingModel
+}: {
+  p: ProviderInfo
+  defaultOpen: boolean
+  cloudEmbeddingModel: string | null
+}) {
   const { t } = useTranslation()
   const qc = useQueryClient()
   const preset = PROVIDER_PRESETS[p.kind]
@@ -276,6 +289,7 @@ function ProviderCard({ p, defaultOpen }: { p: ProviderInfo; defaultOpen: boolea
                   key={m}
                   p={p}
                   model={m}
+                  cloudEmbedding={cloudEmbeddingModel === m}
                   onCaps={(c) => void setCaps(c)}
                   onRemove={() => void setModels(p.models.filter((x) => x !== m))}
                 />
@@ -327,8 +341,17 @@ function EmbeddingSection() {
   const { data: providers = [] } = useProviders()
   if (!s || !st) return null
   const dimension = /returned (\d+) dimensions/.exec(st.message ?? '')?.[1]
-  const embeddingError = dimension ? t('readyEmbeddingDimension', { dim: Number(dimension) }) : st.message
+  const embeddingError =
+    st.message === 'CLOUD_EMBEDDING_VERIFICATION_FAILED'
+      ? t('ai.emb.cloudVerificationFailed')
+      : dimension
+        ? t('readyEmbeddingDimension', { dim: Number(dimension) })
+        : st.message
   const mode = s.ai.embedding.mode
+  const reindex = createEmbeddingReindexActions(
+    () => api.embedding.reindex(),
+    (error) => toast.error(errText(error))
+  )
   const install = async (): Promise<void> => {
     try {
       await api.embedding.installLocal()
@@ -337,12 +360,15 @@ function EmbeddingSection() {
     }
   }
   const setEmb = (patch: Partial<typeof s.ai.embedding>): void => {
-    update.mutate({ ai: { ...s.ai, embedding: { ...s.ai.embedding, ...patch } } })
-    setTimeout(() => void api.embedding.reindex(), 300)
+    void update
+      .mutateAsync((current) => ({ ai: { ...current.ai, embedding: { ...current.ai.embedding, ...patch } } }))
+      .then(reindex.schedule, (error) => toast.error(errText(error)))
   }
   const cloudProviders = providers.filter(
     (p) => PROVIDER_PRESETS[p.kind].embeddingModels?.length || p.kind === 'custom' || p.kind === 'ollama'
   )
+  const cloudProvider = cloudProviders.find((p) => p.id === s.ai.embedding.providerId)
+  const cloudModels = cloudProvider ? PROVIDER_PRESETS[cloudProvider.kind].embeddingModels : undefined
 
   return (
     <section className="space-y-3">
@@ -352,9 +378,10 @@ function EmbeddingSection() {
       </h4>
       <p className="text-xs leading-relaxed text-muted">{t('ai.kbDesc')}</p>
       <div className="inline-flex rounded-lg border border-border bg-sunken p-0.5">
-        {(['local', 'cloud'] as const).map((m) => (
+        {(['off', 'local', 'cloud'] as const).map((m) => (
           <button
             key={m}
+            aria-pressed={mode === m}
             onClick={() => m !== mode && setEmb({ mode: m })}
             className={cn(
               'h-7 rounded-md px-3 text-xs transition-all',
@@ -393,7 +420,7 @@ function EmbeddingSection() {
                 <Check className="size-3.5" />
                 {t('ai.emb.ready', { indexed: st.indexed, total: st.total })}
               </span>
-              <Button size="sm" variant="ghost" onClick={() => void api.embedding.reindex()}>
+              <Button size="sm" variant="ghost" onClick={() => void reindex.run()}>
                 <RefreshCw />
                 {t('ai.emb.reindex')}
               </Button>
@@ -408,7 +435,7 @@ function EmbeddingSection() {
             </div>
           )}
         </div>
-      ) : (
+      ) : mode === 'cloud' ? (
         <div className="space-y-2 rounded-xl border border-border bg-surface p-4">
           <p className="text-2xs leading-relaxed text-subtle">{t('ai.emb.cloudDesc')}</p>
           <div className="flex gap-2">
@@ -432,22 +459,52 @@ function EmbeddingSection() {
             </select>
             <Input
               className="h-8 flex-1 font-mono text-xs"
+              aria-label={t('ai.emb.model')}
+              list={cloudModels?.length ? 'embedding-models' : undefined}
               value={s.ai.embedding.model ?? ''}
               onChange={(e) => update.mutate({ ai: { ...s.ai, embedding: { ...s.ai.embedding, model: e.target.value || null } } })}
-              onBlur={() => void api.embedding.reindex()}
+              onBlur={() => void reindex.run()}
               placeholder={t('ai.emb.model')}
             />
+            <datalist id="embedding-models">
+              {cloudModels?.map((model) => (
+                <option key={model} value={model} />
+              ))}
+            </datalist>
           </div>
           {st.state === 'error' && (
             <p role="alert" className="text-2xs text-danger">
               {embeddingError}
             </p>
           )}
+          {st.state === 'starting' && <p className="text-2xs text-subtle">{t('ai.emb.cloudWaiting')}</p>}
+          {s.ai.embedding.providerId && s.ai.embedding.model && (st.state === 'starting' || st.state === 'error') && (
+            <Button size="sm" variant="ghost" onClick={() => void reindex.run()}>
+              <RefreshCw />
+              {t('ai.emb.cloudVerify')}
+            </Button>
+          )}
           {st.state === 'ready' && st.total > 0 && (
             <p className="text-2xs text-subtle">{t('ai.emb.ready', { indexed: st.indexed, total: st.total })}</p>
           )}
         </div>
-      )}
+      ) : null}
+      {(['modelQueryRewrite', 'modelAnswerSupport'] as const).map((setting) => (
+        <label key={setting} className="flex items-start justify-between gap-3">
+          <span>
+            <span className="text-sm text-fg">{t(`ai.${setting}`)}</span>
+            <span className="mt-1 block text-xs leading-relaxed text-muted">{t(`ai.${setting}Help`)}</span>
+          </span>
+          <Switch
+            checked={s.retrieval[setting]}
+            disabled={update.isPending}
+            aria-label={t(`ai.${setting}`)}
+            onCheckedChange={(checked) =>
+              void update.mutateAsync({ retrieval: { [setting]: checked } }).catch((error) => toast.error(errText(error)))
+            }
+          />
+        </label>
+      ))}
       <SourceUpgradeSettings />
     </section>
   )
@@ -879,7 +936,12 @@ export function AiSettingsTab() {
         )}
         <div className="space-y-2">
           {providers.map((p) => (
-            <ProviderCard key={p.id} p={p} defaultOpen={p.id === justAdded || (!p.hasKey && PROVIDER_PRESETS[p.kind].needsKey)} />
+            <ProviderCard
+              key={p.id}
+              p={p}
+              defaultOpen={p.id === justAdded || (!p.hasKey && PROVIDER_PRESETS[p.kind].needsKey)}
+              cloudEmbeddingModel={s.ai.embedding.mode === 'cloud' && s.ai.embedding.providerId === p.id ? s.ai.embedding.model : null}
+            />
           ))}
         </div>
       </section>
@@ -902,6 +964,7 @@ export function AiSettingsTab() {
 
       <UiSettingsControls />
       <LocalComputeSettings />
+      <DocumentComponentSettings />
       <EmbeddingSection />
       <TranscriptionSection />
       <VoiceSettings />

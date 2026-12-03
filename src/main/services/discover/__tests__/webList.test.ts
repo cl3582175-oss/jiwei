@@ -1,23 +1,37 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import Database from 'better-sqlite3'
+import type Database from 'better-sqlite3'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { drizzle } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
 import { getLoadablePath } from 'sqlite-vec'
 import * as schema from '../../../db/knowledgeSchema'
 import type { DB } from '../../../db'
-const env = vi.hoisted(() => ({ db: null as DB | null, blocked: [] as string[], requests: [] as RequestInit[] }))
-vi.mock('electron', () => ({
-  app: { isPackaged: false },
-  net: {
-    fetch: (url: string, options: RequestInit) => {
-      env.requests.push(options)
-      return fetch(url, options)
-    }
-  }
+const env = vi.hoisted(() => ({
+  db: null as DB | null,
+  sqlite: null as Database.Database | null,
+  directory: '',
+  blocked: [] as string[],
+  requests: [] as RequestInit[]
 }))
-vi.mock('../../../db', () => ({ getDb: () => env.db }))
+vi.mock('electron', async () => {
+  const { requestFromFetch } = await import('../../../lib/__tests__/electronRequestFixture')
+  const transport = (url: string, options: RequestInit) => {
+    env.requests.push(options)
+    const transportUrl = new URL(url)
+    if (transportUrl.hostname === 'localhost') transportUrl.hostname = '127.0.0.1'
+    return fetch(transportUrl, options)
+  }
+  return { app: { isPackaged: false, getPath: () => env.directory }, net: { fetch: transport, request: requestFromFetch(transport) } }
+})
+vi.mock('../../../db', async (original) => ({
+  ...(await original<object>()),
+  getDb: () => env.db,
+  getSqlite: () => env.sqlite
+}))
 vi.mock('../../settings', () => ({ getSettings: () => ({ browser: { aiBlockedSites: env.blocked } }) }))
 vi.mock('../../agent/audit', () => ({ audit: vi.fn() }))
 vi.mock('../../jobs', () => ({ enqueue: vi.fn(), registerJobKind: vi.fn(), cancelJob: vi.fn() }))
@@ -26,9 +40,17 @@ vi.mock('../../../events', () => ({ emit: vi.fn() }))
 vi.mock('../../../lib/messages', () => ({ tr: (_zh: string, en: string) => en }))
 import { saveFeed, refreshFeed, listFeeds } from '../feeds'
 import { fetchWebText } from '../../webText'
+import { openKnowledgeConnection } from '../../../db/knowledgeConnection'
+import { captureCandidateEvidence } from '../candidateEvidence'
 let db: Database.Database, server: Server, url: string, revision: number
 beforeEach(async () => {
-  db = new Database(':memory:')
+  env.directory = mkdtempSync(join(tmpdir(), 'jiwei-web-list-'))
+  db = openKnowledgeConnection(join(env.directory, 'jiwei.db'))
+  env.sqlite = db
+  writeFileSync(
+    join(env.directory, 'jiwei-config.json'),
+    JSON.stringify({ dataDir: env.directory, vaults: [{ id: 'web-list-fixture', name: 'Fixture', path: env.directory }] })
+  )
   db.loadExtension(getLoadablePath())
   env.db = drizzle(db, { schema })
   migrate(env.db, { migrationsFolder: 'resources/migrations' })
@@ -36,12 +58,19 @@ beforeEach(async () => {
   env.requests = []
   revision = 1
   server = createServer((req, res) => {
+    if (req.url === '/redirect-list') {
+      res.writeHead(302, { Location: `http://localhost:${(server.address() as AddressInfo).port}/list` }).end()
+      return
+    }
     if (req.url === '/redirect') {
       res.writeHead(302, { Location: 'https://blocked.example/list' }).end()
       return
     }
     res.setHeader('Content-Type', 'text/html')
-    if (req.url === '/large') { res.end(`<html><body>${'Visible '.repeat(4000)}</body></html>`); return }
+    if (req.url === '/large') {
+      res.end(`<html><body>${'Visible '.repeat(4000)}</body></html>`)
+      return
+    }
     res.end(
       `<html><head><title>Announcements</title></head><body><article><h1>Public announcements</h1><p>${'Institution information. '.repeat(40)}</p></article><nav><ul>${Array.from({ length: 15 }, (_, i) => `<li><a href="/article/${i}">Announcement ${i}: revision ${revision}</a> 2026-10-12</li>`).join('')}</ul></nav><script>SECRET_SCRIPT</script></body></html>`
     )
@@ -52,6 +81,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await new Promise<void>((r, reject) => server.close((e) => (e ? reject(e) : r())))
   db.close()
+  rmSync(env.directory, { recursive: true, force: true })
 })
 it.each(['web', 'rss'] as const)(
   'monitors visible list through %s path, baseline sends no old items and a change creates one page snapshot',
@@ -91,3 +121,15 @@ it('retains the existing 20000-character cap for visible HTML', async () => {
   expect(page.text).toHaveLength(20000)
   expect(page.text.startsWith('Visible Visible')).toBe(true)
 }, 10000)
+
+it('retains the actual redirected observation site when a public list becomes a daily candidate', async () => {
+  const feed = saveFeed({ url: url.replace('/list', '/redirect-list'), kind: 'web', title: 'Redirected list', enabled: true, goalId: null })
+  await refreshFeed(feed.id)
+  revision = 2
+  await refreshFeed(feed.id)
+  const row = db.prepare('SELECT id FROM feed_items').get() as { id: string }
+  expect(row).toBeTruthy()
+  expect(captureCandidateEvidence(row.id)).not.toBeNull()
+  env.blocked = ['localhost']
+  expect(captureCandidateEvidence(row.id)).toBeNull()
+}, 20000)

@@ -3,10 +3,14 @@ import { f } from './digestFixture'
 import { enqueue, listJobs } from '../jobs'
 import { replenish, registerVariantJobs } from '../mistakesVariants'
 import { registerJobKinds } from '../jobKinds'
+import { sealMistakeEvidence } from '../mistakeEvidence'
 
 function mistake() {
-  f.sql!.exec(`INSERT INTO mistakes(id,source_kind,question,concepts,created_at,updated_at,updated_by)
-    VALUES('controlled-mistake','manual','Explain the core concept','["concept"]',1,7,'controlled')`)
+  f.sql!.transaction(() => {
+    f.sql!.exec(`INSERT INTO mistakes(id,source_kind,question,concepts,created_at,updated_at,updated_by)
+      VALUES('controlled-mistake','manual','Explain the core concept','["concept"]',1,7,'controlled')`)
+    sealMistakeEvidence('controlled-mistake', { inputOrigin: 'user' })
+  })()
   registerVariantJobs()
 }
 
@@ -31,9 +35,14 @@ it('new manual variants enter the user lane while old payloads stay in backgroun
 
 it('normal parsing and fetching use the user lane while parser upgrades stay in background', () => {
   registerJobKinds()
-  const normal = enqueue('source.segment', { sourceId: 'normal' })
-  const upgrade = enqueue('source.segment', { sourceId: 'upgrade', upgrade: true })
-  const fetch = enqueue('source.fetch', { sourceId: 'fetch' })
+  // Guarded queue intent now requires real source ownership at enqueue. These
+  // fixtures test lane selection only; do not start parsers/network transports.
+  for (const id of ['normal', 'upgrade', 'fetch'])
+    f.sql!.prepare("INSERT INTO sources(id,title,kind,accessed_at,created_at,updated_at) VALUES(?,'Lane fixture','file',1,1,1)").run(id)
+  const opts = { runAfter: Date.now() + 60_000 }
+  const normal = enqueue('source.segment', { sourceId: 'normal' }, opts)
+  const upgrade = enqueue('source.segment', { sourceId: 'upgrade', upgrade: true }, opts)
+  const fetch = enqueue('source.fetch', { sourceId: 'fetch' }, opts)
   const lanes = listJobs()
   expect(lanes.find((job) => job.id === normal)?.lane).toBe('user')
   expect(lanes.find((job) => job.id === upgrade)?.lane).toBe('background')

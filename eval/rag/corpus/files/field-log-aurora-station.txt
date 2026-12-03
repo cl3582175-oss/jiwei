@@ -1,0 +1,29 @@
+AURORA STATION FIELD LOG — fictional evaluation sample, not real data.
+Station: Aurora Station, a research outpost on the fictional Kestrel Plateau.
+Logkeeper: Dr. Imogen Vale
+
+2026-01-08  Arrival. Team of six reached Aurora Station after a 14-hour snowcat crossing. Outside temperature -31 C. The diesel generator G2 refused to start; switched to the solar-battery bank.
+
+2026-01-19  Installed the lichen growth chambers LC-1 through LC-4. Chamber LC-3 shows a humidity drift of 6 percent per day; flagged for recalibration.
+
+2026-02-03  First aurora spectrum captured with the Halden spectrometer. Dominant emission line at 557.7 nm (green oxygen line). Exposure time 42 seconds.
+
+2026-02-14  Storm day. Wind gusts peaked at 118 km/h. Nobody left the main module. Replaced the anemometer cup assembly afterwards.
+
+2026-02-27  Supply drop delayed by nine days because the airstrip was buried under drift snow. Rationed fresh water to 7 litres per person per day.
+
+2026-03-11  Discovered a colony of snow algae (Chlamydomonas-like, red pigment) near the east ridge. Samples stored at -80 C under batch code SA-2203.
+
+2026-03-29  The magnetometer recorded a geomagnetic disturbance with Kp index 7. Radio blackout lasted 3 hours 20 minutes.
+
+2026-04-16  Equipment audit: the backup drone Petrel-2 has a cracked propeller and must NOT be flown until the spare arrives. Petrel-1 remains airworthy.
+
+2026-05-02  Lichen chamber LC-3 recalibrated by technician Oskar Lindqvist. Humidity drift reduced to 0.4 percent per day.
+
+2026-05-21  Midnight sun season begins; aurora observations are suspended until late August because the sky never gets dark enough.
+
+2026-06-30  Mid-season review. Total aurora spectra collected: 64. Total snow algae samples: 23. Generator G2 replaced by a new unit G3.
+
+2026-08-24  Aurora observations resumed. First post-summer spectrum shows a rare red line at 630.0 nm.
+
+2026-09-12  Departure preparations. The station will be left in hibernation mode; heating set point lowered to 5 C.

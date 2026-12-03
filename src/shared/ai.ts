@@ -250,6 +250,8 @@ export interface ModelPrice {
   input: number
   cachedInput?: number
   output: number
+  /** Maximum charge in this currency for one remote embedding tokenizer request. */
+  embeddingTokenizer?: number
   offPeak?: 'deepseek'
 }
 

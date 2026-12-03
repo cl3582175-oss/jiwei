@@ -1,8 +1,8 @@
-import { memoryBlocked } from './attachmentsAccess'
+import { memoryBlocked, attachmentHistoryReadable } from './attachmentsAccess'
 import { z } from 'zod'
 import { and, asc, desc, eq, gt, isNull } from 'drizzle-orm'
 import log from 'electron-log/main'
-import { getDb } from '../db'
+import { getDb, getSqlite } from '../db'
 import { chatProjects, conversations, messages, notes } from '../db/schema'
 import { profileDb } from '../db/profile'
 import { newId } from '../lib/ids'
@@ -10,7 +10,7 @@ import { emit } from '../events'
 import { classifyEdit, isConceptLike, looksSensitive, normConcept, similarity } from '../lib/learner'
 import { nodeText } from '../lib/derive'
 import { embedText } from '@shared/embeds'
-import type { ContextPacket } from '@shared/context'
+import type { Anchor, ContextPacket } from '@shared/context'
 import type { DocNode, Memory, Proposal } from '@shared/types'
 import { getSettings } from './settings'
 import { listBlocks } from './docs'
@@ -29,6 +29,19 @@ import { recordConcept } from './learner'
 import { quickModel, structured } from './ai/structured'
 import { listSkills } from './ai/skills'
 import { conversationProject, memoryProjectId } from './ai/memoryScope'
+import { memoryEvidenceGraph } from './memoryEvidence'
+import { currentRepresentationVault } from './ai/requestReader'
+import {
+  messageEvidenceDependencies,
+  messageContextNeedsEvidence,
+  mergeEvidenceDependencies,
+  historyEvidenceDependenciesReadable,
+  captureRootMetadataDependencies
+} from './ai/evidenceDependencies'
+import { EvidenceDependencyGraphSchema, type EvidenceDependencyGraph } from '@shared/ragCore'
+import { createKnowledgeAccess } from './knowledgeHealth/access'
+import { payloadHash } from '../db/derivedPayloads'
+import { chatStorage } from './ai/chatStorage'
 
 // 记忆 v2：让积微在后台“越用越懂你”。设计见 docs/design/v0.3-agent.md §5。
 //   ① 对话安静下来后整理：新增 / 更新 / 作废记忆（参考 Mem0 的 ADD / UPDATE / DELETE / NONE 流程），
@@ -79,10 +92,45 @@ export function scheduleExtract(conversationId: string): void {
   )
 }
 
-/** 选区“解释”这个词：不需要模型，立即记一次“请求解释” */
-export function noteExplainRequest(conversationId: string, quote: string | undefined): void {
+/** A user selection is stored input metadata, not a verified source quotation.
+ * Its actual owner/ancestry still controls later reuse of the immediate signal. */
+export function noteExplainRequest(
+  conversationId: string,
+  quote: string | undefined,
+  origin?: Anchor,
+  input?: { graph: EvidenceDependencyGraph; assertCurrent(): void }
+): void {
   if (!quote || !isConceptLike(quote) || !getMemorySettings().autoLearn) return
-  recordConcept(quote, 'asked', { conversationId })
+  input?.assertCurrent()
+  const opened = currentRepresentationVault(),
+    artifactRef = newId(),
+    parents: (EvidenceDependencyGraph | null)[] = input ? [input.graph] : []
+  if (origin?.parentType === 'note' || origin?.parentType === 'source') {
+    parents.push(
+      captureRootMetadataDependencies(
+        opened,
+        artifactRef,
+        { vaultId: opened.vaultId, entityType: origin.parentType, entityId: origin.parentId },
+        { view: 'user_selection', origin, quote },
+        conversationId
+      )
+    )
+  } else if (origin?.parentType === 'message') {
+    const parent = chatStorage(opened.connection).message(origin.parentId)
+    parents.push(
+      parent?.role === 'assistant' &&
+        parent.status === 'done' &&
+        parent.conversationId === origin.ownerId &&
+        attachmentHistoryReadable(parent.context, conversationId, opened.connection)
+        ? messageEvidenceDependencies(parent.context, parent.id, opened.connection)
+        : null
+    )
+  } else parents.push(null)
+  recordConcept(quote, 'asked', {
+    conversationId,
+    vaultId: opened.vaultId,
+    evidenceDependencies: mergeEvidenceDependencies(artifactRef, parents)
+  })
 }
 
 const ExtractSchema = z.object({
@@ -157,7 +205,8 @@ export function learnFromConversation(conversationId: string): Promise<{ added: 
 async function extract(conversationId: string): Promise<{ added: number; concepts: number; episode: boolean }> {
   const none = { added: 0, concepts: 0, episode: false }
   if (stopped || !getMemorySettings().autoLearn) return none
-  const db = getDb()
+  const db = getDb(),
+    connection = getSqlite()
   const conv = db.select().from(conversations).where(eq(conversations.id, conversationId)).get()
   if (!conv || conv.deletedAt || conv.incognito || memoryBlocked(conversationId)) return none
   const project = conversationProject(conversationId)
@@ -180,7 +229,16 @@ async function extract(conversationId: string): Promise<{ added: number; concept
     scheduleExtract(conversationId)
     return none
   }
-  const msgs = rows.filter((m) => m.content && (m.role === 'user' || m.status === 'done')).slice(-MAX_MESSAGES)
+  const msgs = rows
+    .filter(
+      (m) =>
+        m.content &&
+        ((m.role === 'user' && !messageContextNeedsEvidence(m.context)) ||
+          (m.status === 'done' &&
+            !!messageEvidenceDependencies(m.context, m.id, connection) &&
+            attachmentHistoryReadable(m.context, conversationId, connection)))
+    )
+    .slice(-MAX_MESSAGES)
   const done = (): void => {
     const last = rows.at(-1)?.createdAt
     if (last)
@@ -205,7 +263,7 @@ async function extract(conversationId: string): Promise<{ added: number; concept
     .map((m) => {
       if (m.role === 'assistant')
         return `${zh ? '助手' : 'Assistant'}：${clip(m.content.replace(/<external-data\b[^>]*>[\s\S]*?<\/external-data>/gi, ''), 600)}`
-      const pointed = pointedText(m.context)
+      const pointed = attachmentHistoryReadable(m.context, conversationId) ? pointedText(m.context) : ''
       return `${zh ? '用户' : 'User'}：${clip(m.content, 1200)}${pointed ? `\n  （${zh ? '指着' : 'pointing at'}：${pointed}）` : ''}`
     })
     .join('\n')
@@ -215,18 +273,60 @@ async function extract(conversationId: string): Promise<{ added: number; concept
     .filter((m) => m.role === 'user')
     .map((m) => m.content)
     .join(' ')
-  const candidates = candidateMemories(userText, projectId)
+  const candidates = candidateMemories(userText, projectId).filter((memory) => !!memoryEvidenceGraph(memory, conversationId))
   const refs = new Map(candidates.map((m, i) => [`m${i + 1}`, m]))
   const episodeKey = `conv:${conversationId}`
   const prevEpisode = pdb
-    .prepare("SELECT content FROM memories WHERE kind = 'episode' AND key = ? AND project_id IS ?")
-    .get(episodeKey, projectId) as { content: string } | undefined
+    .prepare("SELECT id FROM memories WHERE kind = 'episode' AND key = ? AND project_id IS ?")
+    .get(episodeKey, projectId) as { id: string } | undefined
+  const previousEpisode = prevEpisode ? getMemory(prevEpisode.id) : null,
+    retainedEpisode = previousEpisode && memoryEvidenceGraph(previousEpisode, conversationId) ? previousEpisode : null,
+    opened = currentRepresentationVault(),
+    dependencies = mergeEvidenceDependencies(newId(), [
+      ...msgs
+        .filter((message) => message.role === 'assistant' || messageContextNeedsEvidence(message.context))
+        .map((message) => messageEvidenceDependencies(message.context, message.id, opened.connection)),
+      ...candidates.map((memory) => memoryEvidenceGraph(memory, conversationId)),
+      ...(retainedEpisode ? [memoryEvidenceGraph(retainedEpisode, conversationId)] : [])
+    ])
+  const guard = (): void => {
+    if (getDb() !== db || getSqlite() !== opened.connection || stopped || memoryBlocked(conversationId))
+      throw new Error('MEMORY_INPUT_UNAVAILABLE')
+    if (!historyEvidenceDependenciesReadable(JSON.stringify({ evidenceDependencies: dependencies }), conversationId, opened.connection))
+      throw new Error('MEMORY_INPUT_UNAVAILABLE')
+    const current = db.select().from(conversations).where(eq(conversations.id, conversationId)).get()
+    if (
+      !current ||
+      current.deletedAt ||
+      current.incognito ||
+      current.projectId !== conv.projectId ||
+      memoryProjectId(conversationId) !== projectId
+    )
+      throw new Error('MEMORY_INPUT_UNAVAILABLE')
+    for (const message of msgs) {
+      const actual = db.select().from(messages).where(eq(messages.id, message.id)).get()
+      if (
+        !actual ||
+        actual.content !== message.content ||
+        actual.context !== message.context ||
+        actual.steps !== message.steps ||
+        ((message.role === 'assistant' || messageContextNeedsEvidence(message.context)) &&
+          !attachmentHistoryReadable(message.context, conversationId))
+      )
+        throw new Error('MEMORY_INPUT_UNAVAILABLE')
+    }
+    for (const memory of [...candidates, ...(retainedEpisode ? [retainedEpisode] : [])]) {
+      const actual = getMemory(memory.id)
+      if (!actual || actual.content !== memory.content || actual.status !== memory.status || !memoryEvidenceGraph(actual, conversationId))
+        throw new Error('MEMORY_INPUT_UNAVAILABLE')
+    }
+  }
   const profile = getUserProfile()
 
   const prompt = [
     profile.avoid ? `${zh ? '个人档案“请避免”' : 'Please avoid'}：${profile.avoid}` : '',
     `${zh ? '已有记忆' : 'Existing memories'}：\n${candidates.length ? candidates.map((m, i) => `m${i + 1} [${m.kind}${m.origin === 'user' ? (zh ? '，用户写的' : ', user-written') : ''}] ${m.content}`).join('\n') : zh ? '（无）' : '(none)'}`,
-    prevEpisode ? `${zh ? '这次对话已有的学习经历' : 'Existing episode for this conversation'}：${prevEpisode.content}` : '',
+    retainedEpisode ? `${zh ? '这次对话已有的学习经历' : 'Existing episode for this conversation'}：${retainedEpisode.content}` : '',
     `${zh ? '对话标题' : 'Title'}：${conv.title}`,
     `${zh ? '新的对话内容' : 'New messages'}：\n${transcript}`
   ]
@@ -239,7 +339,8 @@ async function extract(conversationId: string): Promise<{ added: number; concept
     model: quickModel(providerId, model),
     system: zh ? RULES_ZH : RULES_EN,
     prompt,
-    schema: ExtractSchema
+    schema: ExtractSchema,
+    guard
   })
   if (stopped) return none
   // 模型调用期间用户可能移出项目、切换记忆模式或删除项目/对话。旧请求不能重新写回被清理的范围。
@@ -254,7 +355,15 @@ async function extract(conversationId: string): Promise<{ added: number; concept
     memoryBlocked(conversationId)
   )
     return none
-  const result = apply(out, refs, { conversationId, episodeKey, projectId, lastMessageId: msgs.at(-1)?.id })
+  guard()
+  const result = apply(out, refs, {
+    conversationId,
+    episodeKey,
+    projectId,
+    lastMessageId: msgs.at(-1)?.id,
+    vaultId: opened.vaultId,
+    dependencies
+  })
   done()
   log.info('[memory] learned from conversation', conversationId, result)
   return result
@@ -291,7 +400,14 @@ function candidateMemories(text: string, projectId: string | null): Memory[] {
 function apply(
   out: Extract,
   refs: Map<string, Memory>,
-  ev: { conversationId: string; episodeKey: string; projectId: string | null; lastMessageId?: string }
+  ev: {
+    conversationId: string
+    episodeKey: string
+    projectId: string | null
+    lastMessageId?: string
+    vaultId: string
+    dependencies: EvidenceDependencyGraph
+  }
 ): { added: number; concepts: number; episode: boolean } {
   const db = profileDb()
   const learned: Memory[] = []
@@ -307,7 +423,13 @@ function apply(
       const saved = saveMemory(
         { kind: m.kind ?? 'preference', content, sensitive },
         'ai',
-        { conversationId: ev.conversationId, messageId: ev.lastMessageId, quote: m.quote },
+        {
+          conversationId: ev.conversationId,
+          messageId: ev.lastMessageId,
+          quote: m.quote,
+          vaultId: ev.vaultId,
+          evidenceDependencies: ev.dependencies
+        },
         { silent: true, projectId: ev.projectId }
       )
       // 已存在的相同记忆只会刷新时间，不算新记住
@@ -318,12 +440,17 @@ function apply(
     // 用户亲手写的、钉住的记忆，AI 不改也不作废，只能印证
     if (!target || target.origin !== 'ai' || target.pinned) continue
     if (m.op === 'update' && m.content?.trim() && m.content.trim() !== target.content) {
-      db.prepare('UPDATE memories SET content = ?, evidence = ?, updated_at = ? WHERE id = ? AND project_id IS ?').run(
-        m.content.trim(),
-        JSON.stringify({ conversationId: ev.conversationId, quote: m.quote, previous: target.content }),
-        Date.now(),
-        target.id,
-        ev.projectId
+      saveMemory(
+        { id: target.id, kind: target.kind, content: m.content.trim() },
+        'ai',
+        {
+          conversationId: ev.conversationId,
+          quote: m.quote,
+          previous: target.content,
+          vaultId: ev.vaultId,
+          evidenceDependencies: ev.dependencies
+        },
+        { silent: true, projectId: ev.projectId }
       )
       learned.push(getMemory(target.id)!)
     } else if (m.op === 'invalidate') {
@@ -339,14 +466,22 @@ function apply(
 
   let concepts = 0
   for (const c of out.concepts)
-    if (recordConcept(c.name, c.signal, { conversationId: ev.conversationId, note: c.note }, { silent: true })) concepts++
+    if (
+      recordConcept(
+        c.name,
+        c.signal,
+        { conversationId: ev.conversationId, note: c.note, vaultId: ev.vaultId, evidenceDependencies: ev.dependencies },
+        { silent: true }
+      )
+    )
+      concepts++
 
   const episode = out.episode?.trim()
   if (episode)
     saveMemory(
       { kind: 'episode', key: ev.episodeKey, content: episode },
       'ai',
-      { conversationId: ev.conversationId },
+      { conversationId: ev.conversationId, vaultId: ev.vaultId, evidenceDependencies: ev.dependencies },
       { silent: true, projectId: ev.projectId }
     )
 
@@ -418,19 +553,54 @@ export function recordProposalDecision(p: Proposal, opIndex: number, decision: '
   if (!op || op.op === 'delete_block') return
   const before = clip(opText(op, p.embeds), 2000)
   if (!before) return
+  const id = newId(),
+    opened = currentRepresentationVault(),
+    stored = opened.connection.prepare('SELECT ops FROM proposals WHERE id=? AND note_id=?').get(p.id, p.noteId) as
+      { ops: string } | undefined,
+    parsed = stored ? EvidenceDependencyGraphSchema.safeParse(JSON.parse(stored.ops).evidenceDependencies) : null,
+    graph = mergeEvidenceDependencies(id, [parsed?.success && parsed.data.artifactRef === p.id ? parsed.data : null]),
+    authorization = createKnowledgeAccess(opened.connection, opened.vaultId).authorize({
+      rootRef: { vaultId: opened.vaultId, entityType: 'note', entityId: p.noteId },
+      purpose: 'semantic_judgment',
+      sink: { type: 'local' }
+    })
+  if (authorization.decision !== 'allowed') return
+  const sourceEvidence: Memory['evidence'] = {
+    vaultId: opened.vaultId,
+    evidenceDependencies: {
+      ...graph,
+      dependencies: [
+        ...graph.dependencies,
+        {
+          id: newId(),
+          artifactRef: id,
+          parent: {
+            type: 'root_metadata',
+            rootRef: { vaultId: opened.vaultId, entityType: 'note', entityId: p.noteId },
+            capturedMetadataHash: payloadHash(JSON.stringify(note))
+          },
+          purpose: authorization.purpose,
+          authorizationContext: authorization,
+          policyEpoch: authorization.policyEpoch,
+          state: 'valid'
+        }
+      ]
+    }
+  }
   profileDb()
     .prepare(
-      'INSERT INTO skill_feedback (id, skill, kind, note_id, block_ids, before, created_at, project_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+      'INSERT INTO skill_feedback (id, skill, kind, note_id, block_ids, before, created_at, project_id, source_evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
     )
     .run(
-      newId(),
+      id,
       p.skill,
       decision === 'rejected' ? 'rejected' : 'pending',
       p.noteId,
       blockIds?.length ? JSON.stringify(blockIds) : null,
       before,
       Date.now(),
-      projectId
+      projectId,
+      JSON.stringify(sourceEvidence)
     )
 }
 
@@ -444,6 +614,7 @@ type Feedback = {
   before: string
   after: string | null
   created_at: number
+  source_evidence: string | null
 }
 
 function feedbackNote(noteId: string | null) {
@@ -465,9 +636,20 @@ function discardFeedback(id: string, now: number): void {
 
 function feedbackReadable(sample: Feedback, now = Date.now()): boolean {
   const note = feedbackNote(sample.note_id)
-  if (note && !note.deletedAt && !note.aiExcluded) return true
+  if (note && !note.deletedAt && !note.aiExcluded) return !!feedbackDependencies(sample)
   discardFeedback(sample.id, now)
   return false
+}
+function feedbackDependencies(sample: Feedback): EvidenceDependencyGraph | null {
+  try {
+    return memoryEvidenceGraph({
+      id: sample.id,
+      origin: 'ai',
+      evidence: sample.source_evidence ? JSON.parse(sample.source_evidence) : null
+    })
+  } catch {
+    return null
+  }
 }
 
 /** 被接受的 AI 内容稳定后，看用户有没有改它、删它 */
@@ -553,17 +735,34 @@ export function induceSkillPreferences(): Promise<Memory[]> {
           .all(skill, projectId) as Feedback[]
       ).filter((sample) => feedbackReadable(sample))
       if (samples.length < INDUCE_MIN) continue
+      const memoryInputs: Memory[] = []
       const guard = (): void => {
         if (!scopeActive()) throw new Error('Skill feedback scope changed')
         if (samples.filter((sample) => feedbackReadable(sample)).length !== samples.length)
           throw new Error('Skill feedback note permission changed')
+        if (!historyEvidenceDependenciesReadable(JSON.stringify({ evidenceDependencies: dependencies }), '', getSqlite()))
+          throw new Error('MEMORY_INPUT_UNAVAILABLE')
+        for (const memory of memoryInputs) {
+          const current = getMemory(memory.id)
+          if (!current || current.status !== 'active' || current.content !== memory.content || !memoryEvidenceGraph(current))
+            throw new Error('MEMORY_INPUT_UNAVAILABLE')
+        }
       }
       const kept = (
         pdb
           .prepare("SELECT COUNT(*) AS n FROM skill_feedback WHERE skill = ? AND project_id IS ? AND kind = 'kept'")
           .get(skill, projectId) as { n: number }
       ).n
-      const existing = skillPreferences(skill, { projectId })
+      const memoryGraphs: EvidenceDependencyGraph[] = [],
+        existing = skillPreferences(skill, {
+          projectId,
+          onEvidence: (graph, memory) => {
+            memoryGraphs.push(graph)
+            memoryInputs.push(memory)
+          }
+        }),
+        dependencies = mergeEvidenceDependencies(newId(), [...samples.map(feedbackDependencies), ...memoryGraphs]),
+        vaultId = currentRepresentationVault().vaultId
       const label = (k: string): string =>
         zh
           ? ({ rejected: '用户拒绝了这份输出', edited: '用户接受后改写了它', deleted: '用户接受后又删掉了它' }[k] ?? k)
@@ -607,7 +806,11 @@ export function induceSkillPreferences(): Promise<Memory[]> {
           const m = saveMemory(
             { kind: 'skill', skill, content: p.content.trim() },
             'ai',
-            { quote: zh ? `来自 ${samples.length} 次修改与拒绝` : `From ${samples.length} edits and rejections` },
+            {
+              quote: zh ? `来自 ${samples.length} 次修改与拒绝` : `From ${samples.length} edits and rejections`,
+              vaultId,
+              evidenceDependencies: dependencies
+            },
             { silent: true, projectId }
           )
           if (m.createdAt >= before) learned.push(m)

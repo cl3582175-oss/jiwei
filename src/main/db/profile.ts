@@ -6,6 +6,8 @@ import log from 'electron-log/main'
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
 import * as schema from './personalSchema'
+import { v7 as uuidv7 } from 'uuid'
+import { z } from 'zod'
 
 // 个人数据库：记忆属于“人”，不属于某个知识库。
 // 位于应用用户目录（不随知识库切换、迁移、共享），切换知识库后仍然“认识你”。
@@ -13,6 +15,8 @@ import * as schema from './personalSchema'
 
 let conn: Database.Database | null = null
 let typed: BetterSQLite3Database<typeof schema> | null = null
+const referenceNamespaceKey = 'person-reference.namespace-v1'
+const profileClosingListeners = new Set<() => void>()
 
 const MIGRATIONS: string[] = [
   // 1：记忆
@@ -94,7 +98,9 @@ const MIGRATIONS: string[] = [
    CREATE UNIQUE INDEX memories_kind_key_global ON memories(kind, key) WHERE key IS NOT NULL AND project_id IS NULL;
    CREATE UNIQUE INDEX memories_kind_key_project ON memories(project_id, kind, key) WHERE key IS NOT NULL AND project_id IS NOT NULL;
    ALTER TABLE skill_feedback ADD project_id TEXT;
-   CREATE INDEX skill_feedback_project ON skill_feedback(project_id, kind, skill);`
+   CREATE INDEX skill_feedback_project ON skill_feedback(project_id, kind, skill);`,
+  // 4: complete producer-owned lineage; older feedback remains explicitly unknown.
+  `ALTER TABLE skill_feedback ADD source_evidence TEXT;`
 ]
 
 export const PROFILE_LEGACY_VERSION = MIGRATIONS.length
@@ -137,8 +143,63 @@ export function getProfileDb(): BetterSQLite3Database<typeof schema> {
   return typed!
 }
 
+/** This local namespace contains no identity data. It is created in the
+ * existing profile meta owner, and is never inferred from a vault or pathname. */
+export function captureProfileReferenceNamespace(): Readonly<{ connection: Database.Database; namespace: string; assertCurrent(): void }> {
+  const connection = profileDb(),
+    read = () => connection.prepare('SELECT value FROM meta WHERE key=?').get(referenceNamespaceKey) as { value: string } | undefined
+  let row = read()
+  if (!row) {
+    connection.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING').run(referenceNamespaceKey, uuidv7())
+    row = read()
+  }
+  const namespace = z.uuid({ version: 'v7' }).parse(row?.value)
+  return Object.freeze({
+    connection,
+    namespace,
+    assertCurrent(): void {
+      if (conn !== connection || !connection.open || read()?.value !== namespace) throw new Error('PERSON_REFERENCE_PROFILE_CHANGED')
+    }
+  })
+}
+
+/** Inspection does not open a profile, initialize its namespace or write meta. */
+export function readExistingProfileReferenceNamespace(): Readonly<{
+  connection: Database.Database
+  namespace: string
+  assertCurrent(): void
+}> | null {
+  const connection = conn
+  if (!connection?.open) return null
+  const read = () => connection.prepare('SELECT value FROM meta WHERE key=?').get(referenceNamespaceKey) as { value: string } | undefined,
+    parsed = z.uuid({ version: 'v7' }).safeParse(read()?.value)
+  if (!parsed.success) return null
+  const namespace = parsed.data
+  return Object.freeze({
+    connection,
+    namespace,
+    assertCurrent() {
+      if (conn !== connection || !connection.open || read()?.value !== namespace) throw new Error('PERSON_REFERENCE_PROFILE_CHANGED')
+    }
+  })
+}
+
+export function onProfileDatabaseClosing(listener: () => void): () => void {
+  profileClosingListeners.add(listener)
+  return () => {
+    profileClosingListeners.delete(listener)
+  }
+}
+
 export function closeProfileDb(): void {
   if (!conn) return
+  for (const listener of [...profileClosingListeners]) {
+    try {
+      listener()
+    } catch {
+      /* Closing the actual owner wins over optional listeners. */
+    }
+  }
   try {
     conn.pragma('wal_checkpoint(TRUNCATE)')
     conn.close()

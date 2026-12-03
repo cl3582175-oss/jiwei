@@ -2,19 +2,21 @@ import { and, eq, inArray, isNull } from 'drizzle-orm'
 import { FORMATS } from '@shared/formats'
 import { ReadinessItemSchema, type Readiness, type ReadinessItem } from '@shared/readiness'
 export type { Readiness } from '@shared/readiness'
+// Source ingestion readiness and actual selected-source reading are distinct.
+export { sourceIntegrity, unreadSourceIntegrity, createSourceIntegrityTracker, type SourceIntegrity } from './sourceIntegrity'
 import { getDb, getSqlite } from '../db'
 import { sources, assets, chatProjects, projectSources } from '../db/schema'
 import { canReadSource } from './attachmentsAccess'
 import { sourceRecognition } from './recognize'
 import { canAutoTranscribe } from './asr'
-import { getStatus } from './ai/embedding'
-import { sourceIndexCounts } from './ai/sourceIndexStatus'
+import { sourceHasSelectedContent, sourceIngestJob, sourceIngestPending, sourceNativeFieldEncoding, sourceReadableSegmentCount } from './ai/sourceIndexStatus'
 import { enqueueSegment } from './segmentJobs'
+import { retryJob } from './jobs'
 import { getSettings } from './settings'
 import { tr } from '../lib/messages'
 
 type SourceRow = typeof sources.$inferSelect & { ext: string | null }
-function calculate(row: SourceRow): Readiness {
+function calculate(row: SourceRow, conversationId: string | null): Readiness {
   const sql = getSqlite()
   const jobs = sql
     .prepare(
@@ -22,6 +24,14 @@ function calculate(row: SourceRow): Readiness {
     )
     .all(`segment:${row.id}`, `fetch:${row.id}`, row.id) as { status: string }[]
   if (jobs.some((j) => j.status === 'queued' || j.status === 'running')) return { state: 'preparing', reason: 'parsing' }
+  // Original subtitles use the guarded native producer, not the legacy format
+  // parser/segment cache. A registered extension alone never proves readiness.
+  if (row.ext === 'srt' || row.ext === 'vtt') {
+    if (sourceHasSelectedContent(row.id, conversationId)) return { state: 'ready' }
+    const job = sourceIngestJob(row.id)
+    if (sourceIngestPending(job?.status)) return { state: 'preparing', reason: 'parsing' }
+    return { state: 'unreadable', reason: job?.status === 'failed' ? 'failed' : 'empty', action: null }
+  }
   const media = ['audio', 'video', 'recording'].includes(row.kind)
   const format = row.ext ? FORMATS[row.ext] : null
   if (row.ext && !format?.parser && row.kind !== 'image' && !media)
@@ -34,9 +44,13 @@ function calculate(row: SourceRow): Readiness {
   if (media && !sql.prepare("SELECT 1 FROM source_segments WHERE source_id=? AND kind='transcript' AND trim(text)<>'' LIMIT 1").get(row.id))
     return { state: 'unreadable', reason: 'needs-transcript', action: canAutoTranscribe() ? 'transcribe' : null }
   if (jobs[0]?.status === 'failed' || row.parseVersion < 0) return { state: 'unreadable', reason: 'failed', action: null }
+  const nativeFields = sourceNativeFieldEncoding(row.id, conversationId)
+  if (nativeFields?.state === 'partial' && nativeFields.uncovered)
+    return { state: 'partial', reason: 'native-fields-uncovered', uncovered: nativeFields.uncovered, action: null }
   const pages = sql.prepare("SELECT status FROM source_pages WHERE source_id=? AND need='scan'").all(row.id) as { status: string }[]
   const pending = pages.filter((p) => p.status === 'pending' || p.status === 'failed').length
-  const counts = sourceIndexCounts(row.id)
+  const readable = sourceReadableSegmentCount(row.id) > 0,
+    selected = sourceHasSelectedContent(row.id, conversationId)
   if (pending) {
     const { engine, running } = sourceRecognition(row.id)
     const recognizing = engine === 'ready' && running
@@ -56,16 +70,16 @@ function calculate(row: SourceRow): Readiness {
       ...(recognizing ? { recognizing } : {}),
       ...(blockedBy ? { blockedBy } : {})
     }
-    return counts.segments ? { state: 'partial', ...scan } : { state: 'unreadable', ...scan }
+    return readable || selected ? { state: 'partial', ...scan } : { state: 'unreadable', ...scan }
   }
-  if (!counts.segments) return { state: 'unreadable', reason: 'empty', action: null }
-  if (getStatus().state === 'ready' && counts.embedded < counts.indexable)
-    return { state: 'preparing', reason: 'indexing', progress: counts.embedded / counts.indexable }
-  return { state: 'ready' }
+  if (selected) return { state: 'ready' }
+  const ingest = sourceIngestJob(row.id)
+  if (ingest && sourceIngestPending(ingest.status)) return { state: 'preparing', reason: 'indexing', progress: ingest.progress }
+  return readable ? { state: 'ready' } : { state: 'unreadable', reason: 'empty', action: null }
 }
 /** 默认只返回允许AI读取的资料库；附件必须有仍有效的所属对话关系，不能接受调用者自造的allow。 */
 export function readinessMany(ids: string[], conversationId: string | null = null): Record<string, Readiness> {
-  return calculateMany(ids, (row) => canReadSource(row.id, conversationId))
+  return calculateMany(ids, (row) => canReadSource(row.id, conversationId), conversationId)
 }
 
 /** 项目来源管理界面显式验证有效项目和所属关系；不借用对话身份，也不接受自造 allow。 */
@@ -93,7 +107,11 @@ export function projectReadinessMany(projectId: string, ids: string[]): Record<s
   })
 }
 
-function calculateMany(ids: string[], permitted: (row: typeof sources.$inferSelect) => boolean): Record<string, Readiness> {
+function calculateMany(
+  ids: string[],
+  permitted: (row: typeof sources.$inferSelect) => boolean,
+  conversationId: string | null = null
+): Record<string, Readiness> {
   const out: Record<string, Readiness> = {}
   for (let at = 0; at < ids.length; at += 500) {
     const rows = getDb()
@@ -102,7 +120,7 @@ function calculateMany(ids: string[], permitted: (row: typeof sources.$inferSele
       .leftJoin(assets, eq(assets.id, sources.assetId))
       .where(inArray(sources.id, ids.slice(at, at + 500)))
       .all()
-    for (const { s, ext } of rows) if (permitted(s)) out[s.id] = calculate({ ...s, ext })
+    for (const { s, ext } of rows) if (permitted(s)) out[s.id] = calculate({ ...s, ext }, conversationId)
   }
   return out
 }
@@ -111,6 +129,15 @@ export function sourceReadiness(sourceId: string, conversationId: string | null 
 }
 export function retrySource(sourceId: string, conversationId: string | null = null): void {
   if (!canReadSource(sourceId, conversationId)) throw new Error('Source is outside the allowed scope')
+  const asset = getSqlite().prepare('SELECT a.ext FROM sources s JOIN assets a ON a.id=s.asset_id WHERE s.id=?').get(sourceId) as
+    { ext: string } | undefined
+  if (asset?.ext === 'srt' || asset?.ext === 'vtt') {
+    const job = sourceIngestJob(sourceId)
+    if (!job || !['failed', 'canceled'].includes(job.status))
+      throw new Error(tr('字幕内容尚未就绪，请在后台任务中查看处理状态', 'Subtitle content is not ready; check its background task'))
+    retryJob(job.id)
+    return
+  }
   enqueueSegment(sourceId)
 }
 /** 后端上下文使用与界面相同的状态含义；不包含格式或模型的内部错误细节。 */
@@ -124,6 +151,10 @@ export function readinessDescription(r: Readiness, zh: boolean): string {
       : zh
         ? `正在建立检索索引 ${Math.floor((r.progress ?? 0) * 100)}%`
         : `Building search index ${Math.floor((r.progress ?? 0) * 100)}%`
+  if (r.state === 'partial' && r.reason === 'native-fields-uncovered')
+    return zh
+      ? `有 ${r.uncovered} 个原生字段尚未编码，仍可按原件读取`
+      : `${r.uncovered} native fields are not encoded; original cell facts remain readable`
   if (r.state === 'partial')
     return r.recognizing
       ? zh

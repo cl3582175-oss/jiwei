@@ -6,6 +6,8 @@ export const todayZh = {
   briefing: '今日晨报',
   briefingLoading: '正在为你整理今天……',
   briefingTemplate: '未设置 AI 模型，这是按数据整理的摘要',
+  briefingUnavailable: '本次 AI 晨报不可用，已显示本地数据摘要。',
+  briefingCoverage: '部分学习输入的来源或权限不可用；AI 摘要仅覆盖获准记录，缺失数据是未知，本地完整数据仍保留。',
   refresh: '重新生成',
   reply: '回复',
   streak: '连续 {{count}} 天',
@@ -77,6 +79,9 @@ export const todayEn: typeof todayZh = {
   briefing: "Today's brief",
   briefingLoading: 'Putting today together…',
   briefingTemplate: 'No AI model configured; this summary is built from your data',
+  briefingUnavailable: 'The AI brief is unavailable for this request; a local data summary is shown.',
+  briefingCoverage:
+    'Some learning inputs have unavailable provenance or access. AI summaries cover admitted records; missing data is unknown. Your full local data is retained.',
   refresh: 'Regenerate',
   reply: 'Reply',
   streak: '{{count}}-day streak',
@@ -115,7 +120,15 @@ export const todayEn: typeof todayZh = {
   minutes: 'Time today',
   minutesTotal: '{{count}} min',
   minutesNone: 'No study time recorded yet',
-  kinds: { read: 'Reading', listen: 'Listening', write: 'Writing', review: 'Review', record: 'Recording', practice: 'Practice', chat: 'Chat' },
+  kinds: {
+    read: 'Reading',
+    listen: 'Listening',
+    write: 'Writing',
+    review: 'Review',
+    record: 'Recording',
+    practice: 'Practice',
+    chat: 'Chat'
+  },
   weekHint: 'Last 7 days',
   minuteUnit: '{{count}} min',
   fresh: {

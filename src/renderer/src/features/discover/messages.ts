@@ -1,7 +1,8 @@
 export const discoverZh = {
   title: '发现',
   podcast: '每日学习播客',
-  podcastHint: '默认关闭。每天把当天精选、到期卡片的问题（不含答案）与一个错题提醒写成约 5 分钟的口语讲稿，适合通勤、散步时收听。讲稿用你的对话模型生成（本地模型不花钱），计入发现预算；朗读方式可在下方选择。',
+  podcastHint:
+    '默认关闭。每天把当天精选、到期卡片的问题（不含答案）与一个错题提醒写成约 5 分钟的口语讲稿，适合通勤、散步时收听。讲稿用你的对话模型生成（本地模型不花钱），计入发现预算；朗读方式可在下方选择。',
   voiceEngine: '朗读方式',
   voiceSystem: '系统语音',
   voiceSystemHint: '免费、离线，但语调平、没有情绪。',
@@ -72,7 +73,7 @@ export const discoverZh = {
   emptyToday: '今天没有值得推荐的',
   emptyTodayHint: '看过了 {{count}} 条新内容，和你的方向、薄弱点关系都不大，宁缺毋滥。可以添加更贴近方向的订阅源，或配置搜索服务。',
   searchHint: '配置搜索服务可以找到更多内容',
-  dedupHint: '向量模型未就绪，当前只做 URL 去重。',
+  dedupHint: '未完成相似内容检查的候选仅按网址去重。',
   status: {
     idle: '等待运行',
     queued: '已排队',
@@ -130,14 +131,17 @@ export const discoverEn: {
 } = {
   title: 'Discovery',
   podcast: 'Daily learning podcast',
-  podcastHint: 'Off by default. Each day, today’s picks, due-card questions (no answers) and one mistake reminder become a ~5-minute spoken script for your commute or walk. The script uses your chat model (local models are free) and counts toward the discovery budget; choose how it is read below.',
+  podcastHint:
+    'Off by default. Each day, today’s picks, due-card questions (no answers) and one mistake reminder become a ~5-minute spoken script for your commute or walk. The script uses your chat model (local models are free) and counts toward the discovery budget; choose how it is read below.',
   voiceEngine: 'Narration',
   voiceSystem: 'System voice',
   voiceSystemHint: 'Free and offline, but flat and without expression.',
   voiceLocal: 'On-device AI voice',
-  voiceLocalHint: 'Free and offline with natural intonation and two-host dialogue. Downloads a ~190 MB model; each episode takes about 3 minutes in the background.',
+  voiceLocalHint:
+    'Free and offline with natural intonation and two-host dialogue. Downloads a ~190 MB model; each episode takes about 3 minutes in the background.',
   voiceAi: 'Cloud AI voice',
-  voiceAiHint: 'Best quality from your provider. Billed by characters within the discovery budget; falls back to the system voice on failure or budget limit.',
+  voiceAiHint:
+    'Best quality from your provider. Billed by characters within the discovery budget; falls back to the system voice on failure or budget limit.',
   recommended: 'Recommended',
   voiceOne: 'Voice',
   voicePreview: 'Preview {{name}}',
@@ -199,9 +203,10 @@ export const discoverEn: {
   empty: 'No picks yet',
   emptyHint: 'Add subscriptions for picks based on your directions and weak areas. At most five a day; later items return in three days.',
   emptyToday: 'Nothing worth recommending today',
-  emptyTodayHint: 'Reviewed {{count}} new items; none relate closely to your directions or weak areas. Add feeds closer to your goals or set up a search service.',
+  emptyTodayHint:
+    'Reviewed {{count}} new items; none relate closely to your directions or weak areas. Add feeds closer to your goals or set up a search service.',
   searchHint: 'Configure search to find more resources',
-  dedupHint: 'Embedding model is unavailable; only URL deduplication is active.',
+  dedupHint: 'Candidates without a complete similarity check are deduplicated by URL only.',
   status: {
     idle: 'Waiting',
     queued: 'Queued',
@@ -235,7 +240,8 @@ export const discoverEn: {
   searchEnable: 'Enable selected search service',
   test: 'Test connection',
   clearKey: 'Clear key',
-  searchHelp: 'Bocha for China; DeepSeek for Chinese and English; Tavily and Brave for overseas. Keys are encrypted locally. Search credits are billed by the service.',
+  searchHelp:
+    'Bocha for China; DeepSeek for Chinese and English; Tavily and Brave for overseas. Keys are encrypted locally. Search credits are billed by the service.',
   dailyLimit: 'Daily picks limit',
   dailyBudget: 'Daily discovery budget',
   useSearch: 'Use search',

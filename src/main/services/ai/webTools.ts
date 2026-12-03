@@ -1,10 +1,8 @@
 import { tool, type ToolSet } from 'ai'
 import { z } from 'zod'
-import { and, isNotNull, isNull } from 'drizzle-orm'
 import { BACKEND_INFO, FreshnessSchema, SearchTypeSchema, type Freshness, type SearchType, type WebResult } from '@shared/retrieval'
 import type { SearchHit } from '@shared/types'
-import { getDb } from '../../db'
-import { sources } from '../../db/schema'
+import { getSqlite } from '../../db'
 import type { ToolMeta } from '../agent/wrap'
 import { getSettings } from '../settings'
 import { searchAcademic, searchWeb } from '../retrieval/gateway'
@@ -19,6 +17,10 @@ import { privacyFingerprint } from './privacy'
 import { credentialsFor } from '../retrieval/backends/store'
 import { selectPassages } from '../retrieval/scoring'
 import { numberHits, type AgentSession } from './tools'
+import { assertOwnedReadSession } from './requestReadSession'
+import { captureScopedRootMetadataInput, captureWebInputDependencies } from './evidenceDependencies'
+import { assertCapturedWebInput, bindWebInputHit, captureWebInput, type WebInputCapture } from './webInputEvidence'
+import { newId } from '../../lib/ids'
 
 export const SEARCH_PER_TURN = 3
 export const READ_PER_TURN = 4
@@ -74,6 +76,10 @@ class WebToolError extends Error {
   }
 }
 function available(session: AgentSession): void {
+  if (session.readSession) {
+    assertOwnedReadSession(session.readSession)
+    if (getSqlite() !== session.readSession.connection) throw new WebToolError(session.zh, 'unavailable')
+  }
   if (!['available', 'academic-only', 'read-only'].includes(session.web.gate.status)) throw new WebToolError(session.zh, 'unavailable')
 }
 /** 网关/reader已经净化已知错误；未知边界错误不能携带查询、Key或原始取消原因进入工具审计。 */
@@ -115,6 +121,23 @@ function readableResult(result: WebResult): boolean {
     throw error
   }
 }
+function retainWebInput(
+  session: AgentSession,
+  value: object,
+  view: WebInputCapture['view'],
+  urls: string[],
+  assertCurrent: () => void
+): void {
+  const reader = session.readSession
+  if (!reader) return
+  const capture = captureWebInput(reader, value, view, urls, assertCurrent)
+  ;(session.contextInputs ??= []).push({
+    graph: captureWebInputDependencies(reader, newId(), capture),
+    assertCurrent: () => {
+      assertCapturedWebInput(reader, capture)
+    }
+  })
+}
 export async function searchForSession(
   session: AgentSession,
   params: SessionSearchInput,
@@ -142,19 +165,38 @@ export async function searchForSession(
       backendLabel = searched.backend ? BACKEND_INFO[searched.backend].name : '—'
     }
     if (signal?.aborted) throw new WebToolError(session.zh, 'canceled')
-    const saved = raw.length
-      ? getDb()
-          .select({ id: sources.id, title: sources.title, url: sources.url })
-          .from(sources)
-          .where(and(isNotNull(sources.url), isNull(sources.deletedAt)))
-          .all()
-      : []
+    available(session)
+    const reader = session.readSession,
+      sourceIds = reader?.domainRoots.filter((root) => root.entityType === 'source').map((root) => root.entityId) ?? [],
+      saved =
+        raw.length && sourceIds.length && reader
+          ? (reader.connection
+              .prepare(
+                'SELECT id,title,url FROM sources WHERE id IN (SELECT value FROM json_each(?)) AND url IS NOT NULL AND deleted_at IS NULL'
+              )
+              .all(JSON.stringify(sourceIds)) as { id: string; title: string; url: string }[])
+          : []
     // 排除主URL和PDF的当前策略必须先于allowlisting；这里只读资料元数据。
     const results = raw.filter(readableResult).map((result): SessionWebResult => {
       const keys = [urlKey(result.url), result.pdfUrl ? urlKey(result.pdfUrl) : null].filter((key): key is string => !!key)
-      const matching = saved.find((source) => source.url !== null && keys.includes(urlKey(source.url) ?? ''))
+      const matching = saved.find((source) => keys.includes(urlKey(source.url) ?? ''))
+      if (matching && reader) {
+        const captured = captureScopedRootMetadataInput(
+          reader,
+          { vaultId: reader.vaultId, entityType: 'source', entityId: matching.id },
+          { view: 'saved_web_source_hint', id: matching.id, title: matching.title, url: matching.url }
+        )
+        ;(session.contextInputs ??= []).push(captured)
+      }
       for (const key of keys) session.web.allowedUrls.add(key)
-      return { ...result, ...(matching ? { savedSource: { id: matching.id, title: matching.title } } : {}) }
+      const capturedResult = { ...result, ...(matching ? { savedSource: { id: matching.id, title: matching.title } } : {}) }
+      retainWebInput(session, capturedResult, 'search_result', [result.url, ...(result.pdfUrl ? [result.pdfUrl] : [])], () => {
+        if (signal?.aborted) throw new WebToolError(session.zh, 'canceled')
+        available(session)
+        assertReadableUrl(result.url)
+        if (result.pdfUrl) assertReadableUrl(result.pdfUrl)
+      })
+      return capturedResult
     })
     return { results, backendLabel }
   } catch (error) {
@@ -219,6 +261,7 @@ export async function readForSession(session: AgentSession, url: string, focus?:
     if (signal?.aborted) throw new WebToolError(session.zh, 'canceled')
     validateSessionUrl(session, url)
     let finalUrl = url
+    const inputUrls = new Set([url])
     const cloud = session.web.cloudReadUrl === url
     if (cloud && session.web.cloudReadStarted) throw new WebToolError(session.zh, 'cloudUsed')
     if (cloud) session.web.cloudReadStarted = true
@@ -235,12 +278,14 @@ export async function readForSession(session: AgentSession, url: string, focus?:
         const key = urlKey(target)
         if (!key) throw new WebToolError(session.zh, 'scope')
         session.web.allowedUrls.add(key)
+        inputUrls.add(target)
         finalUrl = target
       }
     })
     const pageId = read.page.id
     const beforeSend = (): void => {
       if (signal?.aborted) throw new WebToolError(session.zh, 'canceled')
+      available(session)
       if (
         cloud &&
         (!getSettings().retrieval.cloudReader ||
@@ -251,6 +296,7 @@ export async function readForSession(session: AgentSession, url: string, focus?:
         throw new WebToolError(session.zh, 'unavailable')
       // 打分可能等待模型；每批发送前与返回前重查，缓存已被清理时也检查捕获的最终URL。
       validateSessionUrl(session, url)
+      for (const target of inputUrls) validateSessionUrl(session, target)
       validateSessionUrl(session, finalUrl)
       assertPageReadable(pageId, cloud)
     }
@@ -259,6 +305,8 @@ export async function readForSession(session: AgentSession, url: string, focus?:
       beforeSend
     })
     beforeSend()
+    inputUrls.add(read.page.url)
+    retainWebInput(session, read, 'read_page', [...inputUrls], beforeSend)
     // 本轮显式保存检查器，直接工具返回后仍能在模型发送/最终引用前检查，避免依赖已被清理的快照。
     session.web.pageGuards ??= new Map()
     session.web.pageGuards.set(pageId, beforeSend)
@@ -273,7 +321,7 @@ export async function readForSession(session: AgentSession, url: string, focus?:
   }
 }
 export function snippetHit(result: WebResult): SearchHit {
-  return {
+  return bindWebInputHit(result, {
     parentType: 'web',
     parentId: '',
     ownerId: 'snip:' + urlKey(result.url),
@@ -297,27 +345,39 @@ export function snippetHit(result: WebResult): SearchHit {
       doi: result.doi,
       pdfUrl: result.pdfUrl
     }
-  }
+  })
 }
-export function passageHit(read: ReadPage, passage: Passage & Partial<{ score: number }>): SearchHit {
-  return {
-    webOrigin: read.page.webOrigin,
-    parentType: 'web',
-    parentId: read.page.id,
-    ownerId: read.page.id + ':' + passage.start,
-    title: read.page.title,
-    text: passage.text,
-    locator: 'chars=' + passage.start + '-' + passage.end,
-    score: passage.score ?? 0,
-    learnedAt: read.page.publishedAt,
-    updatedAt: read.page.fetchedAt,
-    status: null,
-    origin: null,
-    via: 'web',
-    url: read.page.url,
-    site: read.page.siteName,
-    suspicious: passage.suspicious
-  }
+export function passageHit(read: ReadPage, passage: Passage & Partial<{ score: number }>, meta?: SearchHit['meta']): SearchHit {
+  return bindWebInputHit(
+    read,
+    {
+      webOrigin: read.page.webOrigin,
+      parentType: 'web',
+      parentId: read.page.id,
+      ownerId: read.page.id + ':' + passage.start,
+      title: read.page.title,
+      text: passage.text,
+      locator: 'chars=' + passage.start + '-' + passage.end,
+      score: passage.score ?? 0,
+      learnedAt: read.page.publishedAt,
+      updatedAt: read.page.fetchedAt,
+      status: null,
+      origin: null,
+      via: 'web',
+      url: read.page.url,
+      site: read.page.siteName,
+      suspicious: passage.suspicious,
+      ...(meta ? { meta } : {})
+    },
+    read.passages.some(
+      (original) =>
+        original.start === passage.start &&
+        original.end === passage.end &&
+        original.text === passage.text &&
+        original.index === passage.index &&
+        original.suspicious === passage.suspicious
+    )
+  )
 }
 const date = (value: number): string => new Date(value).toISOString().slice(0, 10)
 export function buildWebTools(session: AgentSession): { tools: ToolSet; meta: Record<string, ToolMeta> } {

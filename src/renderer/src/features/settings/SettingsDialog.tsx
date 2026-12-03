@@ -1,3 +1,5 @@
+import { healthLocation, changeHealthLocation } from '../knowledgeHealth/location'
+import { KnowledgeHealthCenter } from '../knowledgeHealth/KnowledgeHealthCenter'
 import { PluginUpdateDot } from '../plugins/PluginMarketplace'
 import { AboutSettings } from '../update/UpdateSettings'
 import { ImportLibraryButton } from '../import/ImportWizard'
@@ -15,6 +17,7 @@ import { TranslationCacheSettings } from '../reading/ReadingSettings'
 import { cloneElement, isValidElement, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
+  Activity,
   Settings2,
   Palette,
   Database,
@@ -73,6 +76,7 @@ type Tab =
   | 'appearance'
   | 'usage'
   | 'connections'
+  | 'knowledge-health'
   | 'search'
   | 'data'
   | 'browser'
@@ -93,6 +97,7 @@ const TAB_IDS: readonly Tab[] = [
   'usage',
   'connections',
   'search',
+  'knowledge-health',
   'data',
   'browser',
   'about'
@@ -350,8 +355,13 @@ export function SettingsDialog() {
   const { data: info } = useAppInfo()
   const update = useUpdateSettings()
   const [tab, setTab] = useState<Tab>('general')
+  const health = useSyncExternalStore(healthLocation.subscribe, healthLocation.getSnapshot)
+  const healthTab = health.prefs.tab
+  const [healthExpanded, setHealthExpanded] = useState(false)
+  const expanded = tab === 'knowledge-health' && (healthTab === 'parsing' || healthExpanded)
   const activeTabRef = useRef<HTMLButtonElement>(null)
   const initialFocusRequest = useRef(0)
+  const returnFocusRef = useRef<HTMLElement | null>(null)
   const transition = useSyncExternalStore(settingsTransition.subscribe, settingsTransition.getSnapshot)
   const messages = settingsMessages(i18n.language)
   const signal = useConfirmSignal(settingsOpen ? tab : null)
@@ -378,6 +388,7 @@ export function SettingsDialog() {
     { id: 'usage', icon: <Gauge /> },
     { id: 'connections', icon: <Cable /> },
     { id: 'search', icon: <Globe /> },
+    { id: 'knowledge-health', icon: <Activity /> },
     { id: 'tasks', icon: <Bot /> },
     { id: 'discover', icon: <Compass /> },
     { id: 'data', icon: <Database /> },
@@ -392,9 +403,10 @@ export function SettingsDialog() {
         void setSettingsOpen(open)
       }}
     >
-      {/* 尺寸 760 × 470 ≈ φ */}
       {/* Settings owns its layout/motion; omit the generic centered animation. */}
       <DialogContent
+        data-testid="settings-dialog"
+        data-expanded={expanded}
         placement="custom"
         showCloseButton={false}
         onOpenAutoFocus={(event) => {
@@ -402,6 +414,7 @@ export function SettingsDialog() {
           if (!(content instanceof HTMLElement) || !activeTabRef.current) return
           event.preventDefault()
           const previousFocus = document.activeElement
+          returnFocusRef.current = previousFocus instanceof HTMLElement ? previousFocus : null
           const request = ++initialFocusRequest.current
           // Let the modal's mount effects finish before focus forces style/layout.
           // A microtask still focuses and scrolls the selected tab before the first paint.
@@ -421,11 +434,21 @@ export function SettingsDialog() {
             activeTab.focus()
           })
         }}
-        onCloseAutoFocus={() => {
+        onCloseAutoFocus={(event) => {
           initialFocusRequest.current++
+          // Settings is opened by actions/shortcuts rather than a DialogTrigger.
+          const target = returnFocusRef.current
+          if (target?.isConnected && !target.closest('[inert], [aria-hidden="true"]')) {
+            event.preventDefault()
+            target.focus({ preventScroll: true })
+          }
+          returnFocusRef.current = null
         }}
         aria-busy={transition.pending}
-        className="fixed top-[calc(50%+22px)] left-1/2 z-50 flex h-[min(88vh,560px)] max-h-[calc(100dvh-60px)] w-[min(94vw,906px)] -translate-x-1/2 -translate-y-1/2 gap-0 overflow-hidden rounded-2xl border border-border bg-surface p-0 shadow-float outline-none data-[state=open]:animate-[dialog-in_220ms_cubic-bezier(0.2,0.9,0.3,1)]"
+        className={cn(
+          'fixed top-[calc(50%+22px)] left-1/2 z-50 flex max-h-[calc(100dvh-60px)] -translate-x-1/2 -translate-y-1/2 gap-0 overflow-hidden rounded-2xl border border-border bg-surface p-0 shadow-float outline-none data-[state=open]:animate-[dialog-in_220ms_cubic-bezier(0.2,0.9,0.3,1)]',
+          expanded ? 'h-[min(92vh,960px)] w-[min(96vw,1480px)]' : 'h-[min(88vh,560px)] w-[min(94vw,906px)]'
+        )}
       >
         <DialogDescription className="sr-only">{t('settings.title')}</DialogDescription>
         <Tabs
@@ -434,44 +457,90 @@ export function SettingsDialog() {
           activationMode="manual"
           onValueChange={(next) => {
             if (!isTab(next) || next === tab) return
-            void settingsTransition.request(`tab:${next}`, () => {
-              setTab(next)
-              useApp.setState({ settingsTab: next })
-            })
+            void useApp.getState().openSettings(next)
           }}
           className="flex min-h-0 w-full gap-0"
         >
-          <nav className="safety-ui w-[200px] shrink-0 overflow-y-auto border-r border-border bg-sunken p-3">
+          <nav
+            className={cn(
+              'safety-ui w-[200px] shrink-0 overflow-y-auto border-r border-border bg-sunken p-3',
+              tab === 'knowledge-health' && health.prefs.tab === 'parsing' && 'max-[820px]:w-[112px] max-[820px]:px-1'
+            )}
+          >
             <DialogTitle className="px-3 pt-2 pb-4 font-serif text-md font-semibold text-fg">{t('settings.title')}</DialogTitle>
             <TabsList aria-label={t('settings.title')} className="flex h-auto w-full items-stretch justify-start gap-0 bg-transparent p-0">
               {tabs.map((it) => (
-                <TabsTrigger key={it.id} ref={tab === it.id ? activeTabRef : undefined} value={it.id} variant="navigation">
+                <TabsTrigger
+                  key={it.id}
+                  ref={tab === it.id ? activeTabRef : undefined}
+                  value={it.id}
+                  variant="navigation"
+                  data-knowledge-health={it.id === 'knowledge-health' || undefined}
+                  className={tab === 'knowledge-health' && health.prefs.tab === 'parsing' ? 'max-[820px]:whitespace-normal' : undefined}
+                >
                   <span aria-hidden="true">{it.icon}</span>
-                  {it.id === 'search'
-                    ? t('retrieval.title')
-                    : it.id === 'plugins'
-                      ? t('plugins.title')
-                      : it.id === 'discover'
-                        ? t('discover.title')
-                        : it.id === 'tasks'
-                          ? t('tasks.title')
-                          : it.id === 'browser'
-                            ? t('settings.browserTab')
-                            : it.id === 'usage' || it.id === 'connections'
-                              ? t(`agent.tabs.${it.id}`)
-                              : t(`settings.${it.id}`)}
+                  {it.id === 'knowledge-health'
+                    ? t('knowledgeHealth.title')
+                    : it.id === 'search'
+                      ? t('retrieval.title')
+                      : it.id === 'plugins'
+                        ? t('plugins.title')
+                        : it.id === 'discover'
+                          ? t('discover.title')
+                          : it.id === 'tasks'
+                            ? t('tasks.title')
+                            : it.id === 'browser'
+                              ? t('settings.browserTab')
+                              : it.id === 'usage' || it.id === 'connections'
+                                ? t(`agent.tabs.${it.id}`)
+                                : t(`settings.${it.id}`)}
                   {it.id === 'plugins' && <PluginUpdateDot />}
                 </TabsTrigger>
               ))}
             </TabsList>
           </nav>
-          <TabsContent value={tab} className="min-w-0 flex-1 overflow-y-auto px-8 py-4">
+          <TabsContent
+            value={tab}
+            className={cn(
+              'min-w-0 flex-1 px-8 py-4',
+              tab === 'knowledge-health' ? 'flex min-h-0 flex-col overflow-hidden px-5 max-[820px]:px-2' : 'overflow-y-auto'
+            )}
+          >
             {transition.pending && (
               <p role="status" className="sr-only">
                 {messages.saving}
               </p>
             )}
-            {!!transition.error && (
+            <Dialog
+              open={transition.manualDecision}
+              onOpenChange={(open) => {
+                if (!open && !transition.pending) settingsTransition.continueEditing()
+              }}
+            >
+              <DialogContent data-testid="health-leave-decision">
+                <DialogTitle>{messages.manualTitle}</DialogTitle>
+                <DialogDescription>{messages.manualDescription}</DialogDescription>
+                {!!transition.error && (
+                  <p role="alert">
+                    {transition.error instanceof Error && transition.error.message === 'SESSION_DRAFT_RETENTION_UNAVAILABLE'
+                      ? messages.manualSessionOnly
+                      : messages.manualFailed}
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <Button disabled={transition.pending} onClick={() => void settingsTransition.retainManualDraft()}>
+                    {messages.manualKeep}
+                  </Button>
+                  <Button variant="outline" disabled={transition.pending} onClick={() => void settingsTransition.discard()}>
+                    {messages.manualDiscard}
+                  </Button>
+                  <Button variant="secondary" disabled={transition.pending} onClick={() => settingsTransition.continueEditing()}>
+                    {messages.manualStay}
+                  </Button>
+                </div>
+              </DialogContent>
+            </Dialog>
+            {!!transition.error && !transition.manualDecision && (
               <div
                 role="alert"
                 data-testid="settings-leave-error"
@@ -514,7 +583,26 @@ export function SettingsDialog() {
                 </div>
               </div>
             )}
-            <fieldset disabled={transition.pending} className="m-0 min-w-0 border-0 p-0">
+            <fieldset
+              disabled={transition.pending}
+              className={cn('m-0 min-w-0 border-0 p-0', tab === 'knowledge-health' && 'flex min-h-0 flex-1 flex-col')}
+            >
+              {tab === 'knowledge-health' && (
+                <KnowledgeHealthCenter
+                  tab={healthTab}
+                  onTabChange={(tab) => changeHealthLocation({ tab })}
+                  mode={health.prefs.mode}
+                  onModeChange={(mode) => changeHealthLocation({ mode })}
+                  notice={health.notice}
+                  saveState={transition.pending ? 'saving' : healthLocation.dirty() ? 'unsaved' : 'saved'}
+                  available={health.vaultId !== null}
+                  onRetry={() => {
+                    void useApp.getState().openSettings('knowledge-health')
+                  }}
+                  expanded={healthExpanded}
+                  onExpandedChange={setHealthExpanded}
+                />
+              )}
               {tab === 'search' && <RetrievalSettings />}
               {tab === 'discover' && <DiscoverSettings />}
               {tab === 'tasks' && <TasksSettings />}

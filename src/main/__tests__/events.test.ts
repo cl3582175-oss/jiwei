@@ -13,13 +13,27 @@ vi.mock('electron', () => ({
 }))
 vi.mock('electron-log/main', () => ({ default: { warn: () => {} } }))
 
-import { emit, onMainEvent } from '../events'
+import { emit, emitToWindows, onMainEvent } from '../events'
 
 beforeEach(() => {
   transport.sent = []
 })
 
 describe('main process event notifications', () => {
+  it('refreshes windows without running main process subscribers', () => {
+    const listener = vi.fn()
+    const stop = onMainEvent('attachments:changed', listener)
+    try {
+      emitToWindows('attachments:changed', {})
+      expect(transport.sent).toEqual([{ channel: 'event:attachments:changed', payload: {} }])
+      expect(listener).not.toHaveBeenCalled()
+      emit('attachments:changed', { sourceIds: ['original'] })
+      expect(listener).toHaveBeenCalledExactlyOnceWith({ sourceIds: ['original'] })
+    } finally {
+      stop()
+    }
+  })
+
   it('notifies matching subscribers for ordinary and batched memory changes, and supports removal', () => {
     let refreshes = 0
     const off = onMainEvent('memory:changed', () => {

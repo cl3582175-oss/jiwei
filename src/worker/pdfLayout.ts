@@ -1,3 +1,4 @@
+import type { NativeLocation } from '../main/services/parsers/nativeDocument'
 import { headingLevel, type DocBlock } from '../main/lib/docBlocks'
 import { normalizeExtracted } from '../main/lib/textNormalize'
 
@@ -128,4 +129,30 @@ export function pdfLayout(pages: PdfPageItems[]): DocBlock[] {
     flush()
   }
   return out
+}
+
+/** Preserve PDF default-user-space facts; item boxes are never exact glyph or reading-order assertions. */
+export function nativePdfItemLocation(item: PdfTextItem, page: number, view: number[]): { location: NativeLocation; issues: string[] } {
+  const location: NativeLocation = { kind: 'page', page, precision: 'unit', validationStatus: 'verified' }
+  const [a, b, c, d, x, y] = item.transform
+  if (
+    item.transform.length !== 6 ||
+    ![...item.transform, item.width, item.height, ...view].every(Number.isFinite) ||
+    b !== 0 ||
+    c !== 0 ||
+    a <= 0 ||
+    d <= 0 ||
+    x < 0 ||
+    y < 0 ||
+    item.width < 0 ||
+    item.height <= 0 ||
+    view.length !== 4 ||
+    x < view[0] ||
+    y < view[1] ||
+    x + item.width > view[2] ||
+    y + item.height > view[3]
+  )
+    return { location, issues: ['PDF_ITEM_GEOMETRY_UNRELIABLE'] }
+  location.rects = [{ x, y, width: item.width, height: item.height, coordinateSystem: 'original' }]
+  return { location, issues: ['PDF_ITEM_BOX_ESTIMATED_NOT_GLYPH_BOUNDS'] }
 }

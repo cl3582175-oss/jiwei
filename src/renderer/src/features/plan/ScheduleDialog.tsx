@@ -182,6 +182,13 @@ export function ScheduleDialog({ goal, onClose }: { goal: Goal; onClose: () => v
         </div>
       ) : (
         <div className="space-y-4" data-testid="schedule-preview" data-tint={tint}>
+          {(preview.omittedInputs || preview.localConstraintInputsUnavailable) && (
+            <p role="status" className="rounded-xl bg-accent-soft/50 px-3 py-2 text-xs text-muted" data-testid="schedule-input-coverage">
+              {i18n.language.startsWith('zh')
+                ? '部分输入的来源不可确认或权限受限，未发送给 AI；统计只覆盖可用输入。本地仍按全部日程和复习负荷限制排期。依赖受限或未知本地输入的日程不会用于后续 AI。'
+                : 'Some inputs have unavailable provenance or permissions and were omitted from AI; statistics cover admitted inputs only. All calendar and review capacity still apply locally. Sessions depending on restricted or unknown local inputs are unavailable to subsequent AI.'}
+            </p>
+          )}
           <div className="flex flex-wrap items-center gap-2 text-sm">
             <span className="rounded-full bg-[var(--tint)] px-3 py-1 text-[var(--tint-ink)]">
               {t('plan.previewHours', { hours: fmtHours(total) })}

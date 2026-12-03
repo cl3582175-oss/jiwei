@@ -1,5 +1,7 @@
+import { knowledgeHealthZh } from '../features/knowledgeHealth/messages'
 import { notePrivacyZh } from '../features/notes/notePrivacyMessages'
 import { localComputeZh } from '../features/ai/localComputeMessages'
+import { documentComponentZh } from '../features/ai/documentComponentMessages'
 import { readyZh } from '../features/library/readinessMessages'
 import { attachZh } from '../features/attachments/messages'
 import { uiZh } from '../features/ui/messages'
@@ -133,8 +135,10 @@ const zhCN = {
   },
   ...readyZh,
   ...attachZh,
+  knowledgeHealth: knowledgeHealthZh,
   ui: uiZh,
   localCompute: localComputeZh,
+  documentComponents: documentComponentZh,
   updates: updatesZh,
   importer: importerZh,
   discover: discoverZh,
@@ -341,6 +345,7 @@ const zhCN = {
     noSuggestion: '暂无归档建议，请选择手动归档去向',
     invalidNote: '请选择允许提案的有效康奈尔笔记',
     sourceFailed: '资料导入失败，请重试',
+    sourceInputChanged: '捕捉内容或当前资料库已变化，请重新打开条目后重试',
     unknownProposal: '找不到收件箱提案，请重新打开条目',
     proposalMissing: '提案不存在，请重新打开条目',
     proposalUnapplied: '提案正文尚未写入，请继续归档',
@@ -834,10 +839,12 @@ const zhCN = {
     },
     index: {
       ready: '已入知识库',
-      building: '语义索引 {{pct}}%',
+      building: '正在准备检索',
+      unavailable: '检索未就绪',
       off: '仅关键词检索',
-      hint: '文字提取后立即可以按关键词检索；本地向量模型在后台建立语义索引（{{done}}/{{total}} 段），之后意思相近、说法不同的内容也能找到。',
-      hintOff: '文字可以按关键词检索。本地向量模型未就绪，语义检索暂不可用（设置 → AI 模型 → 知识库检索）。'
+      hint: '当前已生效的内容可用于检索；尚未生效的更新不会替换现有版本。',
+      hintOff: '当前已生效的内容可按关键词检索。语义检索暂不可用（设置 → AI 模型 → 知识库检索）。',
+      notReadyHint: '资料仍可打开阅读；检索索引生效后，这里的状态会自动更新。'
     },
     recog: {
       pending: '有 {{count}} 页需要识别（{{detail}}）',
@@ -867,6 +874,7 @@ const zhCN = {
     webHint: '网页资料将在 v0.2 支持内置阅读与正文提取，现在可以用浏览器打开。'
   },
   jobs: {
+    paused: '已暂停',
     title: '后台任务',
     running: '{{count}} 个任务进行中',
     failed: '{{count}} 个任务失败',
@@ -1118,9 +1126,14 @@ const zhCN = {
       max: '最深入的思考，适合复杂问题（较慢、费用较高）',
       'openai-max': '使用模型支持的最高思考强度（最慢、费用最高）'
     },
-    kbTitle: '知识库向量模型',
-    kbDesc: '知识库检索用向量模型理解语义。内置模型在本机运行，笔记内容不会离开电脑；也可以改用云端服务。',
+    kbTitle: '知识库检索',
+    kbDesc: '可以直接使用关键词检索，也可以选用向量模型做语义检索。',
+    modelQueryRewrite: '用聊天模型补充检索词',
+    modelQueryRewriteHelp: '将当前问题和关联的上一条问题交给所选聊天模型，以寻找更多检索词。额外调用可能产生费用。',
+    modelAnswerSupport: '用聊天模型核对回答依据',
+    modelAnswerSupportHelp: '将回答和生成时已发送的资料片段交给所选聊天模型逐句核对。额外调用可能产生费用。',
     emb: {
+      off: '仅关键词',
       local: '内置（本地）',
       cloud: '云端服务',
       localDesc: 'Google DeepMind 开源模型，在本机运行，离线可用。首次使用会按计算设备选择运行时，自动选择下载源并校验文件完整性。',
@@ -1129,12 +1142,18 @@ const zhCN = {
       starting: '正在启动…',
       ready: '已就绪 · 已索引 {{indexed}} / {{total}} 个片段',
       reindex: '重建索引',
-      cloudDesc: '使用服务商的向量接口（如 OpenAI、通义千问、智谱）。注意：笔记内容会发送到该服务商；设为「不发送给 AI」的内容不会被发送。',
+      cloudDesc: '应用会先验证所选服务的向量接口和分词计数。已授权的资料正文会发送给该服务商。',
+      cloudWaiting: '等待云端向量索引可用。关键词检索可继续使用。',
+      cloudVerificationFailed: '云端向量服务验证失败。请检查接口地址、模型和密钥后重试。',
+      cloudVerify: '重新验证服务',
       provider: '选择服务商',
       model: '向量模型名称'
     }
   },
   chat: {
+    citedOriginal: '引用原文',
+    returnToAnswer: '返回原回答',
+    checkAnswer: '检查这次回答',
     history: '对话记录',
     title: '积微助手',
     new: '新对话',
@@ -1159,7 +1178,8 @@ const zhCN = {
     basisHide: '收起依据',
     basisHint: '关键词：字面相同的内容；语义：本地向量模型找到的意思相近的内容；正在看的内容：你在工作区里打开的资料',
     via: { keyword: '关键词', semantic: '语义', both: '关键词＋语义', context: '正在看的内容', web: '网页' },
-    generalOnly: '本回答没有引用你的知识库，内容来自模型的通用知识。',
+    generalOnly: '本回答未标注知识库引用。',
+    historyOmitted: '生成这次回答时，部分历史内容因来源不可用或记录不完整未提供给 AI。原对话仍保留。如需补充，请重新提供可用的原始资料。',
     copy: '复制',
     effortLabel: '思考：{{level}}',
     reasoningTokens: '其中思考 {{n}}',
@@ -1169,7 +1189,7 @@ const zhCN = {
     s2: '我的笔记里有哪些说法前后矛盾？',
     s3: '用费曼学习法考考我',
     incognito: '无痕',
-    incognitoHint: '无痕对话：不使用、也不形成关于你的记忆',
+    incognitoHint: '无痕对话：新消息仅在本次运行中保留，关闭或切换知识库后不可恢复；不使用、也不形成关于你的记忆',
     steps: '执行了 {{count}} 步',
     reviewProposal: '去确认',
     scope: {
@@ -1603,6 +1623,25 @@ const zhCN = {
   },
   graph: {
     title: '知识结构',
+    qualityLayers: '质量层',
+    defaultQualityCenter: '重新选择默认中心',
+    qualityEmpty: '尚未采集到当前授权范围内的局部节点；其他范围未知。',
+    qualityCategoryNotRead: '分类未读取',
+    quality: {
+      openIndexVersion: '查看索引版本',
+      errors: {
+        RESTRICTED: '当前权限无法查看此处的图谱。',
+        PERMISSION_CHANGED: '访问权限已变化，请重新读取图谱。',
+        WRONG_VAULT: '请切回这条记录所属的知识库。',
+        VAULT_UNAVAILABLE: '当前知识库无法打开。',
+        STALE_INPUT: '这份图谱的数据已有变化，请重新读取。',
+        RESOURCE_LIMIT: '这次读取范围过大，请缩小范围后重试。',
+        INVALID_INPUT: '无法读取所选范围，请重新选择。',
+        UNSUPPORTED: '图谱无法打开这类记录。',
+        INTERNAL: '暂时无法读取图谱，请重试。'
+      },
+      verdict: { supported: '支持', contradicted: '矛盾', not_found: '未找到依据', pending: '待确认' }
+    },
     count: '{{notes}} 篇笔记 · {{sources}} 份资料 · {{edges}} 条连线',
     colorBy: { category: '按分类', mastery: '按掌握度' },
     search: '查找笔记',
@@ -1720,6 +1759,8 @@ const zhCN = {
     state: { new: '新卡片', learning: '学习中', review: '复习', relearning: '重新学习' },
     answerPh: '先想一想，也可以写下你的回答（⌘↩ 让 AI 对照笔记检查）',
     thinkHint: '先回忆，再看答案，记得更牢',
+    inputUnavailable: '这张卡片的来源或权限不可用，无法发送给 AI。你仍可查看本地答案并自行评分。',
+    inputChanged: '卡片或来源已发生变化，本次检查结果已丢弃。请重新打开卡片后再检查。',
     reveal: '显示答案',
     space: '空格',
     check: 'AI 检查我的回答',
@@ -2000,6 +2041,7 @@ const zhCN = {
       reviewInSource: '请在录音整理面板确认或撤销这次落地。',
       modified: '对象已经被修改，不能覆盖。',
       personNote: '人物备注超过 2000 字，请减少选中条目。',
+      learningPending: '已保存审阅结果，学习记录尚待更新，将自动重试。',
       undo: '超过撤销期限或对象已被修改。',
       undoTitle: '撤销视角落地'
     }
@@ -2041,7 +2083,15 @@ const zhCN = {
     footer: '自定义技能放在技能文件夹中，与内置技能同名时优先使用自定义版本。'
   },
   palette: {
-    placeholder: '搜索笔记或输入命令…',
+    placeholder: '搜索笔记和资料，或输入命令…',
+    knowledge: '知识库',
+    searchKnowledge: '在知识库中搜索“{{query}}”',
+    searching: '正在搜索资料…',
+    noKnowledge: '没有匹配的资料。',
+    notReady: '资料尚未准备好，可以到知识库健康中心查看处理进度。',
+    searchFailed: '搜索未能完成，请重试。',
+    reviewSources: '去处理资料',
+    retrySearch: '重试搜索',
     notes: '笔记',
     actions: '操作',
     empty: '没有结果'

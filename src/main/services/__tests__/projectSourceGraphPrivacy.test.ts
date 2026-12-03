@@ -19,10 +19,6 @@ vi.mock('../device', () => ({ deviceId: () => 'controlled' }))
 vi.mock('../settings', () => ({
   getSettings: () => ({ language: 'zh-CN', ai: { chat: { providerId: 'controlled', model: 'test-model' } } })
 }))
-vi.mock('../agent/context', () => ({
-  withRun: (_: unknown, fn: () => unknown) => fn(),
-  withPurpose: (_: string, fn: () => unknown) => fn()
-}))
 vi.mock('../agent/usage', () => ({ checkBudget: () => {}, perRunLimit: () => null }))
 vi.mock('../connections', () => ({
   relatedByVectors: async () => {

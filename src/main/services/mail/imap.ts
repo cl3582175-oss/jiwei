@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { ImapFlow, type FetchMessageObject, type SearchObject } from 'imapflow'
 import { simpleParser } from 'mailparser'
 import { type MailContent, type MailQuery, type MailSummary, MailList } from '@shared/mail'
-import { accountRow, accounts, setMailError } from './accounts'
+import { accounts, captureMailAccountOwner, setMailError } from './accounts'
+import { getDb, getSqlite } from '../../db'
 import { openJson } from '../mcp/secrets'
 import { mailBodyText, mailBodyFromParts, selectMailParts } from '../../lib/mailText'
 import { tr } from '../../lib/messages'
@@ -62,15 +63,25 @@ async function fixtureReader(accountId: string): Promise<MailReader> {
     }
   }
 }
-async function withReader<T>(accountId: string, fn: (reader: MailReader) => Promise<T>, signal?: AbortSignal): Promise<T> {
+async function withReader<T>(
+  accountId: string,
+  fn: (reader: MailReader) => Promise<T>,
+  signal?: AbortSignal,
+  guard?: () => void
+): Promise<T> {
   signal?.throwIfAborted()
-  const a = accountRow(accountId)
+  const owner = captureMailAccountOwner(accountId),
+    a = owner.value
   const validate = (): void => {
     signal?.throwIfAborted()
-    if (accountRow(accountId).updatedAt !== a.updatedAt) throw new Error('Mail account changed; run again')
+    owner.assertCurrent()
+    guard?.()
   }
+  validate()
   if (fixtureMailEnabled()) {
-    const result = await fn(await fixtureReader(accountId))
+    const reader = await fixtureReader(accountId)
+    validate()
+    const result = await fn(reader)
     validate()
     return result
   }
@@ -94,13 +105,17 @@ async function withReader<T>(accountId: string, fn: (reader: MailReader) => Prom
   client.on('error', () => {})
   const stop = (): void => client.close()
   signal?.addEventListener('abort', stop, { once: true })
+  let result: T
   try {
     await client.connect()
+    validate()
     const lock = await client.getMailboxLock('INBOX', { readOnly: true })
     try {
+      validate()
       if (!client.mailbox) throw new Error('Mailbox unavailable')
       const validity = String(client.mailbox.uidValidity)
       const readFetched = async (m: FetchMessageObject): Promise<MailContent> => {
+        validate()
         if (!m.bodyStructure) throw new Error('Missing mail structure')
         const { bodies, attachments } = selectMailParts(m.bodyStructure)
         const chosen = bodies.filter((b) => b.type.toLowerCase() === 'text/plain'),
@@ -112,8 +127,10 @@ async function withReader<T>(accountId: string, fn: (reader: MailReader) => Prom
               { uid: true, binary: false }
             )
           : null
+        validate()
         const text = await mailBodyFromParts(parts, fetched && fetched.bodyParts ? fetched.bodyParts : new Map()),
           date = m.envelope?.date ?? m.internalDate
+        validate()
         return {
           id: mailId(accountId, validity, m.uid),
           accountId,
@@ -126,10 +143,11 @@ async function withReader<T>(accountId: string, fn: (reader: MailReader) => Prom
           attachments
         }
       }
-      const result = await fn({
+      result = await fn({
         uidValidity: validity,
         lastUid: Math.max(0, client.mailbox.uidNext - 1),
         list: async (q) => {
+          validate()
           const filter: SearchObject = {
             ...(q.since ? { since: new Date(q.since) } : {}),
             ...(q.unreadOnly ? { seen: false } : {}),
@@ -137,6 +155,7 @@ async function withReader<T>(accountId: string, fn: (reader: MailReader) => Prom
             ...(q.afterUid !== undefined ? { uid: `${q.afterUid + 1}:*` } : { all: true })
           }
           const ids = await client.search(filter, { uid: true })
+          validate()
           if (!Array.isArray(ids)) return []
           const sorted = ids
             .filter((u) => q.afterUid === undefined || u > q.afterUid)
@@ -144,27 +163,30 @@ async function withReader<T>(accountId: string, fn: (reader: MailReader) => Prom
             .slice(0, q.limit ?? 30)
           const out: MailContent[] = []
           for (const uid of sorted) {
+            validate()
             const m = await client.fetchOne(
               uid,
               { uid: true, flags: true, envelope: true, bodyStructure: true, internalDate: true },
               { uid: true }
             )
+            validate()
             if (m) out.push(await readFetched(m))
           }
           return out
         },
         read: async (uid) => {
+          validate()
           const m = await client.fetchOne(
             uid,
             { uid: true, flags: true, envelope: true, bodyStructure: true, internalDate: true },
             { uid: true }
           )
+          validate()
           if (!m) throw new Error('Mail not found')
           return readFetched(m)
         }
       })
       validate()
-      return result
     } finally {
       lock.release()
     }
@@ -172,49 +194,103 @@ async function withReader<T>(accountId: string, fn: (reader: MailReader) => Prom
     signal?.removeEventListener('abort', stop)
     await client.logout().catch(() => client.close())
   }
+  validate()
+  return result
 }
-export async function listMail(input: MailQuery, signal?: AbortSignal): Promise<MailSummary[]> {
-  const q = MailList.parse(input),
+export async function listMail(
+  input: MailQuery,
+  signal?: AbortSignal,
+  onInput?: (owner: { assertCurrent(): void }) => void
+): Promise<MailSummary[]> {
+  const db = getDb(),
+    connection = getSqlite(),
+    validate = () => {
+      signal?.throwIfAborted()
+      if (getDb() !== db || getSqlite() !== connection || !connection.open) throw new Error('MAIL_ACCOUNT_INPUT_CHANGED')
+      owners.forEach((owner) => owner.assertCurrent())
+    },
+    q = MailList.parse(input),
     ids = q.accountId
       ? [q.accountId]
       : accounts()
           .filter((a) => a.enabled)
-          .map((a) => a.id)
+          .map((a) => a.id),
+    owners = ids.map(captureMailAccountOwner)
   const out: MailContent[] = []
-  for (const id of ids) out.push(...(await withReader(id, (r) => r.list(q), signal)))
-  return out
+  // A protocol error can itself become an external tool observation. Bind its
+  // owner before the await, rather than only certifying successful bodies.
+  validate()
+  onInput?.({ assertCurrent: validate })
+  for (const id of ids) {
+    validate()
+    out.push(...(await withReader(id, (r) => r.list(q), signal, validate)))
+    validate()
+  }
+  const result = out
     .sort((a, b) => b.at - a.at)
     .slice(0, q.limit)
     .map(({ text: _t, attachments: _a, ...m }) => m)
+  validate()
+  return result
 }
-export async function readMail(id: string, signal?: AbortSignal): Promise<MailContent> {
+export async function readMail(
+  id: string,
+  signal?: AbortSignal,
+  onInput?: (owner: { assertCurrent(): void }) => void
+): Promise<MailContent> {
   const parts = id.split(':'),
     uid = Number(parts[2])
   if (parts.length !== 3 || !Number.isSafeInteger(uid) || uid <= 0) throw new Error('Invalid mail id')
-  return withReader(
+  const owner = captureMailAccountOwner(parts[0])
+  owner.assertCurrent()
+  onInput?.(owner)
+  const result = await withReader(
     parts[0],
     async (r) => {
       if (r.uidValidity !== parts[1]) throw new Error('Mailbox changed; list mail again')
       return r.read(uid)
     },
-    signal
+    signal,
+    owner.assertCurrent
   )
+  owner.assertCurrent()
+  return result
 }
 export async function pollMail(
   accountId: string,
   validity: string | null,
-  lastUid: number
+  lastUid: number,
+  guard?: () => void
 ): Promise<{ validity: string; lastUid: number; mails: MailContent[] }> {
+  const owner = captureMailAccountOwner(accountId)
   try {
-    const batch = await withReader(accountId, async (r) => {
-      if (!validity || validity !== r.uidValidity) return { validity: r.uidValidity, lastUid: r.lastUid, mails: [] }
-      const mails = await r.list({ afterUid: lastUid, limit: 30 })
-      return { validity: r.uidValidity, lastUid: mails.length ? Math.max(...mails.map((m) => Number(m.id.split(':')[2]))) : lastUid, mails }
-    })
+    guard?.()
+    const batch = await withReader(
+      accountId,
+      async (r) => {
+        if (!validity || validity !== r.uidValidity) return { validity: r.uidValidity, lastUid: r.lastUid, mails: [] }
+        const mails = await r.list({ afterUid: lastUid, limit: 30 })
+        return {
+          validity: r.uidValidity,
+          lastUid: mails.length ? Math.max(...mails.map((m) => Number(m.id.split(':')[2]))) : lastUid,
+          mails
+        }
+      },
+      undefined,
+      guard
+    )
+    owner.assertCurrent()
+    guard?.()
     setMailError(accountId, false)
     return batch
   } catch {
-    setMailError(accountId, true)
+    try {
+      owner.assertCurrent()
+      guard?.()
+      setMailError(accountId, true)
+    } catch {
+      /* Never publish an old connection error into a new owner. */
+    }
     throw new Error('Mail polling failed; check connection settings')
   }
 }

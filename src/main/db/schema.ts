@@ -1,4 +1,6 @@
-import { sqliteTable, text, integer, real, blob, index, primaryKey, uniqueIndex } from 'drizzle-orm/sqlite-core'
+import { sql } from 'drizzle-orm'
+import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core'
+import { sqliteTable, text, integer, real, blob, index, primaryKey, uniqueIndex, check, foreignKey } from 'drizzle-orm/sqlite-core'
 
 // 修改本文件后执行 `npm run db:generate` 生成迁移，应用启动时会自动迁移（迁移前自动备份）。
 //
@@ -405,6 +407,8 @@ export const sourcePages = sqliteTable(
     text: text('text'),
     /** 版面块（LightOnOCR-3 grounding）：类型、坐标（0–1000）、内容，JSON；用于扫描页文字层 */
     blocks: text('blocks'),
+    /** 原件 hash、页号与实际 OCR 输入图像绑定；旧缓存为 null，不认证模型框。 */
+    inputFrame: text('input_frame'),
     error: text('error'),
     updatedAt: integer('updated_at').notNull()
   },
@@ -818,7 +822,7 @@ export const jobs = sqliteTable(
     id: text('id').primaryKey(),
     kind: text('kind').notNull(),
     payload: text('payload').notNull(),
-    status: text('status', { enum: ['queued', 'running', 'done', 'failed', 'canceled'] })
+    status: text('status', { enum: ['queued', 'running', 'paused', 'done', 'failed', 'canceled'] })
       .notNull()
       .default('queued'),
     progress: real('progress').notNull().default(0),
@@ -906,7 +910,7 @@ export const conversations = sqliteTable(
   (t) => [index('conversations_updated_idx').on(t.updatedAt), index('conversations_project_idx').on(t.projectId)]
 )
 
-/** 组件状态只属于对话回答；不进入用户知识检索。 */
+/** 回答组件状态及显式 @jiwei/ui-owner/ 非消息命名空间；不进入用户知识检索。 */
 export const uiStates = sqliteTable(
   'ui_states',
   {
@@ -1486,3 +1490,2125 @@ export const releasedAttachments = sqliteTable('released_attachments', {
   sourceId: text('source_id').primaryKey(),
   releasedAt: integer('released_at').notNull()
 })
+
+// RAG v3 additive storage. Legacy chunks remain exclusively for unchanged callers.
+// Bodies live in scoped, detachable derivedPayloads; JSON columns below are metadata only.
+
+export const derivedPayloads = sqliteTable(
+  'derived_payloads',
+  {
+    id: text('id').primaryKey(),
+    scopeKey: text('scope_key').notNull(),
+    contentHash: text('content_hash').notNull(),
+    bytes: blob('bytes', { mode: 'buffer' }).notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('derived_payloads_u0').on(t.scopeKey, t.contentHash),
+    index('derived_payloads_i0').on(t.id, t.scopeKey, t.contentHash),
+    // Match the issue-resolution retention check at the backup and restore barriers.
+    index('derived_payloads_issue_resolution_idx')
+      .on(t.id)
+      .where(sql`json_extract(${t.scopeKey}, '$[0]') = 'artifact' AND json_extract(${t.scopeKey}, '$[1]') GLOB 'issue_resolution:?*'`)
+  ]
+)
+
+export const independentMediaReferences = sqliteTable(
+  'independent_media_references',
+  {
+    id: text('id').primaryKey(),
+    rootId: text('root_id').notNull(),
+    originalHash: text('original_hash').notNull(),
+    rangeStartMs: real('range_start_ms').notNull(),
+    rangeEndMs: real('range_end_ms').notNull(),
+    requestHash: text('request_hash').notNull(),
+    contentHash: text('content_hash').notNull(),
+    transcriptHash: text('transcript_hash').notNull(),
+    authorRef: text('author_ref').notNull(),
+    confirmedAt: integer('confirmed_at').notNull(),
+    originalBinding: text('original_binding').notNull(),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    bodyPayloadId: text('body_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability', { enum: ['available', 'unavailable'] }).notNull()
+  },
+  (t) => [
+    index('independent_media_references_root').on(t.rootId),
+    uniqueIndex('independent_media_references_current')
+      .on(t.rootId, t.originalHash)
+      .where(sql`${t.availability}='available'`)
+  ]
+)
+
+export const parserProfiles = sqliteTable('parser_profiles', {
+  id: text('id').primaryKey(),
+  engine: text('engine').notNull(),
+  packageVersion: text('package_version').notNull(),
+  modelHash: text('model_hash'),
+  grammarHash: text('grammar_hash'),
+  runtimeCapabilities: text('runtime_capabilities').notNull(),
+  profileHash: text('profile_hash').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const embeddingProfiles = sqliteTable('embedding_profiles', {
+  id: text('id').primaryKey(),
+  profile: text('profile').notNull(),
+  profileHash: text('profile_hash').notNull(),
+  outputDimension: integer('output_dimension').notNull(),
+  distanceMetric: text('distance_metric').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const embeddingCompatibilityPolicies = sqliteTable('embedding_compatibility_policies', {
+  id: text('id').primaryKey(),
+  version: text('version').notNull(),
+  policy: text('policy').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const embeddingCompatibilityEpochs = sqliteTable(
+  'embedding_compatibility_epochs',
+  {
+    id: text('id').primaryKey(),
+    profileId: text('profile_id')
+      .notNull()
+      .references(() => embeddingProfiles.id),
+    policyId: text('policy_id').references(() => embeddingCompatibilityPolicies.id),
+    policyVersion: text('policy_version').notNull(),
+    epoch: integer('epoch').notNull(),
+    servedIdentity: text('served_identity').notNull(),
+    probeSetHash: text('probe_set_hash'),
+    baselineHash: text('baseline_hash'),
+    leaseExpiresAt: integer('lease_expires_at'),
+    lastProbeAt: integer('last_probe_at'),
+    state: text('state').notNull(),
+    reasonCode: text('reason_code').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('embedding_compatibility_epochs_u0').on(t.id, t.profileId),
+    uniqueIndex('embedding_compatibility_epochs_u1').on(t.profileId, t.epoch)
+  ]
+)
+
+export const representationRevisions = sqliteTable(
+  'representation_revisions',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    rootType: text('root_type').notNull(),
+    rootId: text('root_id').notNull(),
+    originalContentHash: text('original_content_hash'),
+    parentRevisionId: text('parent_revision_id'),
+    origin: text('origin').notNull(),
+    parserProfileId: text('parser_profile_id').references(() => parserProfiles.id),
+    recipeId: text('recipe_id'),
+    sourceEpoch: integer('source_epoch').notNull(),
+    contentInventoryHash: text('content_inventory_hash'),
+    contentHash: text('content_hash').notNull(),
+    author: text('author').notNull(),
+    reason: text('reason').notNull(),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+    deletedAt: integer('deleted_at'),
+    updatedBy: text('updated_by'),
+    reasonPayloadId: text('reason_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull()
+  },
+  (t) => [
+    uniqueIndex('representation_revisions_u0').on(t.id, t.rootType, t.rootId),
+    index('representation_revisions_i0').on(t.rootType, t.rootId, t.sourceEpoch)
+  ]
+)
+
+export const parserArtifacts = sqliteTable(
+  'parser_artifacts',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    revisionId: text('revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    parserProfileId: text('parser_profile_id').references(() => parserProfiles.id),
+    snapshotHash: text('snapshot_hash'),
+    artifactHash: text('artifact_hash').notNull(),
+    formatFamily: text('format_family').notNull(),
+    capabilities: text('capabilities').notNull(),
+    provenance: text('provenance').notNull(),
+    sourceMapsPayloadId: text('source_maps_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    sourceIrPayloadId: text('source_ir_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    sourceIrHash: text('source_ir_hash'),
+    sourceIrSerializationVersion: text('source_ir_serialization_version'),
+    bodyPayloadId: text('body_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [index('parser_artifacts_i0').on(t.revisionId)]
+)
+
+export const representationUnits = sqliteTable(
+  'representation_units',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    revisionId: text('revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    unitId: text('unit_id').notNull(),
+    logicalUnitId: text('logical_unit_id').notNull(),
+    parentUnitId: text('parent_unit_id'),
+    kind: text('kind').notNull(),
+    ordinal: integer('ordinal').notNull(),
+    legacyIdentity: text('legacy_identity'),
+    bodyPayloadId: text('body_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    contentHash: text('content_hash').notNull(),
+    locationPayloadId: text('location_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('representation_units_u0').on(t.revisionId, t.unitId)]
+)
+
+export const retrievalChunkRevisions = sqliteTable(
+  'retrieval_chunk_revisions',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    revisionId: text('revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    logicalUnitId: text('logical_unit_id').notNull(),
+    stableOwnerType: text('stable_owner_type').notNull(),
+    stableOwnerId: text('stable_owner_id').notNull(),
+    kind: text('kind').notNull(),
+    ordinal: integer('ordinal').notNull(),
+    orderedSpanRefs: text('ordered_span_refs').notNull(),
+    bodyPayloadId: text('body_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    auxPayloadId: text('aux_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    parentChunkId: text('parent_chunk_id'),
+    relations: text('relations').notNull(),
+    manualConstraintRefs: text('manual_constraint_refs').notNull(),
+    enabled: integer('enabled').notNull(),
+    contentHash: text('content_hash').notNull(),
+    availability: text('availability').notNull(),
+    legacyMetadata: text('legacy_metadata'),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('retrieval_chunk_revisions_u0').on(t.id, t.revisionId),
+    index('retrieval_chunk_revisions_i0').on(t.stableOwnerType, t.stableOwnerId),
+    index('retrieval_chunk_revisions_i1').on(t.revisionId, t.ordinal)
+  ]
+)
+
+export const sourceContentInventory = sqliteTable('source_content_inventory', {
+  id: text('id').primaryKey(),
+  revisionId: text('revision_id')
+    .notNull()
+    .references(() => representationRevisions.id),
+  nativeSpans: text('native_spans').notNull(),
+  measurementUnit: text('measurement_unit').notNull(),
+  denominator: real('denominator'),
+  denominatorState: text('denominator_state').notNull(),
+  represented: text('represented').notNull(),
+  lexicalIndexed: text('lexical_indexed').notNull(),
+  vectorIndexed: text('vector_indexed').notNull(),
+  excluded: text('excluded').notNull(),
+  unavailable: text('unavailable').notNull(),
+  reasonCode: text('reason_code'),
+  createdAt: integer('created_at').notNull()
+})
+
+export const representationDrafts = sqliteTable('representation_drafts', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  baseRevisionId: text('base_revision_id')
+    .notNull()
+    .references(() => representationRevisions.id),
+  baseContentHash: text('base_content_hash').notNull(),
+  patchesPayloadId: text('patches_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  editSequence: integer('edit_sequence').notNull(),
+  author: text('author').notNull(),
+  state: text('state').notNull(),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+  deletedAt: integer('deleted_at'),
+  updatedBy: text('updated_by')
+})
+
+export const manualUnitConstraints = sqliteTable('manual_unit_constraints', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  rootType: text('root_type').notNull(),
+  rootId: text('root_id').notNull(),
+  revisionId: text('revision_id')
+    .notNull()
+    .references(() => representationRevisions.id),
+  draftId: text('draft_id')
+    .notNull()
+    .references(() => representationDrafts.id),
+  operation: text('operation').notNull(),
+  anchors: text('anchors').notNull(),
+  fromToRefs: text('from_to_refs').notNull(),
+  beforeHash: text('before_hash').notNull(),
+  afterHash: text('after_hash').notNull(),
+  patchPayloadId: text('patch_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  author: text('author').notNull(),
+  reason: text('reason').notNull(),
+  editSequence: integer('edit_sequence').notNull(),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+/** Append-only draft states. Undo/redo also append; current sequence is never inferred from constraints. */
+export const representationDraftEdits = sqliteTable(
+  'representation_draft_edits',
+  {
+    id: text('id').primaryKey(),
+    draftId: text('draft_id')
+      .notNull()
+      .references(() => representationDrafts.id),
+    editSequence: integer('edit_sequence').notNull(),
+    action: text('action').notNull(),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    patchesPayloadId: text('patches_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    contentHash: text('content_hash').notNull(),
+    author: text('author').notNull(),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('representation_draft_edits_sequence').on(t.draftId, t.editSequence),
+    index('representation_draft_edits_scope').on(t.payloadScopeKey)
+  ]
+)
+
+export const overrideRebaseDecisions = sqliteTable('override_rebase_decisions', {
+  id: text('id').primaryKey(),
+  originalConstraintId: text('original_constraint_id')
+    .notNull()
+    .references(() => manualUnitConstraints.id),
+  newRevisionId: text('new_revision_id')
+    .notNull()
+    .references(() => representationRevisions.id),
+  snapshotHash: text('snapshot_hash').notNull(),
+  recipeId: text('recipe_id').notNull(),
+  candidateAnchorMappings: text('candidate_anchor_mappings').notNull(),
+  state: text('state').notNull(),
+  validation: text('validation').notNull(),
+  actor: text('actor').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+/** A real reparse binding, including the explicitly checked empty constraint set. */
+export const overrideRebasePlans = sqliteTable(
+  'override_rebase_plans',
+  {
+    id: text('id').primaryKey(),
+    baseRevisionId: text('base_revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    newRevisionId: text('new_revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    sourceDraftId: text('source_draft_id').references(() => representationDrafts.id),
+    sourceEditSequence: integer('source_edit_sequence'),
+    bindingHash: text('binding_hash').notNull(),
+    sourceEpoch: integer('source_epoch').notNull(),
+    policyEpoch: integer('policy_epoch').notNull(),
+    actor: text('actor').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [index('override_rebase_plans_target').on(t.newRevisionId)]
+)
+
+/** Append-only scoped snapshots; resolution and cancellation never overwrite an earlier decision. */
+export const overrideRebaseEdits = sqliteTable(
+  'override_rebase_edits',
+  {
+    id: text('id').primaryKey(),
+    rebaseId: text('rebase_id')
+      .notNull()
+      .references(() => overrideRebasePlans.id),
+    version: integer('version').notNull(),
+    action: text('action').notNull(),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    payloadId: text('payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    contentHash: text('content_hash').notNull(),
+    availability: text('availability').notNull(),
+    actor: text('actor').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('override_rebase_edits_version').on(t.rebaseId, t.version),
+    index('override_rebase_edits_scope').on(t.payloadScopeKey)
+  ]
+)
+
+export const retrievalProjections = sqliteTable(
+  'retrieval_projections',
+  {
+    id: text('id').primaryKey(),
+    payloadScopeKey: text('payload_scope_key'),
+    metadataPayloadId: text('metadata_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    metadataHash: text('metadata_hash'),
+    availability: text('availability').notNull().default('unavailable'),
+    chunkRevisionId: text('chunk_revision_id')
+      .notNull()
+      .references(() => retrievalChunkRevisions.id),
+    revisionId: text('revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    projectionIndexId: text('projection_index_id').references(() => vectorIndexCatalog.id),
+    orderedSourceSpans: text('ordered_source_spans').notNull(),
+    encodingSpans: text('encoding_spans').notNull(),
+    contextRefs: text('context_refs').notNull(),
+    embeddingProfileId: text('embedding_profile_id')
+      .notNull()
+      .references(() => embeddingProfiles.id),
+    serializationVersion: text('serialization_version').notNull(),
+    actualInputHash: text('actual_input_hash').notNull(),
+    representationContextHash: text('representation_context_hash').notNull(),
+    tokenMeasurement: text('token_measurement').notNull(),
+    coverage: text('coverage').notNull(),
+    indexState: text('index_state').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('retrieval_projections_u0').on(t.id, t.chunkRevisionId, t.embeddingProfileId),
+    index('retrieval_projections_i0').on(t.chunkRevisionId)
+  ]
+)
+
+export const vectorIndexCatalog = sqliteTable(
+  'vector_index_catalog',
+  {
+    id: text('id').primaryKey(),
+    embeddingProfileId: text('embedding_profile_id')
+      .notNull()
+      .references(() => embeddingProfiles.id),
+    compatibilityEpoch: text('compatibility_epoch')
+      .notNull()
+      .references(() => embeddingCompatibilityEpochs.id),
+    generation: integer('generation').notNull(),
+    tableName: text('table_name').notNull(),
+    dimension: integer('dimension').notNull(),
+    metric: text('metric').notNull(),
+    schemaVersion: text('schema_version').notNull(),
+    schemaHash: text('schema_hash').notNull(),
+    state: text('state').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('vector_index_catalog_u0').on(t.tableName),
+    uniqueIndex('vector_index_catalog_u1').on(t.embeddingProfileId, t.compatibilityEpoch, t.generation),
+    uniqueIndex('vector_index_catalog_u2').on(t.id, t.embeddingProfileId, t.compatibilityEpoch)
+  ]
+)
+
+/** A vector generation can project a retained revision independently of its original recipe. */
+export const vectorRevisionPlans = sqliteTable(
+  'vector_revision_plans',
+  {
+    physicalIndexId: text('physical_index_id')
+      .notNull()
+      .references(() => vectorIndexCatalog.id),
+    revisionId: text('revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    projectionIndexId: text('projection_index_id')
+      .notNull()
+      .references(() => vectorIndexCatalog.id),
+    state: text('state', { enum: ['projected', 'restricted'] }).notNull()
+  },
+  (t) => [
+    primaryKey({ columns: [t.physicalIndexId, t.revisionId] }),
+    check('vector_revision_plans_state', sql`${t.state} IN ('projected', 'restricted')`)
+  ]
+)
+
+export const embeddingCacheEntries = sqliteTable(
+  'embedding_cache_entries',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    embeddingProfileId: text('embedding_profile_id')
+      .notNull()
+      .references(() => embeddingProfiles.id),
+    compatibilityEpoch: text('compatibility_epoch')
+      .notNull()
+      .references(() => embeddingCompatibilityEpochs.id),
+    actualInputHash: text('actual_input_hash').notNull(),
+    representationContextHash: text('representation_context_hash').notNull(),
+    scopeKey: text('scope_key').notNull(),
+    vectorPayloadId: text('vector_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('embedding_cache_entries_u0').on(
+      t.embeddingProfileId,
+      t.compatibilityEpoch,
+      t.actualInputHash,
+      t.representationContextHash,
+      t.scopeKey
+    )
+  ]
+)
+
+export const indexRevisionEntries = sqliteTable(
+  'index_revision_entries',
+  {
+    id: text('id').primaryKey(),
+    projectionId: text('projection_id')
+      .notNull()
+      .references(() => retrievalProjections.id),
+    chunkRevisionId: text('chunk_revision_id')
+      .notNull()
+      .references(() => retrievalChunkRevisions.id),
+    embeddingProfileId: text('embedding_profile_id')
+      .notNull()
+      .references(() => embeddingProfiles.id),
+    compatibilityEpoch: text('compatibility_epoch')
+      .notNull()
+      .references(() => embeddingCompatibilityEpochs.id),
+    physicalIndexId: text('physical_index_id')
+      .notNull()
+      .references(() => vectorIndexCatalog.id),
+    actualInputHash: text('actual_input_hash').notNull(),
+    vecRowid: integer('vec_rowid').notNull(),
+    state: text('state').notNull(),
+    reasonCode: text('reason_code'),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('index_revision_entries_u0').on(t.physicalIndexId, t.projectionId),
+    uniqueIndex('index_revision_entries_u1').on(t.physicalIndexId, t.vecRowid)
+  ]
+)
+
+export const lexicalIndexCatalog = sqliteTable('lexical_index_catalog', {
+  id: text('id').primaryKey(),
+  generation: integer('generation').notNull(),
+  schemaHash: text('schema_hash').notNull(),
+  serializationVersion: text('serialization_version').notNull(),
+  state: text('state').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const lexicalIndexEntries = sqliteTable(
+  'lexical_index_entries',
+  {
+    id: text('id').primaryKey(),
+    lexicalIndexId: text('lexical_index_id')
+      .notNull()
+      .references(() => lexicalIndexCatalog.id),
+    chunkRevisionId: text('chunk_revision_id')
+      .notNull()
+      .references(() => retrievalChunkRevisions.id),
+    serializationVersion: text('serialization_version').notNull(),
+    actualInputHash: text('actual_input_hash').notNull(),
+    ftsRowid: integer('fts_rowid'),
+    identifierRowid: integer('identifier_rowid'),
+    fieldRowid: integer('field_rowid'),
+    state: text('state').notNull(),
+    reasonCode: text('reason_code'),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('lexical_index_entries_u0').on(t.lexicalIndexId, t.chunkRevisionId, t.serializationVersion),
+    uniqueIndex('lexical_index_entries_u1').on(t.lexicalIndexId, t.ftsRowid),
+    uniqueIndex('lexical_index_entries_fts_global').on(t.ftsRowid)
+  ]
+)
+
+/** Immutable search fields derived from a lexical entry's scoped payloads. */
+export const lexicalSearchFields = sqliteTable(
+  'lexical_search_fields',
+  {
+    lexicalEntryId: text('lexical_entry_id')
+      .primaryKey()
+      .references(() => lexicalIndexEntries.id),
+    actualInputHash: text('actual_input_hash').notNull(),
+    searchText: text('search_text'),
+    exactFields: text('exact_fields'),
+    headings: text('headings'),
+    reasonCode: text('reason_code')
+  },
+  (t) => [
+    check(
+      'lexical_search_fields_state',
+      sql`(${t.reasonCode} IS NULL AND ${t.searchText} IS NOT NULL AND ${t.exactFields} IS NOT NULL
+        AND json_type(${t.exactFields})='array' AND ${t.headings} IS NOT NULL)
+      OR (${t.reasonCode} IS NOT NULL AND ${t.searchText} IS NULL AND ${t.exactFields} IS NULL AND ${t.headings} IS NULL)`
+    )
+  ]
+)
+
+export const indexManifests = sqliteTable('index_manifests', {
+  id: text('id').primaryKey(),
+  baseManifestId: text('base_manifest_id'),
+  memberHash: text('member_hash').notNull(),
+  embeddingProfileId: text('embedding_profile_id').references(() => embeddingProfiles.id),
+  compatibilityEpoch: text('compatibility_epoch').references(() => embeddingCompatibilityEpochs.id),
+  lexicalIndexId: text('lexical_index_id').references(() => lexicalIndexCatalog.id),
+  lexicalBinding: text('lexical_binding').notNull(),
+  vectorBinding: text('vector_binding').notNull(),
+  strategyHash: text('strategy_hash').notNull(),
+  purpose: text('purpose').notNull(),
+  state: text('state').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const indexManifestEntries = sqliteTable(
+  'index_manifest_entries',
+  {
+    id: text('id').primaryKey(),
+    manifestId: text('manifest_id')
+      .notNull()
+      .references(() => indexManifests.id),
+    rootType: text('root_type').notNull(),
+    rootId: text('root_id').notNull(),
+    revisionId: text('revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('index_manifest_entries_u0').on(t.manifestId, t.rootType, t.rootId)]
+)
+
+export const manifestProjectionMembers = sqliteTable(
+  'manifest_projection_members',
+  {
+    id: text('id').primaryKey(),
+    manifestId: text('manifest_id')
+      .notNull()
+      .references(() => indexManifests.id),
+    indexEntryId: text('index_entry_id')
+      .notNull()
+      .references(() => indexRevisionEntries.id),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('manifest_projection_members_u0').on(t.manifestId, t.indexEntryId)]
+)
+
+export const manifestLexicalMembers = sqliteTable(
+  'manifest_lexical_members',
+  {
+    id: text('id').primaryKey(),
+    manifestId: text('manifest_id')
+      .notNull()
+      .references(() => indexManifests.id),
+    lexicalEntryId: text('lexical_entry_id')
+      .notNull()
+      .references(() => lexicalIndexEntries.id),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('manifest_lexical_members_u0').on(t.manifestId, t.lexicalEntryId)]
+)
+
+export const indexPins = sqliteTable(
+  'index_pins',
+  {
+    id: text('id').primaryKey(),
+    manifestId: text('manifest_id')
+      .notNull()
+      .references(() => indexManifests.id),
+    physicalIndexId: text('physical_index_id').references(() => vectorIndexCatalog.id),
+    ownerType: text('owner_type').notNull(),
+    ownerId: text('owner_id').notNull(),
+    expiresAt: integer('expires_at'),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('index_pins_u0').on(t.ownerType, t.ownerId, t.manifestId)]
+)
+
+export const activeIndex = sqliteTable('active_index', {
+  key: text('key').primaryKey(),
+  manifestId: text('manifest_id')
+    .notNull()
+    .references(() => indexManifests.id),
+  sequence: integer('sequence').notNull()
+})
+
+export const changePreviews = sqliteTable('change_previews', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  draftId: text('draft_id').references(() => representationDrafts.id),
+  action: text('action').notNull(),
+  baseManifestId: text('base_manifest_id').references(() => indexManifests.id),
+  contentHash: text('content_hash').notNull(),
+  permissionHash: text('permission_hash').notNull(),
+  configHash: text('config_hash').notNull(),
+  impactPayloadId: text('impact_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  expiresAt: integer('expires_at').notNull(),
+  consumedAt: integer('consumed_at'),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+/** Frozen correction bodies retain the source's own erasable lifecycle.
+ * change_previews stores only the token and non-content impact metadata. */
+export const draftChangePlans = sqliteTable('draft_change_plans', {
+  id: text('id').primaryKey(),
+  previewId: text('preview_id')
+    .notNull()
+    .unique()
+    .references(() => changePreviews.id),
+  draftId: text('draft_id')
+    .notNull()
+    .references(() => representationDrafts.id),
+  baseRevisionId: text('base_revision_id')
+    .notNull()
+    .references(() => representationRevisions.id),
+  editSequence: integer('edit_sequence').notNull(),
+  revisionId: text('revision_id').notNull().unique(),
+  candidateManifestId: text('candidate_manifest_id').notNull().unique(),
+  actor: text('actor').notNull(),
+  payloadScopeKey: text('payload_scope_key').notNull(),
+  planPayloadId: text('plan_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  contentHash: text('content_hash').notNull(),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const healthChecks = sqliteTable('health_checks', {
+  id: text('id').primaryKey(),
+  rootType: text('root_type').notNull(),
+  rootId: text('root_id').notNull(),
+  detectorVersion: text('detector_version').notNull(),
+  checkedAt: integer('checked_at').notNull(),
+  manifestId: text('manifest_id').references(() => indexManifests.id),
+  resultState: text('result_state').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const healthObservations = sqliteTable('health_observations', {
+  id: text('id').primaryKey(),
+  checkId: text('check_id')
+    .notNull()
+    .references(() => healthChecks.id),
+  unitRef: text('unit_ref').notNull(),
+  metric: text('metric').notNull(),
+  value: real('value'),
+  unit: text('unit').notNull(),
+  denominator: real('denominator'),
+  reasonCode: text('reason_code'),
+  createdAt: integer('created_at').notNull()
+})
+
+export const healthIssues = sqliteTable('health_issues', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  reasonCode: text('reason_code').notNull().default('LEGACY_REASON_UNKNOWN'),
+  version: integer('version').notNull().default(0),
+  identityKey: text('identity_key'),
+  checkId: text('check_id')
+    .notNull()
+    .references(() => healthChecks.id),
+  rootType: text('root_type').notNull(),
+  rootId: text('root_id').notNull(),
+  locationPayloadId: text('location_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  category: text('category').notNull(),
+  severity: text('severity').notNull(),
+  basisPayloadId: text('basis_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  detectorOrigin: text('detector_origin').notNull(),
+  reviewStatus: text('review_status').notNull(),
+  resolution: text('resolution').notNull(),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+  deletedAt: integer('deleted_at'),
+  updatedBy: text('updated_by')
+})
+
+/** Append-only occurrences retain every detector run without rewriting issue basis. */
+export const healthIssueOccurrences = sqliteTable('health_issue_occurrences', {
+  id: text('id').primaryKey(),
+  checkId: text('check_id')
+    .notNull()
+    .references(() => healthChecks.id),
+  issueId: text('issue_id')
+    .notNull()
+    .references(() => healthIssues.id),
+  createdAt: integer('created_at').notNull()
+})
+
+export const processingStageEvents = sqliteTable('processing_stage_events', {
+  id: text('id').primaryKey(),
+  rootType: text('root_type').notNull(),
+  rootId: text('root_id').notNull(),
+  jobId: text('job_id').notNull(),
+  attempt: integer('attempt').notNull(),
+  stage: text('stage').notNull(),
+  status: text('status').notNull(),
+  startedAt: integer('started_at'),
+  endedAt: integer('ended_at'),
+  count: integer('count'),
+  reasonCode: text('reason_code'),
+  createdAt: integer('created_at').notNull()
+})
+
+export const ragRuns = sqliteTable(
+  'rag_runs',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    conversationId: text('conversation_id'),
+    messageId: text('message_id'),
+    queryPayloadId: text('query_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    /** Versioned diagnostic payload; originalQueryHash continues to bind only the query. */
+    tracePayloadId: text('trace_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    traceHash: text('trace_hash'),
+    originalQueryHash: text('original_query_hash').notNull(),
+    scopeHash: text('scope_hash').notNull(),
+    /** Native request readers have no durable manifest; never invent one for retention. */
+    manifestId: text('manifest_id').references(() => indexManifests.id),
+    /** Trace pinning also works for native readers without creating an index pin. */
+    pinned: integer('pinned').notNull().default(0),
+    configHash: text('config_hash').notNull(),
+    parentRunId: text('parent_run_id'),
+    intent: text('intent').notNull(),
+    status: text('status').notNull(),
+    retention: text('retention').notNull(),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull()
+  },
+  (t) => [check('rag_runs_pinned_valid', sql`typeof(${t.pinned}) = 'integer' AND ${t.pinned} IN (0, 1)`)]
+)
+
+export const ragStageEvents = sqliteTable(
+  'rag_stage_events',
+  {
+    id: text('id').primaryKey(),
+    runId: text('run_id')
+      .notNull()
+      .references(() => ragRuns.id),
+    sequence: integer('sequence').notNull(),
+    stage: text('stage').notNull(),
+    status: text('status').notNull(),
+    durationMs: real('duration_ms').notNull(),
+    inputSummary: text('input_summary').notNull(),
+    outputSummary: text('output_summary').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('rag_stage_events_u0').on(t.runId, t.sequence)]
+)
+
+export const ragCandidates = sqliteTable('rag_candidates', {
+  id: text('id').primaryKey(),
+  runId: text('run_id')
+    .notNull()
+    .references(() => ragRuns.id),
+  stage: text('stage').notNull(),
+  channel: text('channel').notNull(),
+  chunkRevisionId: text('chunk_revision_id')
+    .notNull()
+    .references(() => retrievalChunkRevisions.id),
+  rawRank: integer('raw_rank'),
+  rawScore: real('raw_score'),
+  fusedRank: integer('fused_rank'),
+  finalRank: integer('final_rank'),
+  decision: text('decision').notNull(),
+  reasonCode: text('reason_code'),
+  createdAt: integer('created_at').notNull()
+})
+
+export const ragQueryPlans = sqliteTable('rag_query_plans', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  runId: text('run_id')
+    .notNull()
+    .references(() => ragRuns.id),
+  originalQueryHash: text('original_query_hash').notNull(),
+  planPayloadId: text('plan_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  effectiveScopeHash: text('effective_scope_hash').notNull(),
+  plannerVersion: text('planner_version').notNull(),
+  budget: text('budget').notNull(),
+  stopReason: text('stop_reason'),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const ragContextPlans = sqliteTable(
+  'rag_context_plans',
+  {
+    id: text('id').primaryKey(),
+    runId: text('run_id')
+      .notNull()
+      .references(() => ragRuns.id),
+    attempt: integer('attempt').notNull(),
+    step: integer('step').notNull(),
+    modelProfile: text('model_profile').notNull(),
+    tokenLedger: text('token_ledger').notNull(),
+    evidenceSelection: text('evidence_selection').notNull(),
+    omission: text('omission').notNull(),
+    facetCoverage: text('facet_coverage').notNull(),
+    stopReason: text('stop_reason'),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('rag_context_plans_u0').on(t.runId, t.attempt, t.step)]
+)
+
+export const modelEvidenceAttempts = sqliteTable(
+  'model_evidence_attempts',
+  {
+    id: text('id').primaryKey(),
+    runId: text('run_id')
+      .notNull()
+      .references(() => ragRuns.id),
+    attempt: integer('attempt').notNull(),
+    step: integer('step').notNull(),
+    contextPlanId: text('context_plan_id')
+      .notNull()
+      .references(() => ragContextPlans.id),
+    protocol: text('protocol').notNull(),
+    modelProfile: text('model_profile').notNull(),
+    orderedEvidenceRefs: text('ordered_evidence_refs').notNull(),
+    evidenceDigest: text('evidence_digest').notNull(),
+    budget: text('budget').notNull(),
+    truncation: text('truncation').notNull(),
+    sendStatus: text('send_status').notNull(),
+    httpStatus: integer('http_status'),
+    captureState: text('capture_state').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('model_evidence_attempts_u0').on(t.runId, t.attempt, t.step)]
+)
+
+export const evidenceSnapshots = sqliteTable('evidence_snapshots', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  vaultId: text('vault_id').notNull(),
+  rootType: text('root_type').notNull(),
+  rootId: text('root_id').notNull(),
+  revisionId: text('revision_id').references(() => representationRevisions.id),
+  /** Mutually exclusive with a persistent revision or a captured web input. */
+  nativeBinding: text('native_binding'),
+  /** Actual public input receipt; never a synthetic native/SourceIR binding. */
+  webBinding: text('web_binding'),
+  view: text('view').notNull(),
+  spans: text('spans').notNull(),
+  contentHash: text('content_hash').notNull(),
+  trust: text('trust').notNull(),
+  provenance: text('provenance').notNull(),
+  navigationTarget: text('navigation_target').notNull(),
+  bodyPayloadId: text('body_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  auxiliaryPayloadId: text('auxiliary_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const evidenceBundles = sqliteTable(
+  'evidence_bundles',
+  {
+    id: text('id').primaryKey(),
+    contentHash: text('content_hash').notNull(),
+    relations: text('relations').notNull(),
+    createdAt: integer('created_at').notNull(),
+    /** Nullable legacy identity never acquires a fabricated body on read. */
+    revisionId: text('revision_id').references(() => representationRevisions.id),
+    payloadScopeKey: text('payload_scope_key'),
+    bodyPayloadId: text('body_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    auxiliaryPayloadId: text('auxiliary_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull().default('unavailable')
+  },
+  (t) => [
+    index('evidence_bundles_payload_scope_key_idx').on(t.payloadScopeKey),
+    index('evidence_bundles_body_payload_id_fk').on(t.bodyPayloadId),
+    index('evidence_bundles_auxiliary_payload_id_fk').on(t.auxiliaryPayloadId)
+  ]
+)
+
+export const evidenceBundleMembers = sqliteTable(
+  'evidence_bundle_members',
+  {
+    id: text('id').primaryKey(),
+    bundleId: text('bundle_id')
+      .notNull()
+      .references(() => evidenceBundles.id),
+    evidenceId: text('evidence_id')
+      .notNull()
+      .references(() => evidenceSnapshots.id),
+    ordinal: integer('ordinal').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('evidence_bundle_members_u0').on(t.bundleId, t.ordinal)]
+)
+
+export const citationEntries = sqliteTable(
+  'citation_entries',
+  {
+    id: text('id').primaryKey(),
+    scopeType: text('scope_type').notNull(),
+    scopeId: text('scope_id').notNull(),
+    citationNo: integer('citation_no').notNull(),
+    evidenceId: text('evidence_id').references(() => evidenceSnapshots.id),
+    bundleId: text('bundle_id').references(() => evidenceBundles.id),
+    contentHash: text('content_hash').notNull(),
+    retired: integer('retired').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('citation_entries_u0').on(t.scopeType, t.scopeId, t.citationNo)]
+)
+
+export const citationSendMembers = sqliteTable(
+  'citation_send_members',
+  {
+    id: text('id').primaryKey(),
+    citationEntryId: text('citation_entry_id')
+      .notNull()
+      .references(() => citationEntries.id),
+    attemptId: text('attempt_id')
+      .notNull()
+      .references(() => modelEvidenceAttempts.id),
+    step: integer('step').notNull(),
+    sendState: text('send_state').notNull(),
+    contentHash: text('content_hash').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('citation_send_members_u0').on(t.citationEntryId, t.attemptId, t.step)]
+)
+
+export const answerEvidenceLinks = sqliteTable('answer_evidence_links', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  messageId: text('message_id').notNull(),
+  citationEntryId: text('citation_entry_id')
+    .notNull()
+    .references(() => citationEntries.id),
+  runId: text('run_id')
+    .notNull()
+    .references(() => ragRuns.id),
+  attemptId: text('attempt_id')
+    .notNull()
+    .references(() => modelEvidenceAttempts.id),
+  /** Native evidence is versioned through its immutable citation entry/snapshot. */
+  revisionId: text('revision_id').references(() => representationRevisions.id),
+  chunkRevisionId: text('chunk_revision_id').references(() => retrievalChunkRevisions.id),
+  locationPayloadId: text('location_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  textHash: text('text_hash').notNull(),
+  coverageState: text('coverage_state').notNull(),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const answerFeedback = sqliteTable(
+  'answer_feedback',
+  {
+    id: text('id').primaryKey(),
+    /** User-authored feedback has its own lifetime; a missing diagnostic run is not fabricated. */
+    payloadScopeKey: text('payload_scope_key'),
+    messageId: text('message_id').notNull(),
+    runId: text('run_id').references(() => ragRuns.id),
+    type: text('type').notNull(),
+    notePayloadId: text('note_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    evidenceRefs: text('evidence_refs').notNull(),
+    /** Null only for pre-service legacy records; exact repeated submissions share one receipt. */
+    requestHash: text('request_hash'),
+    issueId: text('issue_id').references(() => healthIssues.id),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('answer_feedback_request').on(t.messageId, t.requestHash)]
+)
+
+export const artifactDependencies = sqliteTable(
+  'artifact_dependencies',
+  {
+    id: text('id').primaryKey(),
+    artifactRef: text('artifact_ref').notNull(),
+    parentEvidenceId: text('parent_evidence_id').references(() => evidenceSnapshots.id),
+    parentArtifactRef: text('parent_artifact_ref'),
+    purpose: text('purpose').notNull(),
+    authorizationContext: text('authorization_context').notNull(),
+    policyEpoch: integer('policy_epoch').notNull(),
+    state: text('state').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [index('artifact_dependencies_i0').on(t.parentEvidenceId)]
+)
+
+export const safeAuditPayloads = sqliteTable('safe_audit_payloads', {
+  id: text('id').primaryKey(),
+  agentAuditId: text('agent_audit_id'),
+  schemaVersion: text('schema_version').notNull(),
+  action: text('action').notNull(),
+  result: text('result').notNull(),
+  count: integer('count'),
+  durationMs: real('duration_ms'),
+  safeRef: text('safe_ref').notNull(),
+  errorCode: text('error_code'),
+  createdAt: integer('created_at').notNull()
+})
+
+export const evalDatasets = sqliteTable('eval_datasets', {
+  id: text('id').primaryKey(),
+  name: text('name').notNull(),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+  deletedAt: integer('deleted_at'),
+  updatedBy: text('updated_by')
+})
+
+export const evalDatasetVersions = sqliteTable(
+  'eval_dataset_versions',
+  {
+    id: text('id').primaryKey(),
+    datasetId: text('dataset_id')
+      .notNull()
+      .references(() => evalDatasets.id),
+    version: integer('version').notNull(),
+    collectionHash: text('collection_hash').notNull(),
+    state: text('state').notNull(),
+    frozenAt: integer('frozen_at'),
+    annotationProvenance: text('annotation_provenance').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('eval_dataset_versions_u0').on(t.datasetId, t.version)]
+)
+
+export const evalCases = sqliteTable(
+  'eval_cases',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    versionId: text('version_id')
+      .notNull()
+      .references(() => evalDatasetVersions.id),
+    questionPayloadId: text('question_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    scenario: text('scenario').notNull(),
+    format: text('format').notNull(),
+    scope: text('scope').notNull(),
+    expectedAtomRefs: text('expected_atom_refs').notNull(),
+    expectedAnswerPayloadId: text('expected_answer_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    mustPass: integer('must_pass').notNull(),
+    author: text('author').notNull(),
+    status: text('status').notNull(),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('eval_cases_u0').on(t.id, t.versionId)]
+)
+
+export const evalEvidenceAtoms = sqliteTable('eval_evidence_atoms', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  datasetVersionId: text('dataset_version_id')
+    .notNull()
+    .references(() => evalDatasetVersions.id),
+  sourceKey: text('source_key').notNull(),
+  rootType: text('root_type').notNull(),
+  rootId: text('root_id').notNull(),
+  originalHash: text('original_hash').notNull(),
+  nativeSpans: text('native_spans').notNull(),
+  assertionPayloadId: text('assertion_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  requiredContextPayloadId: text('required_context_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  units: text('units').notNull(),
+  equivalencePolicy: text('equivalence_policy').notNull(),
+  humanOrigin: text('human_origin').notNull(),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull(),
+  equivalencePayloadId: text('equivalence_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  humanBasisPayloadId: text('human_basis_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' })
+})
+
+export const evalPlans = sqliteTable(
+  'eval_plans',
+  {
+    id: text('id').primaryKey(),
+    datasetVersionId: text('dataset_version_id')
+      .notNull()
+      .references(() => evalDatasetVersions.id),
+    configurations: text('configurations').notNull(),
+    baselineManifestId: text('baseline_manifest_id')
+      .notNull()
+      .references(() => indexManifests.id),
+    candidateManifestId: text('candidate_manifest_id')
+      .notNull()
+      .references(() => indexManifests.id),
+    modelHash: text('model_hash'),
+    strategyHash: text('strategy_hash').notNull(),
+    controlHash: text('control_hash').notNull(),
+    repetitions: integer('repetitions').notNull(),
+    budget: text('budget').notNull(),
+    matrixHash: text('matrix_hash').notNull(),
+    resultSelectionPolicy: text('result_selection_policy').notNull(),
+    frozenAt: integer('frozen_at'),
+    createdAt: integer('created_at').notNull(),
+    modelProfileId: text('model_profile_id'),
+    metricVersion: text('metric_version').notNull(),
+    gatePolicyId: text('gate_policy_id')
+      .notNull()
+      .references(() => qualityGatePolicies.id),
+    judgePromptHash: text('judge_prompt_hash').notNull(),
+    judgeParserHash: text('judge_parser_hash').notNull(),
+    planHash: text('plan_hash').notNull(),
+    /** NULL provenance is legacy diagnostic data, never formal admission. */
+    evaluationMode: text('evaluation_mode'),
+    resultKind: text('result_kind'),
+    datasetHash: text('dataset_hash'),
+    rubricHash: text('rubric_hash'),
+    modelBinding: text('model_binding'),
+    executionPolicy: text('execution_policy'),
+    judgeBinding: text('judge_binding'),
+    confirmationActor: text('confirmation_actor'),
+    confirmationKey: text('confirmation_key'),
+    confirmationPreviewId: text('confirmation_preview_id').references(() => changePreviews.id),
+    confirmationRequestHash: text('confirmation_request_hash')
+  },
+  (t) => [
+    uniqueIndex('eval_plans_u0').on(t.id, t.datasetVersionId),
+    uniqueIndex('eval_plans_confirmation_key').on(t.confirmationActor, t.confirmationKey),
+    uniqueIndex('eval_plans_confirmation_preview').on(t.confirmationPreviewId)
+  ]
+)
+
+export const evalExpectedMatrix = sqliteTable(
+  'eval_expected_matrix',
+  {
+    id: text('id').primaryKey(),
+    planId: text('plan_id')
+      .notNull()
+      .references(() => evalPlans.id),
+    datasetVersionId: text('dataset_version_id')
+      .notNull()
+      .references(() => evalDatasetVersions.id),
+    caseId: text('case_id')
+      .notNull()
+      .references(() => evalCases.id),
+    configurationId: text('configuration_id').notNull(),
+    repetition: integer('repetition').notNull(),
+    sourceBindings: text('source_bindings').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('eval_expected_matrix_u0').on(t.planId, t.caseId, t.configurationId, t.repetition),
+    uniqueIndex('eval_expected_matrix_u1').on(t.id, t.planId)
+  ]
+)
+
+export const evalRuns = sqliteTable(
+  'eval_runs',
+  {
+    id: text('id').primaryKey(),
+    evalPlanId: text('eval_plan_id')
+      .notNull()
+      .references(() => evalPlans.id),
+    parserVersion: text('parser_version').notNull(),
+    metricVersion: text('metric_version').notNull(),
+    status: text('status').notNull(),
+    budget: text('budget').notNull(),
+    resultKind: text('result_kind'),
+    controlHash: text('control_hash'),
+    rubricHash: text('rubric_hash'),
+    /** NULL is an older, unowned run. Queue ownership is bound once. */
+    jobId: text('job_id').references(() => jobs.id),
+    startedAt: integer('started_at'),
+    activeCellId: text('active_cell_id').references(() => evalExpectedMatrix.id),
+    activeExecutionId: text('active_execution_id'),
+    activeAttempt: integer('active_attempt'),
+    activeMessageId: text('active_message_id').references(() => messages.id, { onDelete: 'set null' }),
+    activeMessageBoundAt: integer('active_message_bound_at'),
+    activeStartedAt: integer('active_started_at'),
+    generationReservedCalls: integer('generation_reserved_calls'),
+    generationReservedTokens: integer('generation_reserved_tokens'),
+    generationReservedUsd: real('generation_reserved_usd'),
+    answerEmbeddingReservedUsd: real('answer_embedding_reserved_usd').notNull().default(0),
+    activeGenerationReservedCalls: integer('active_generation_reserved_calls'),
+    activeGenerationReservedTokens: integer('active_generation_reserved_tokens'),
+    activeGenerationReservedUsd: real('active_generation_reserved_usd'),
+    activeAnswerEmbeddingReservedUsd: real('active_answer_embedding_reserved_usd').notNull().default(0),
+    activeScoringId: text('active_scoring_id'),
+    activeScoringExecutionId: text('active_scoring_execution_id').references((): AnySQLiteColumn => evalExecutionAttempts.id),
+    activeScoringAttempt: integer('active_scoring_attempt'),
+    activeScoringStartedAt: integer('active_scoring_started_at'),
+    judgeReservedCalls: integer('judge_reserved_calls'),
+    judgeReservedTokens: integer('judge_reserved_tokens'),
+    judgeReservedUsd: real('judge_reserved_usd'),
+    activeJudgeReservedCalls: integer('active_judge_reserved_calls'),
+    activeJudgeReservedTokens: integer('active_judge_reserved_tokens'),
+    activeJudgeReservedUsd: real('active_judge_reserved_usd'),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('eval_runs_u0').on(t.id, t.evalPlanId),
+    uniqueIndex('eval_runs_job_id').on(t.jobId),
+    uniqueIndex('eval_runs_active_scoring_id').on(t.activeScoringId),
+    uniqueIndex('eval_runs_active_scoring_execution').on(t.activeScoringExecutionId)
+  ]
+)
+
+/** Per-day upper bounds for cloud query requests reserved by formal evaluations. */
+export const evalCloudBudgetDays = sqliteTable(
+  'eval_cloud_budget_days',
+  {
+    date: text('date').primaryKey(),
+    reservedUsd: real('reserved_usd').notNull()
+  },
+  (t) => [check('eval_cloud_budget_days_positive', sql`typeof(${t.reservedUsd}) IN ('integer','real') AND ${t.reservedUsd} > 0`)]
+)
+
+export const evalExecutionAttempts = sqliteTable(
+  'eval_execution_attempts',
+  {
+    id: text('id').primaryKey(),
+    runId: text('run_id')
+      .notNull()
+      .references(() => evalRuns.id),
+    matrixCellId: text('matrix_cell_id')
+      .notNull()
+      .references(() => evalExpectedMatrix.id),
+    attempt: integer('attempt').notNull(),
+    status: text('status').notNull(),
+    traceRefs: text('trace_refs').notNull(),
+    messageId: text('message_id').references(() => messages.id, { onDelete: 'set null' }),
+    answerHash: text('answer_hash'),
+    generationReservedCalls: integer('generation_reserved_calls'),
+    generationReservedTokens: integer('generation_reserved_tokens'),
+    generationReservedUsd: real('generation_reserved_usd'),
+    /** Independent complete/unknown observation; NULL legacy never means zero violations. */
+    authorizationObservation: text('authorization_observation'),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('eval_execution_attempts_u0').on(t.runId, t.matrixCellId, t.attempt)]
+)
+
+export const evalScoringAttempts = sqliteTable(
+  'eval_scoring_attempts',
+  {
+    id: text('id').primaryKey(),
+    executionAttemptId: text('execution_attempt_id')
+      .notNull()
+      .references(() => evalExecutionAttempts.id),
+    attempt: integer('attempt').notNull(),
+    judgeType: text('judge_type').notNull(),
+    judgeProfile: text('judge_profile').notNull(),
+    metricVersion: text('metric_version').notNull(),
+    rubricHash: text('rubric_hash'),
+    expiresAt: integer('expires_at'),
+    status: text('status').notNull(),
+    ownerRunId: text('owner_run_id').references(() => evalRuns.id),
+    judgeReservedCalls: integer('judge_reserved_calls'),
+    judgeReservedTokens: integer('judge_reserved_tokens'),
+    judgeReservedUsd: real('judge_reserved_usd'),
+    rawJudgmentPayloadId: text('raw_judgment_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    rawJudgmentHash: text('raw_judgment_hash'),
+    payloadScopeKey: text('payload_scope_key'),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('eval_scoring_attempts_u0').on(t.executionAttemptId, t.attempt)]
+)
+
+export const evalCaseResults = sqliteTable(
+  'eval_case_results',
+  {
+    /** SQLite insert order is local completion order, not a domain identity. */
+    completionSequence: integer('completion_sequence').primaryKey({ autoIncrement: true }),
+    id: text('id').notNull().unique(),
+    matrixCellId: text('matrix_cell_id')
+      .notNull()
+      .references(() => evalExpectedMatrix.id),
+    runId: text('run_id')
+      .notNull()
+      .references(() => evalRuns.id),
+    executionAttemptId: text('execution_attempt_id')
+      .notNull()
+      .references(() => evalExecutionAttempts.id),
+    scoringAttemptId: text('scoring_attempt_id')
+      .notNull()
+      .references(() => evalScoringAttempts.id),
+    dimension: text('dimension').notNull(),
+    status: text('status').notNull(),
+    rawScore: real('raw_score'),
+    effectiveScore: real('effective_score'),
+    caseVerdict: text('case_verdict').notNull(),
+    reasonCode: text('reason_code'),
+    traceRefs: text('trace_refs').notNull(),
+    judgeType: text('judge_type').notNull(),
+    createdAt: integer('created_at').notNull(),
+    resultKind: text('result_kind'),
+    controlHash: text('control_hash'),
+    rubricHash: text('rubric_hash'),
+    /** An appended attribution never mutates or replaces its measured base. */
+    attributionOf: text('attribution_of'),
+    attributionVersion: integer('attribution_version').notNull().default(0)
+  },
+  (t) => [
+    uniqueIndex('eval_case_results_u0')
+      .on(t.scoringAttemptId, t.dimension)
+      .where(sql`${t.attributionOf} IS NULL`),
+    uniqueIndex('eval_case_results_attribution').on(t.attributionOf, t.attributionVersion),
+    foreignKey({ columns: [t.attributionOf], foreignColumns: [t.id] })
+  ]
+)
+
+/** Human attribution is an independent append-only conclusion. It never
+ * replaces a machine result or a terminal invalidation attribution. */
+export const evalAttributionReviews = sqliteTable(
+  'eval_attribution_reviews',
+  {
+    id: text('id').primaryKey(),
+    resultId: text('result_id')
+      .notNull()
+      .references(() => evalCaseResults.id),
+    version: integer('version').notNull(),
+    category: text('category').notNull(),
+    actor: text('actor').notNull(),
+    notePayloadId: text('note_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    noteHash: text('note_hash').notNull(),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    auditId: text('audit_id')
+      .notNull()
+      .references(() => safeAuditPayloads.id),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('eval_attribution_reviews_version').on(t.resultId, t.version),
+    index('eval_attribution_reviews_note').on(t.notePayloadId),
+    index('eval_attribution_reviews_audit').on(t.auditId)
+  ]
+)
+
+/** Independent human calibration facts. Existing model scores and answers stay
+ * in their canonical owners; these rows retain only bindings and human input. */
+export const evalJudgeStudies = sqliteTable(
+  'eval_judge_studies',
+  {
+    id: text('id').primaryKey(),
+    datasetVersionId: text('dataset_version_id')
+      .notNull()
+      .references(() => evalDatasetVersions.id),
+    datasetHash: text('dataset_hash').notNull(),
+    metricVersion: text('metric_version').notNull(),
+    judgeIdentityHash: text('judge_identity_hash').notNull(),
+    judgePromptHash: text('judge_prompt_hash').notNull(),
+    judgeParserHash: text('judge_parser_hash').notNull(),
+    calibrationCaseIds: text('calibration_case_ids').notNull(),
+    holdoutCaseIds: text('holdout_case_ids').notNull(),
+    minimumCalibrationCases: integer('minimum_calibration_cases').notNull(),
+    minimumHoldoutCases: integer('minimum_holdout_cases').notNull(),
+    scoreTolerance: real('score_tolerance').notNull(),
+    originalBindings: text('original_bindings').notNull(),
+    authorRef: text('author_ref').notNull(),
+    attestationPayloadId: text('attestation_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    attestationHash: text('attestation_hash').notNull(),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    availability: text('availability').notNull().default('available'),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [index('eval_judge_studies_lookup').on(t.datasetVersionId, t.metricVersion, t.judgeIdentityHash, t.createdAt)]
+)
+export const evalJudgeHumanReviews = sqliteTable(
+  'eval_judge_human_reviews',
+  {
+    id: text('id').primaryKey(),
+    studyId: text('study_id')
+      .notNull()
+      .references(() => evalJudgeStudies.id),
+    executionAttemptId: text('execution_attempt_id')
+      .notNull()
+      .references(() => evalExecutionAttempts.id),
+    answerHash: text('answer_hash').notNull(),
+    version: integer('version').notNull(),
+    humanScore: real('human_score'),
+    humanVerdict: text('human_verdict').notNull(),
+    authorRef: text('author_ref').notNull(),
+    basisPayloadId: text('basis_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    basisHash: text('basis_hash').notNull(),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    availability: text('availability').notNull().default('available'),
+    idempotencyKey: text('idempotency_key').notNull(),
+    requestHash: text('request_hash').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('eval_judge_human_reviews_version').on(t.studyId, t.executionAttemptId, t.version),
+    uniqueIndex('eval_judge_human_reviews_request').on(t.authorRef, t.idempotencyKey)
+  ]
+)
+
+export const evalMetricResults = sqliteTable('eval_metric_results', {
+  id: text('id').primaryKey(),
+  runId: text('run_id')
+    .notNull()
+    .references(() => evalRuns.id),
+  metricVersion: text('metric_version').notNull(),
+  eligibleN: integer('eligible_n').notNull(),
+  frozenN: integer('frozen_n').notNull(),
+  attemptedN: integer('attempted_n').notNull(),
+  completedN: integer('completed_n').notNull(),
+  validN: integer('valid_n').notNull(),
+  failedN: integer('failed_n').notNull(),
+  unscoredN: integer('unscored_n').notNull(),
+  invalidatedN: integer('invalidated_n').notNull(),
+  excludedByPolicyN: integer('excluded_by_policy_n').notNull(),
+  officialValue: real('official_value'),
+  diagnosticPartial: real('diagnostic_partial'),
+  reasonCode: text('reason_code'),
+  createdAt: integer('created_at').notNull()
+})
+
+export const qualityGatePolicies = sqliteTable('quality_gate_policies', {
+  id: text('id').primaryKey(),
+  policyVersion: text('policy_version').notNull(),
+  mandatoryChecks: text('mandatory_checks').notNull(),
+  mustPassCaseRules: text('must_pass_case_rules').notNull(),
+  scenarioThresholds: text('scenario_thresholds').notNull(),
+  sampleRules: text('sample_rules').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const qualityGateRuns = sqliteTable('quality_gate_runs', {
+  id: text('id').primaryKey(),
+  policyId: text('policy_id')
+    .notNull()
+    .references(() => qualityGatePolicies.id),
+  evalRunId: text('eval_run_id')
+    .notNull()
+    .references(() => evalRuns.id),
+  values: text('values').notNull(),
+  denominators: text('denominators').notNull(),
+  decision: text('decision').notNull(),
+  reasons: text('reasons').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const indexPublications = sqliteTable(
+  'index_publications',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    fromManifestId: text('from_manifest_id').references(() => indexManifests.id),
+    toManifestId: text('to_manifest_id')
+      .notNull()
+      .references(() => indexManifests.id),
+    gateRunId: text('gate_run_id').references(() => qualityGateRuns.id),
+    previewId: text('preview_id').references(() => changePreviews.id),
+    actor: text('actor').notNull(),
+    idempotencyKeyHash: text('idempotency_key_hash'),
+    reason: text('reason').notNull(),
+    rollbackOf: text('rollback_of'),
+    createdAt: integer('created_at').notNull(),
+    reasonPayloadId: text('reason_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull()
+  },
+  (t) => [uniqueIndex('index_publications_idempotency').on(t.actor, t.idempotencyKeyHash)]
+)
+
+export const indexCandidateDecisions = sqliteTable(
+  'index_candidate_decisions',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    candidateManifestId: text('candidate_manifest_id')
+      .notNull()
+      .references(() => indexManifests.id),
+    action: text('action').notNull(),
+    fromState: text('from_state').notNull(),
+    toState: text('to_state').notNull(),
+    previewId: text('preview_id')
+      .notNull()
+      .references(() => changePreviews.id),
+    actor: text('actor').notNull(),
+    idempotencyKeyHash: text('idempotency_key_hash'),
+    reason: text('reason').notNull(),
+    createdAt: integer('created_at').notNull(),
+    reasonPayloadId: text('reason_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull()
+  },
+  (t) => [uniqueIndex('index_candidate_decisions_idempotency').on(t.actor, t.idempotencyKeyHash)]
+)
+
+export const knowledgeLineage = sqliteTable('knowledge_lineage', {
+  id: text('id').primaryKey(),
+  fromRef: text('from_ref').notNull(),
+  toRef: text('to_ref').notNull(),
+  relation: text('relation').notNull(),
+  revisionId: text('revision_id').references(() => representationRevisions.id),
+  basis: text('basis').notNull(),
+  validation: text('validation').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const claimReviews = sqliteTable('claim_reviews', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  claimPayloadId: text('claim_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  evidenceRefs: text('evidence_refs').notNull(),
+  conditionPayloadId: text('condition_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  effectiveTime: text('effective_time').notNull(),
+  machineSuggestionPayloadId: text('machine_suggestion_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  humanConclusionPayloadId: text('human_conclusion_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const conflictGroups = sqliteTable('conflict_groups', {
+  id: text('id').primaryKey(),
+  /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+  payloadScopeKey: text('payload_scope_key'),
+  claimRefs: text('claim_refs').notNull(),
+  evidenceRefs: text('evidence_refs').notNull(),
+  conditionPayloadId: text('condition_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  machineSuggestionPayloadId: text('machine_suggestion_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  humanConclusionPayloadId: text('human_conclusion_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+/** A body-free immutable subject owner. Exact answer/range/dependency bindings
+ * live only in its independently erasable payload. */
+export const semanticReviewBindings = sqliteTable('semantic_review_bindings', {
+  id: text('id').primaryKey(),
+  claimId: text('claim_id')
+    .unique()
+    .references(() => claimReviews.id),
+  conflictGroupId: text('conflict_group_id')
+    .unique()
+    .references(() => conflictGroups.id),
+  messageId: text('message_id'),
+  actor: text('actor').notNull(),
+  payloadScopeKey: text('payload_scope_key').notNull(),
+  bindingPayloadId: text('binding_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+/** Human conclusions never overwrite machine suggestions or earlier reviews. */
+export const semanticReviewEvents = sqliteTable(
+  'semantic_review_events',
+  {
+    id: text('id').primaryKey(),
+    bindingId: text('binding_id')
+      .notNull()
+      .references(() => semanticReviewBindings.id),
+    version: integer('version').notNull(),
+    kind: text('kind').notNull(),
+    actor: text('actor').notNull(),
+    jobId: text('job_id'),
+    runId: text('run_id'),
+    previewId: text('preview_id')
+      .notNull()
+      .unique()
+      .references(() => changePreviews.id),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    dataPayloadId: text('data_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('semantic_review_events_version').on(t.bindingId, t.version),
+    uniqueIndex('semantic_review_events_model_job')
+      .on(t.bindingId, t.jobId)
+      .where(sql`${t.kind}='model_suggestion'`)
+  ]
+)
+
+/** Conflict adjudication is independent of a claim's support verdict. The
+ * protected event is also its immutable, idempotent governance receipt. */
+export const conflictGovernanceEvents = sqliteTable(
+  'conflict_governance_events',
+  {
+    id: text('id').primaryKey(),
+    groupId: text('group_id')
+      .notNull()
+      .references(() => semanticReviewBindings.id),
+    version: integer('version').notNull(),
+    semanticVersion: integer('semantic_version').notNull(),
+    actor: text('actor').notNull(),
+    previewId: text('preview_id')
+      .notNull()
+      .unique()
+      .references(() => changePreviews.id),
+    idempotencyKey: text('idempotency_key').notNull(),
+    requestHash: text('request_hash').notNull(),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    dataPayloadId: text('data_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('conflict_governance_events_version').on(t.groupId, t.version),
+    uniqueIndex('conflict_governance_events_key').on(t.actor, t.idempotencyKey)
+  ]
+)
+
+export const healthIssueResolutionPreviews = sqliteTable('health_issue_resolution_previews', {
+  id: text('id').primaryKey(),
+  feedbackId: text('feedback_id')
+    .notNull()
+    .references(() => answerFeedback.id),
+  issueId: text('issue_id')
+    .notNull()
+    .references(() => healthIssues.id),
+  actor: text('actor').notNull(),
+  expectedVersion: integer('expected_version').notNull(),
+  proofHash: text('proof_hash').notNull(),
+  payloadScopeKey: text('payload_scope_key').notNull(),
+  dataPayloadId: text('data_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  expiresAt: integer('expires_at').notNull(),
+  consumedAt: integer('consumed_at'),
+  createdAt: integer('created_at').notNull()
+})
+export const healthIssueResolutionReceipts = sqliteTable(
+  'health_issue_resolution_receipts',
+  {
+    id: text('id').primaryKey(),
+    previewId: text('preview_id')
+      .notNull()
+      .references(() => healthIssueResolutionPreviews.id),
+    issueId: text('issue_id')
+      .notNull()
+      .references(() => healthIssues.id),
+    actor: text('actor').notNull(),
+    idempotencyKey: text('idempotency_key').notNull(),
+    issueVersion: integer('issue_version').notNull(),
+    auditId: text('audit_id')
+      .notNull()
+      .references(() => safeAuditPayloads.id),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('health_issue_resolution_receipt_preview').on(t.previewId),
+    uniqueIndex('health_issue_resolution_receipt_issue').on(t.issueId),
+    uniqueIndex('health_issue_resolution_receipt_key').on(t.actor, t.idempotencyKey)
+  ]
+)
+
+export const similarityGroups = sqliteTable('similarity_groups', {
+  id: text('id').primaryKey(),
+  memberRefs: text('member_refs').notNull(),
+  type: text('type').notNull(),
+  similarity: real('similarity'),
+  timeCondition: text('time_condition').notNull(),
+  humanDecision: text('human_decision').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+
+export const similarityGroupBindings = sqliteTable('similarity_group_bindings', {
+  id: text('id')
+    .primaryKey()
+    .references(() => similarityGroups.id),
+  actor: text('actor').notNull(),
+  payloadScopeKey: text('payload_scope_key').notNull(),
+  definitionPayloadId: text('definition_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+  availability: text('availability').notNull(),
+  createdAt: integer('created_at').notNull()
+})
+export const similarityGroupMembers = sqliteTable(
+  'similarity_group_members',
+  {
+    id: text('id').primaryKey(),
+    groupId: text('group_id')
+      .notNull()
+      .references(() => similarityGroups.id),
+    rootType: text('root_type').notNull(),
+    rootId: text('root_id').notNull(),
+    revisionId: text('revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    chunkId: text('chunk_id')
+      .notNull()
+      .references(() => retrievalChunkRevisions.id),
+    unitId: text('unit_id').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('similarity_group_members_selection').on(t.groupId, t.revisionId, t.chunkId),
+    index('similarity_group_members_root').on(t.rootType, t.rootId, t.groupId)
+  ]
+)
+export const similarityReviewEvents = sqliteTable(
+  'similarity_review_events',
+  {
+    id: text('id').primaryKey(),
+    groupId: text('group_id')
+      .notNull()
+      .references(() => similarityGroupBindings.id),
+    version: integer('version').notNull(),
+    kind: text('kind').notNull(),
+    actor: text('actor').notNull(),
+    undoOf: text('undo_of').references((): AnySQLiteColumn => similarityReviewEvents.id),
+    previewId: text('preview_id')
+      .notNull()
+      .unique()
+      .references(() => changePreviews.id),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    statePayloadId: text('state_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('similarity_review_events_version').on(t.groupId, t.version)]
+)
+
+export const knowledgeGapCandidates = sqliteTable(
+  'knowledge_gap_candidates',
+  {
+    id: text('id').primaryKey(),
+    /** Frozen owner + lifecycle for every attached byte reference; survives authorized detach. */
+    payloadScopeKey: text('payload_scope_key'),
+    authorizedQueryRefs: text('authorized_query_refs').notNull(),
+    topicPayloadId: text('topic_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    evidenceCoverage: text('evidence_coverage').notNull(),
+    /** NULL legacy rows are never adopted by the current actor. */
+    actor: text('actor'),
+    version: integer('version').notNull().default(0),
+    reviewStatus: text('review_status').notNull(),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    index('knowledge_gap_candidates_actor_created').on(t.actor, t.createdAt, t.id),
+    index('knowledge_gap_candidates_actor_status_created').on(t.actor, t.reviewStatus, t.createdAt, t.id)
+  ]
+)
+
+/** Bodyless observations. Both pointers belong to the original run's exact
+ * lifecycle; they are never independent copies or alternate body addresses. */
+export const knowledgeGapSourceBindings = sqliteTable(
+  'knowledge_gap_source_bindings',
+  {
+    id: text('id').primaryKey(),
+    gapId: text('gap_id')
+      .notNull()
+      .references(() => knowledgeGapCandidates.id),
+    actor: text('actor').notNull(),
+    traceId: text('trace_id').notNull(),
+    queryPlanId: text('query_plan_id').notNull(),
+    retrievalRunId: text('retrieval_run_id').notNull(),
+    eventSequence: integer('event_sequence').notNull(),
+    facetRef: text('facet_ref').notNull(),
+    basis: text('basis').notNull(),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    queryPayloadId: text('query_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    tracePayloadId: text('trace_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    candidateCount: integer('candidate_count'),
+    selectedCount: integer('selected_count'),
+    returnedCount: integer('returned_count'),
+    retrievalAvailability: text('retrieval_availability'),
+    retrievalReasonCodes: text('retrieval_reason_codes').notNull(),
+    availability: text('availability').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [
+    uniqueIndex('knowledge_gap_source_bindings_observation')
+      .on(t.actor, t.traceId, t.retrievalRunId, t.eventSequence, t.facetRef, t.basis)
+      .where(sql`${t.availability}='available'`),
+    index('knowledge_gap_source_bindings_gap').on(t.gapId),
+    index('knowledge_gap_source_bindings_trace').on(t.traceId),
+    index('knowledge_gap_source_bindings_query_payload').on(t.queryPayloadId),
+    index('knowledge_gap_source_bindings_trace_payload').on(t.tracePayloadId)
+  ]
+)
+
+/**
+ * Immutable governance receipts and preview bindings. Domain events and
+ * protected preview bytes keep their existing owners.
+ */
+export const governanceActions = sqliteTable(
+  'governance_actions',
+  {
+    sequence: integer('sequence').primaryKey({ autoIncrement: true }),
+    recordType: text('record_type', {
+      enum: [
+        'draft_confirmation',
+        'work_confirmation',
+        'semantic_confirmation',
+        'similarity_confirmation',
+        'gap_confirmation',
+        'gap_preview',
+        'facade_preview'
+      ]
+    }).notNull(),
+    id: text('id').notNull(),
+    previewId: text('preview_id')
+      .notNull()
+      .references(() => changePreviews.id),
+    actor: text('actor').notNull(),
+    createdAt: integer('created_at').notNull(),
+    idempotencyKey: text('idempotency_key'),
+    jobId: text('job_id').references(() => jobs.id),
+    draftPlanPreviewId: text('draft_plan_preview_id')
+      .generatedAlwaysAs(sql`CASE WHEN record_type='draft_confirmation' THEN preview_id END`)
+      .references(() => draftChangePlans.previewId),
+    requestHash: text('request_hash'),
+    receipt: text('receipt'),
+    bindingId: text('binding_id').references(() => semanticReviewBindings.id),
+    gapId: text('gap_id').references(() => knowledgeGapCandidates.id),
+    fromVersion: integer('from_version'),
+    toVersion: integer('to_version'),
+    fromStatus: text('from_status'),
+    toStatus: text('to_status'),
+    safeAuditId: text('safe_audit_id').references(() => safeAuditPayloads.id),
+    kind: text('kind'),
+    domainHash: text('domain_hash'),
+    actionHash: text('action_hash'),
+    payloadScopeKey: text('payload_scope_key'),
+    actionPayloadId: text('action_payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability')
+  },
+  (t) => [
+    uniqueIndex('governance_actions_identity').on(t.recordType, t.id),
+    uniqueIndex('governance_actions_preview').on(t.previewId, t.recordType),
+    uniqueIndex('governance_actions_replay').on(t.recordType, t.actor, t.idempotencyKey),
+    uniqueIndex('governance_actions_job')
+      .on(t.jobId, t.recordType)
+      .where(sql`${t.jobId} IS NOT NULL`),
+    uniqueIndex('governance_actions_gap_version')
+      .on(t.gapId, t.toVersion)
+      .where(sql`${t.toVersion} IS NOT NULL`),
+    index('governance_actions_gap')
+      .on(t.gapId, t.recordType)
+      .where(sql`${t.gapId} IS NOT NULL`),
+    index('governance_actions_actor_sequence').on(t.recordType, t.actor, t.sequence),
+    index('governance_actions_action_payload')
+      .on(t.actionPayloadId)
+      .where(sql`${t.actionPayloadId} IS NOT NULL`),
+    check(
+      'governance_actions_record_type',
+      sql`${t.recordType} IN ('draft_confirmation','work_confirmation','semantic_confirmation',
+      'similarity_confirmation','gap_confirmation','gap_preview','facade_preview')`
+    ),
+    check(
+      'governance_actions_replay_fields',
+      sql`
+      (${t.idempotencyKey} IS NOT NULL) = (${t.recordType} NOT IN ('gap_preview','facade_preview'))
+      AND (${t.jobId} IS NOT NULL) = (${t.recordType} IN ('draft_confirmation','work_confirmation'))
+      AND (${t.requestHash} IS NOT NULL) = (${t.recordType} IN ('work_confirmation','semantic_confirmation','similarity_confirmation'))
+      AND (${t.receipt} IS NOT NULL) = (${t.recordType} IN ('draft_confirmation','work_confirmation','semantic_confirmation','similarity_confirmation'))
+      AND (${t.bindingId} IS NOT NULL) = (${t.recordType}='semantic_confirmation')`
+    ),
+    check(
+      'governance_actions_gap_fields',
+      sql`
+      (${t.gapId} IS NOT NULL) = (${t.recordType} IN ('gap_confirmation','gap_preview'))
+      AND (${t.fromVersion} IS NOT NULL) = (${t.recordType}='gap_confirmation')
+      AND (${t.toVersion} IS NOT NULL) = (${t.recordType}='gap_confirmation')
+      AND (${t.fromStatus} IS NOT NULL) = (${t.recordType}='gap_confirmation')
+      AND (${t.toStatus} IS NOT NULL) = (${t.recordType}='gap_confirmation')
+      AND (${t.safeAuditId} IS NOT NULL) = (${t.recordType}='gap_confirmation')`
+    ),
+    check(
+      'governance_actions_preview_fields',
+      sql`
+      (${t.recordType} NOT IN ('gap_preview','facade_preview') OR ${t.id}=${t.previewId})
+      AND (${t.kind} IS NOT NULL) = (${t.recordType}='facade_preview')
+      AND (${t.domainHash} IS NOT NULL) = (${t.recordType}='facade_preview')
+      AND (${t.actionHash} IS NOT NULL) = (${t.recordType}='facade_preview')
+      AND (${t.payloadScopeKey} IS NOT NULL) = (${t.recordType}='facade_preview')
+      AND (${t.availability} IS NOT NULL) = (${t.recordType}='facade_preview')
+      AND (${t.actionPayloadId} IS NULL OR ${t.recordType}='facade_preview')
+      AND (${t.recordType}<>'facade_preview' OR ${t.availability} IN ('available','unavailable'))
+      AND (${t.recordType}<>'facade_preview' OR ${t.availability}='unavailable' OR ${t.actionPayloadId} IS NOT NULL)`
+    )
+  ]
+)
+
+export const legacyRepresentationMappings = sqliteTable(
+  'legacy_representation_mappings',
+  {
+    id: text('id').primaryKey(),
+    legacyType: text('legacy_type').notNull(),
+    legacyId: text('legacy_id').notNull(),
+    revisionId: text('revision_id')
+      .notNull()
+      .references(() => representationRevisions.id),
+    chunkRevisionId: text('chunk_revision_id').references(() => retrievalChunkRevisions.id),
+    unitId: text('unit_id'),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [uniqueIndex('legacy_representation_mappings_u0').on(t.legacyType, t.legacyId)]
+)
+
+/** Complete manual forms have independent erasable storage, not preferences. */
+export const manualFormDrafts = sqliteTable(
+  'manual_form_drafts',
+  {
+    id: text('id').primaryKey(),
+    actor: text('actor').notNull(),
+    kind: text('kind', { enum: ['claim', 'duplicate', 'form'] }).notNull(),
+    draftKey: text('draft_key').notNull(),
+    selectorJson: text('selector_json').notNull(),
+    bindingHash: text('binding_hash').notNull(),
+    contentHash: text('content_hash').notNull(),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    payloadId: text('payload_id').references(() => derivedPayloads.id, { onDelete: 'set null' }),
+    availability: text('availability', { enum: ['available', 'unavailable'] }).notNull(),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull()
+  },
+  (t) => [uniqueIndex('manual_form_drafts_actor_key').on(t.actor, t.draftKey)]
+)
+
+export const manualFormDraftParents = sqliteTable(
+  'manual_form_draft_parents',
+  {
+    draftId: text('draft_id')
+      .notNull()
+      .references(() => manualFormDrafts.id, { onDelete: 'cascade' }),
+    payloadScopeKey: text('payload_scope_key').notNull(),
+    parentPayloadId: text('parent_payload_id')
+      .notNull()
+      .references(() => derivedPayloads.id, { onDelete: 'cascade' })
+  },
+  (t) => [primaryKey({ columns: [t.draftId, t.parentPayloadId] }), index('manual_form_draft_parents_parent').on(t.parentPayloadId)]
+)
+
+/** Durable authorization version; increments are enforced by migration triggers, never a grant. */
+export const accessPolicyRevision = sqliteTable(
+  'access_policy_revision',
+  {
+    singleton: integer('singleton').primaryKey().notNull(),
+    epoch: integer('epoch').notNull()
+  },
+  (t) => [
+    check('access_policy_singleton', sql`${t.singleton} = 1`),
+    check('access_policy_safe_epoch', sql`typeof(${t.epoch}) = 'integer' AND ${t.epoch} BETWEEN 0 AND 9007199254740991`)
+  ]
+)
+
+/** Durable original-input mutation tombstones, independent of derived revisions. */
+export const sourceInputEpochs = sqliteTable(
+  'source_input_epochs',
+  {
+    rootType: text('root_type', { enum: ['source', 'note'] }).notNull(),
+    rootId: text('root_id').notNull(),
+    epoch: integer('epoch').notNull()
+  },
+  (t) => [
+    primaryKey({ columns: [t.rootType, t.rootId] }),
+    check('source_input_root_type', sql`${t.rootType} IN ('source','note')`),
+    check('source_input_epoch_safe', sql`typeof(${t.epoch})='integer' AND ${t.epoch} BETWEEN 0 AND 9007199254740991`)
+  ]
+)
+/** Monotonic tombstones for mutable observations, separate from original bytes/Yjs. */
+export const sourceObservationEpochs = sqliteTable(
+  'source_observation_epochs',
+  {
+    rootType: text('root_type', { enum: ['source', 'note', 'asset'] }).notNull(),
+    rootId: text('root_id').notNull(),
+    epoch: integer('epoch').notNull()
+  },
+  (t) => [
+    primaryKey({ columns: [t.rootType, t.rootId] }),
+    check('source_observation_root_type', sql`${t.rootType} IN ('source','note','asset')`),
+    check('source_observation_epoch_safe', sql`typeof(${t.epoch})='integer' AND ${t.epoch} BETWEEN 0 AND 9007199254740991`)
+  ]
+)
+export const processingRecipes = sqliteTable(
+  'processing_recipes',
+  {
+    id: text('id').primaryKey(),
+    config: text('config').notNull(),
+    configHash: text('config_hash').notNull(),
+    createdAt: integer('created_at').notNull()
+  },
+  (t) => [check('processing_recipe_json', sql`json_valid(${t.config})`)]
+)
+export const processingRecipeSelection = sqliteTable(
+  'processing_recipe_selection',
+  {
+    selector: text('selector').primaryKey(),
+    recipeId: text('recipe_id')
+      .notNull()
+      .references(() => processingRecipes.id),
+    revision: integer('revision').notNull()
+  },
+  (t) => [check('processing_recipe_revision_safe', sql`typeof(${t.revision})='integer' AND ${t.revision} BETWEEN 1 AND 9007199254740991`)]
+)
+export const jobInputProofs = sqliteTable(
+  'job_input_proofs',
+  {
+    jobId: text('job_id')
+      .primaryKey()
+      .references(() => jobs.id, { onDelete: 'cascade' }),
+    generation: text('generation').notNull(),
+    payloadHash: text('payload_hash').notNull(),
+    proof: text('proof').notNull()
+  },
+  (t) => [check('job_input_proof_json', sql`json_valid(${t.proof})`)]
+)
+export const manifestRetryLinks = sqliteTable(
+  'manifest_retry_links',
+  {
+    manifestId: text('manifest_id')
+      .primaryKey()
+      .references(() => indexManifests.id),
+    previousManifestId: text('previous_manifest_id')
+      .notNull()
+      .references(() => indexManifests.id)
+  },
+  (t) => [check('manifest_retry_distinct', sql`${t.manifestId} != ${t.previousManifestId}`)]
+)
+/** Local queue intent order, not an entity identity or a source/content epoch. */
+export const jobInputRequests = sqliteTable(
+  'job_input_requests',
+  {
+    sequence: integer('sequence').primaryKey({ autoIncrement: true }),
+    jobId: text('job_id').notNull(),
+    dedupeKey: text('dedupe_key'),
+    intent: text('intent')
+  },
+  (t) => [
+    check('job_input_request_safe', sql`${t.sequence} BETWEEN 1 AND 9007199254740991`),
+    uniqueIndex('job_input_requests_job_id_unique').on(t.jobId),
+    index('job_input_requests_dedupe').on(t.dedupeKey, t.sequence)
+  ]
+)
+
+/** Numeric event measurements. Bodies and content fingerprints are never accepted.
+ * SQLite 0072 guards append-only identity and irreversible payload erasure. */
+export const qualityTrendSnapshots = sqliteTable(
+  'quality_trend_snapshots',
+  {
+    sequence: integer('sequence').primaryKey({ autoIncrement: true }),
+    id: text('id').notNull().unique(),
+    actor: text('actor').notNull(),
+    sampleKey: text('sample_key').notNull().unique(),
+    capturedAt: integer('captured_at').notNull(),
+    windowStart: integer('window_start').notNull(),
+    windowEnd: integer('window_end').notNull(),
+    triggerKind: text('trigger_kind').notNull(),
+    jobId: text('job_id'),
+    attempt: integer('attempt'),
+    requestSequence: integer('request_sequence'),
+    proofGeneration: text('proof_generation'),
+    planId: text('plan_id'),
+    payload: text('payload'),
+    availability: text('availability').notNull()
+  },
+  (t) => [index('quality_trend_actor_sequence').on(t.actor, t.sequence)]
+)
+export const qualityTrendRoots = sqliteTable(
+  'quality_trend_roots',
+  {
+    snapshotId: text('snapshot_id')
+      .notNull()
+      .references(() => qualityTrendSnapshots.id),
+    rootType: text('root_type').notNull(),
+    rootId: text('root_id').notNull()
+  },
+  (t) => [primaryKey({ columns: [t.snapshotId, t.rootType, t.rootId] }), index('quality_trend_root').on(t.rootType, t.rootId, t.snapshotId)]
+)

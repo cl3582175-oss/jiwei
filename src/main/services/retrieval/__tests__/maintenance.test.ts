@@ -5,6 +5,7 @@ import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
 import { getLoadablePath } from 'sqlite-vec'
 import type { DB } from '../../../db'
 import * as schema from '../../../db/knowledgeSchema'
+import { readRetrievalDataStamp } from '../../../db/representationMetadata'
 
 const context = vi.hoisted(() => ({ db: null as DB | null, sqlite: null as Database.Database | null }))
 vi.mock('../../../db', () => ({ getDb: () => context.db, getSqlite: () => context.sqlite }))
@@ -47,6 +48,32 @@ const page = (id: string, fetchedAt: number): void => {
 }
 
 describe('retrieval maintenance and accounting', () => {
+  it('keeps the retrieval stamp when daily maintenance only records the cleanup date', () => {
+    const db = context.sqlite!
+    const stamp = readRetrievalDataStamp(db)
+
+    cleanupRetrieval()
+
+    expect(db.prepare("SELECT value FROM meta WHERE key='retrieval.cleanup'").pluck().get()).toBe(localDate())
+    expect(readRetrievalDataStamp(db)).toBe(stamp)
+  })
+
+  it('invalidates the retrieval stamp when recording the cleanup date also changes access policy', () => {
+    const db = context.sqlite!
+    db.exec(`CREATE TRIGGER cleanup_date_updates_policy AFTER INSERT ON meta WHEN NEW.key='retrieval.cleanup'
+      BEGIN
+        UPDATE access_policy_revision SET epoch=epoch+1 WHERE singleton=1;
+      END`)
+    const policy = db.prepare('SELECT epoch FROM access_policy_revision WHERE singleton=1').pluck()
+    const epoch = policy.get() as number
+    const stamp = readRetrievalDataStamp(db)
+
+    cleanupRetrieval()
+
+    expect(policy.get()).toBe(epoch + 1)
+    expect(readRetrievalDataStamp(db)).not.toBe(stamp)
+  })
+
   it('clears unreferenced snapshots and searches while preserving referenced evidence', () => {
     page('referenced', 1)
     page('unreferenced', 1)
@@ -76,7 +103,9 @@ describe('retrieval maintenance and accounting', () => {
       .run()
     recordCall('bocha', 'search', true, false, Date.now())
     context.sqlite!.prepare('UPDATE retrieval_calls SET at=?').run(Date.now() - 400 * 86_400_000 - 1)
+    const stamp = readRetrievalDataStamp(context.sqlite!)
     cleanupRetrieval()
+    expect(readRetrievalDataStamp(context.sqlite!)).not.toBe(stamp)
     expect(context.sqlite!.prepare('SELECT COUNT(*) AS n FROM web_search_cache').get()).toEqual({ n: 5000 })
     expect(context.sqlite!.prepare('SELECT key FROM web_search_cache WHERE key IN (?, ?, ?)').all('expired', 'key-0', 'key-1')).toEqual([])
     expect(context.sqlite!.prepare('SELECT id FROM web_pages ORDER BY id').all()).toEqual([{ id: 'old-referenced' }, { id: 'recent' }])

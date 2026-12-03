@@ -1,33 +1,20 @@
+import type Database from 'better-sqlite3'
 import { getSqlite } from '../db'
 import { emit } from '../events'
-import { attachmentOrigins } from '../lib/attachmentOrigins'
-import { readNoteState } from './noteState'
-import { canReadSource, isConversationAttachment, isProjectSource } from './attachmentsAccess'
+import { isConversationAttachment, isProjectSource } from './attachmentsAccess'
 
-/** 文档与提案的来源记录都保留；删除来源不意味着派生内容变成公开。 */
-function attachmentSourcesOf(noteId: string): string[] {
-  const proposals = getSqlite()
-    .prepare(
-      `SELECT DISTINCT j.value AS id FROM proposals p,
-      json_each(CASE WHEN json_valid(p.ops) THEN json_extract(p.ops,'$.attachmentSourceIds') END) j
-      WHERE p.note_id=? AND typeof(j.value)='text'`
-    )
-    .all(noteId) as { id: string }[]
-  return [...new Set([...attachmentOrigins(readNoteState(noteId)), ...proposals.map((r) => r.id)])]
+import { attachmentSourcesOf as storedOrigins, privateAttachmentsOf as storedPrivateAttachments } from './notePrivacyRead'
+import { evidenceRootReadable } from './dependencyPrivacy'
+import { directNoteAllowedIn } from './directEvidenceAccess'
+function attachmentSourcesOf(noteId: string, connection: Database.Database = getSqlite()): string[] {
+  return storedOrigins(noteId, connection)
 }
-
-/** 笔记现在因哪些未归档附件而受限（空数组 = 没有附件限制）。 */
-export function privateAttachmentsOf(noteId: string): string[] {
-  const lookup = getSqlite().prepare('SELECT space FROM sources WHERE id=?')
-  const released = getSqlite().prepare('SELECT 1 FROM released_attachments WHERE source_id=?')
-  return attachmentSourcesOf(noteId).filter((id) => {
-    const source = lookup.get(id) as { space: string } | undefined
-    return source ? source.space === 'attachment' : !released.get(id)
-  })
+export function privateAttachmentsOf(noteId: string, connection: Database.Database = getSqlite()): string[] {
+  return storedPrivateAttachments(noteId, connection)
 }
 
 /** 重新计算笔记的生效排除：用户的选择 OR 含未归档附件。所有系统写入都走这里。 */
-export function refreshNotePrivacy(noteIds: string[]): void {
+export function refreshNotePrivacy(noteIds: string[], afterCommit?: (effect: () => void) => void): void {
   const sql = getSqlite()
   const changed: string[] = []
   sql.transaction(() => {
@@ -42,16 +29,24 @@ export function refreshNotePrivacy(noteIds: string[]): void {
       }
     }
   })()
-  if (changed.length) emit('notes:changed', { ids: changed })
+  if (changed.length) {
+    const notify = () => emit('notes:changed', { ids: changed })
+    if (afterCommit) afterCommit(notify)
+    else notify()
+  }
 }
 
 /** 这篇笔记能否在给定对话（后台任务传发起它的对话）里被 AI 使用 / 写入提案。 */
-export function canUseNote(noteId: string, conversationId: string | null): boolean {
-  const row = getSqlite().prepare('SELECT user_ai_excluded,deleted_at FROM notes WHERE id=?').get(noteId) as
-    { user_ai_excluded: number; deleted_at: number | null } | undefined
-  if (!row || row.deleted_at !== null || row.user_ai_excluded) return false
-  return privateAttachmentsOf(noteId).every(
-    (id) => (isConversationAttachment(id, conversationId) || isProjectSource(id, conversationId)) && canReadSource(id, conversationId)
+export function canUseNote(noteId: string, conversationId: string | null, connection: Database.Database = getSqlite()): boolean {
+  return evidenceRootReadable('note', noteId, conversationId, connection)
+}
+
+export function directNoteAllowed(noteId: string, conversationId: string | null, connection: Database.Database): boolean {
+  return directNoteAllowedIn(
+    connection,
+    noteId,
+    (id) => privateAttachmentsOf(id, connection),
+    (id) => isConversationAttachment(id, conversationId, connection) || isProjectSource(id, conversationId, connection)
   )
 }
 

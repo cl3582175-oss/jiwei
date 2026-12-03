@@ -1,0 +1,1 @@
+CREATE INDEX `derived_payloads_i0` ON `derived_payloads` (`id`,`scope_key`,`content_hash`);

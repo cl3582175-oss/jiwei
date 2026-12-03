@@ -16,8 +16,9 @@ function matches(row: Row, sql: unknown): boolean {
   if (values.includes(row.status)) return !values.some((v) => typeof v === 'number' && row.runAfter > v)
   return values.length === 0
 }
-vi.mock('../../db', () => ({
-  getDb: () => ({
+vi.mock('../../db', () => {
+  // getDb returns the stable opened connection owner until a real vault switch.
+  const db = {
     select: () => ({
       from: () => {
         let condition: unknown
@@ -46,10 +47,13 @@ vi.mock('../../db', () => ({
     }),
     delete: () => ({ where: () => ({ run: () => {} }) }),
     transaction: (fn: () => unknown) => fn()
-  }),
-  // 长任务步骤缓存的清理语句；本测试只关心取消与重试协调。
-  getSqlite: () => ({ prepare: () => ({ run: () => ({}), get: () => undefined, all: () => [] }) })
-}))
+  }
+  return {
+    getDb: () => db,
+    // 长任务步骤缓存的清理语句；本测试只关心取消与重试协调。
+    getSqlite: () => ({ prepare: () => ({ run: () => ({}), get: () => undefined, all: () => [] }) })
+  }
+})
 vi.mock('../../events', () => ({ emit: vi.fn() }))
 vi.mock('electron', () => ({ utilityProcess: { fork: vi.fn() } }))
 vi.mock('electron-log/main', () => ({ default: { warn: vi.fn() } }))

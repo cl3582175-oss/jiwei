@@ -7,6 +7,27 @@ export function uiModeFor(kind: string, provider: ProviderKind, settings: UiSett
   if (kind === 'feynman' || kind === 'reflection' || settings.density === 'off' || (kind === 'inline' && !settings.inline)) return 'off'
   return provider === 'ollama' ? settings.localModels : settings.density
 }
+/** Factual lookups in explicitly selected sources do not need a second, interactive copy.
+ * Rich mode and requests for an artifact or an action retain the user's usual catalog. */
+export function selectedAnswerUiMode(mode: UiMode, hasSelectedSource: boolean, question: string): UiMode {
+  if (!hasSelectedSource || mode !== 'normal') return mode
+  const asksFact =
+    /[哪谁几]|什么|多少|是否|如何|怎么|怎样|多久|何时|\b(?:what|which|who|where|when|whether|does|how)\b|(?:^|[.!?]\s*)is\b/iu.test(
+      question
+    )
+  if (!asksFact) return mode
+  // A table or checklist can also be the source. Look for a request to
+  // produce that format before enabling the corresponding component.
+  const asksFormat =
+    /(?:用|以|制作|生成|画|列成|整理成|做成|制成|给出|给我)[^，。！？\n]{0,16}(?:表格|对照表|图表|时间[线轴]|流程图|导图|清单|卡片)|(?:表格|图表|清单)(?:展示|呈现|列出)|\b(?:make|create|draw|build|use|give me|format|display|present|answer as|as an?)\s+(?:[\w-]+\s+){0,4}(?:tables?|charts?|diagrams?|timelines?|checklists?|flashcards?)\b/iu.test(
+      question
+    )
+  const asksAction =
+    /(?:请|帮我|给我)(?:你|把|将)?[^。！？\n]{0,18}(?:设计|起草|制作|出题|安排|生成|画成|练习)|(?:我该|我应该|我可以|我们该|教我).{0,12}(?:学|做|练|计划|安排)|出(?:一套)?(?:题|练习)|\b(?:how (?:should|can|do) (?:i|we)|what should (?:i|we)|(?:can|could|would) you (?:draft|design|plan|create|teach|quiz)|quiz me|teach me|visuali[sz]e)\b/iu.test(
+      question
+    )
+  return asksFormat || asksAction ? mode : 'off'
+}
 const signatures: Record<UiType, { zh: string; en: string; fields: string }> = {
   columns: { zh: '分栏', en: 'Columns', fields: 'children:[node,node], ratio?:1:1|382:618|618:382|1:1:1' },
   tabs: { zh: '标签页', en: 'Tabs', fields: 'tabs:[{label,children:[node]}]' },

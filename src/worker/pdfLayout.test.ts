@@ -103,3 +103,16 @@ describe('PDF structure', () => {
     ).toBe(true)
   })
 })
+
+import { nativePdfItemLocation } from './pdfLayout'
+it.each([
+  { transform: [10, 0, 0, 10, -2, 30] },
+  { transform: [10, 2, 0, 10, 20, 30] },
+  { width: Infinity },
+  { height: NaN },
+  { width: 1000 }
+])('keeps invalid/unrepresentable PDF geometry raw and downgrades without clipping: %j', (change) => {
+  const result = nativePdfItemLocation({ ...item('test', 30), ...change }, 2, [0, 0, 300, 400])
+  expect(result.location).toEqual({ kind: 'page', page: 2, precision: 'unit', validationStatus: 'verified' })
+  expect(result.issues).toEqual(['PDF_ITEM_GEOMETRY_UNRELIABLE'])
+})

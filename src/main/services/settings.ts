@@ -1,3 +1,6 @@
+import type Database from 'better-sqlite3'
+import { drizzle } from 'drizzle-orm/better-sqlite3'
+import { assertKnowledgeConnection } from '../db/knowledgeConnection'
 import { setMessageLanguage } from '../lib/messages'
 import { mergeCaptureSettings, captureDefaults } from '@shared/capture'
 import { app, nativeTheme } from 'electron'
@@ -11,6 +14,7 @@ import { defaultMoney, fromUsd, rateOf, toUsd } from '@shared/money'
 import type { SettingsPatch } from '@shared/schemas'
 import { RETRIEVAL_DEFAULTS } from '@shared/retrieval'
 import { UI_DEFAULTS } from '@shared/ui/settings'
+import { parseStoredSettings } from './settingsRead'
 
 function defaults(): Settings {
   // JIWEI_LANG 便于测试固定界面语言
@@ -57,9 +61,10 @@ function defaults(): Settings {
   }
 }
 
-export function getSettings(): Settings {
-  const rows = getDb().select().from(settings).all()
-  const stored = Object.fromEntries(rows.map((r) => [r.key, JSON.parse(r.value)]))
+export function getSettings(connection?: Database.Database): Settings {
+  if (connection) assertKnowledgeConnection(connection)
+  const rows = (connection ? drizzle(connection) : getDb()).select().from(settings).all()
+  const stored = parseStoredSettings(rows)
   const base = defaults()
   const result: Settings = {
     ...base,
@@ -73,7 +78,7 @@ export function getSettings(): Settings {
     discover: { ...base.discover, ...stored.discover },
     updates: { ...base.updates!, ...stored.updates }
   }
-  setMessageLanguage(result.language)
+  if (!connection) setMessageLanguage(result.language)
   return result
 }
 

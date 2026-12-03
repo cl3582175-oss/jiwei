@@ -24,3 +24,6 @@ docs/superpowers/
 # 测试运行时生成的错题图
 e2e/fixtures/mistakes-*.png
 __pycache__/
+
+# 检索评测运行结果（npm run eval:rag）
+eval/rag/results/

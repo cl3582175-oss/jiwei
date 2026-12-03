@@ -13,7 +13,7 @@ const f = vi.hoisted(() => ({
   transcript: false,
   mode: 'local'
 }))
-vi.mock('../../db', () => ({ getDb: () => f.db, getSqlite: () => f.sql }))
+vi.mock('../../db', () => ({ onDatabaseClosing: () => () => {}, getDb: () => f.db, getSqlite: () => f.sql }))
 vi.mock('../recognize', () => ({
   sourceRecognition: () => ({ needs: { scan: 1, table: 0, figure: 0 }, total: 1, done: 0, failed: 0, running: f.running, engine: f.engine })
 }))
@@ -134,17 +134,7 @@ it('audio needs transcript, empty content stays unreadable, missing vectors do n
   segment('text', 'Second', 'paragraph', 1)
   expect(ready.sourceReadiness('text')).toEqual({ state: 'ready' })
   f.vector = true
-  expect(ready.sourceReadiness('text')).toEqual({ state: 'preparing', reason: 'indexing', progress: 0 })
-  const row = f
-    .sql!.prepare(
-      "INSERT INTO chunks(owner_type,owner_id,parent_type,parent_id,hash,model,created_at) VALUES('segment','text-0','source','text','h','controlled',1) RETURNING rowid"
-    )
-    .get() as { rowid: number }
-  f.sql!.prepare('INSERT INTO vec_chunks(rowid,embedding) VALUES(?,?)').run(
-    BigInt(row.rowid),
-    Buffer.from(new Float32Array([1, ...Array(511).fill(0)]).buffer)
-  )
-  expect(ready.sourceReadiness('text')).toEqual({ state: 'preparing', reason: 'indexing', progress: 0.5 })
+  expect(ready.sourceReadiness('text')).toEqual({ state: 'ready' })
 })
 it('batch status hides excluded/deleted/unowned attachments and permits only owning conversation', () => {
   source('public')
@@ -192,7 +182,7 @@ it('short readable segments finish without impossible vectors and cloud attachme
   f.mode = 'cloud'
   expect(ready.sourceReadiness('attachment', 'owner')).toEqual({ state: 'ready' })
   f.mode = 'local'
-  expect(ready.sourceReadiness('attachment', 'owner')).toEqual({ state: 'preparing', reason: 'indexing', progress: 0 })
+  expect(ready.sourceReadiness('attachment', 'owner')).toEqual({ state: 'ready' })
 })
 
 it('index progress follows the same library and owning-conversation visibility as readiness', async () => {
@@ -201,8 +191,48 @@ it('index progress follows the same library and owning-conversation visibility a
   f.sql!.exec(
     "INSERT INTO conversations(id,title,created_at,updated_at) VALUES('owner','Owner',1,1); INSERT INTO conversation_attachments(conversation_id,source_id,created_at) VALUES('owner','attachment',1)"
   )
-  expect(await sourceIndexStatus('attachment')).toEqual({ segments: 0, indexable: 0, embedded: 0, semantic: false })
-  expect(await sourceIndexStatus('attachment', 'owner')).toMatchObject({ segments: 1, indexable: 1 })
+  expect(await sourceIndexStatus('attachment')).toEqual({ segments: 0, indexable: 0, embedded: 0, semantic: false, serving: 'unavailable' })
+  expect(await sourceIndexStatus('attachment', 'owner')).toMatchObject({ segments: 1, indexable: 0, embedded: 0, serving: 'unavailable' })
+})
+
+it('does not promote complete legacy vectors to formal serving readiness before activation', async () => {
+  source('new', 'txt', 'file')
+  segment('new')
+  f.vector = true
+  const row = f
+    .sql!.prepare(
+      "INSERT INTO chunks(owner_type,owner_id,parent_type,parent_id,hash,model,created_at) VALUES('segment','new-0','source','new','h','controlled',1) RETURNING rowid"
+    )
+    .get() as { rowid: number }
+  f.sql!.prepare('INSERT INTO vec_chunks(rowid,embedding) VALUES(?,?)').run(
+    BigInt(row.rowid),
+    Buffer.from(new Float32Array([1, ...Array(511).fill(0)]).buffer)
+  )
+  expect(await sourceIndexStatus('new')).toMatchObject({ segments: 1, indexable: 0, embedded: 0, semantic: false, serving: 'unavailable' })
+  f.sql!.prepare(
+    `INSERT INTO jobs(id,kind,payload,dedupe_key,status,progress,run_after,created_at,updated_at)
+    VALUES('new-build','ingest.project','{"type":"source","id":"new"}','ingest:source:new','running',0.25,1,1,1)`
+  ).run()
+  expect(await sourceIndexStatus('new')).toMatchObject({ serving: 'building' })
+  expect(ready.sourceReadiness('new')).toEqual({ state: 'preparing', reason: 'indexing', progress: 0.25 })
+  f.sql!.prepare("UPDATE jobs SET status='failed' WHERE id='new-build'").run()
+  expect(await sourceIndexStatus('new')).toMatchObject({ serving: 'unavailable' })
+  f.sql!.prepare(
+    `INSERT INTO jobs(id,kind,payload,dedupe_key,status,run_after,created_at,updated_at)
+    VALUES('new-candidate','ingest.project','{"type":"source","id":"new","mode":"candidate"}','candidate:source:new','running',2,2,2)`
+  ).run()
+  expect(await sourceIndexStatus('new')).toMatchObject({ serving: 'unavailable' })
+  // Content that can be explicitly opened/read remains readable independently.
+  expect(ready.sourceReadiness('new')).toEqual({ state: 'ready' })
+})
+
+it('does not return source index metadata after revocation while checking model availability', async () => {
+  source('revoked', 'txt', 'file')
+  segment('revoked')
+  f.vector = true
+  const pending = sourceIndexStatus('revoked')
+  f.sql!.prepare("UPDATE sources SET ai_excluded=1 WHERE id='revoked'").run()
+  expect(await pending).toEqual({ segments: 0, indexable: 0, embedded: 0, semantic: false, serving: 'unavailable' })
 })
 
 it('while recognition is running, scan readiness says so and offers no start button', () => {

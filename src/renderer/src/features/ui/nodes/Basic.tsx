@@ -312,7 +312,7 @@ export function ListNode({
             const written = { ...created }
             for (const id of ids) {
               if (written[id]) continue
-              written[id] = (await api.actions.create(node.items[Number(id)].text, null)).id
+              written[id] = (await api.actions.create(node.items[Number(id)].text, null, null, ctx.messageId)).id
               ctx.setState(uiKey, { created: { ...written } })
               await ctx.flushState?.(uiKey)
             }

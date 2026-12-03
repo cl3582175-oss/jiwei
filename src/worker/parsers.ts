@@ -4,9 +4,16 @@ import { dirname, join } from 'path'
 import { createCanvas, DOMMatrix, ImageData, Path2D, type Canvas, type SKRSContext2D } from '@napi-rs/canvas'
 import { classifyPageNeeds, drawingSignals, type PageNeed } from './pdfTriage'
 import { chunkBlocks } from '../main/lib/chunker'
-import { htmlBlocks } from './htmlBlocks'
 import { pdfLayout, type PdfPageItems, type PdfTextItem } from './pdfLayout'
 import { PdfBinaryDataFactory } from './pdfAssets'
+import {
+  createNativeArtifact,
+  nativeParseResult,
+  type NativeNode,
+  type NativeParseOptions,
+  type NativeParseResult
+} from '../main/services/parsers/nativeDocument'
+import { nativePdfItemLocation } from './pdfLayout'
 
 // 资料解析（在工作进程中运行）。输出统一的分段，定位使用 W3C 选择器：
 //   PDF  → page=N（可在内置 PDF 查看器中跳转到页）
@@ -37,9 +44,20 @@ export interface PdfParse {
   pages: { page: number; need: PageNeed; error?: string }[]
 }
 
-export async function parsePdf(path: string, progress: (p: number) => void): Promise<PdfParse> {
+export async function parsePdf(path: string, progress: (p: number) => void): Promise<PdfParse>
+export async function parsePdf(
+  path: string,
+  progress: (p: number) => void,
+  options: NativeParseOptions
+): Promise<PdfParse & NativeParseResult>
+export async function parsePdf(
+  path: string,
+  progress: (p: number) => void,
+  options?: NativeParseOptions
+): Promise<PdfParse | (PdfParse & NativeParseResult)> {
   const pdfjs = await loadPdfJs()
-  const data = new Uint8Array(await readFile(path))
+  const original = await readFile(path)
+  const data = new Uint8Array(original)
   const root = dirname(createRequire(import.meta.url).resolve('pdfjs-dist/package.json'))
   const task = pdfjs.getDocument({
     data,
@@ -52,10 +70,51 @@ export async function parsePdf(path: string, progress: (p: number) => void): Pro
   const out: Segment[] = []
   const pages: PdfParse['pages'] = []
   const layout: PdfPageItems[] = []
+  const nativeNodes: NativeNode[] = []
+  const nativePages: unknown[] = []
   try {
     for (let p = 1; p <= doc.numPages; p++) {
       const page = await doc.getPage(p)
       const content = await page.getTextContent()
+      if (options) {
+        const key = `page:${p}`
+        const pageNode: NativeNode = {
+          key,
+          parent: null,
+          kind: 'section',
+          text: null,
+          location: { kind: 'page', page: p, precision: 'unit', validationStatus: 'verified' },
+          issues: ['PDF_CONTENT_ORDER_NOT_READING_ORDER', 'PDF_VISUAL_COVERAGE_NOT_MEASURED']
+        }
+        nativeNodes.push(pageNode)
+        let annotations: unknown = null
+        try {
+          annotations = await page.getAnnotations()
+        } catch {
+          pageNode.issues.push('PDF_ANNOTATIONS_UNAVAILABLE')
+        }
+        nativePages.push({
+          page: p,
+          view: page.view,
+          rotation: page.rotate,
+          userUnit: page.userUnit,
+          textContent: content,
+          annotations,
+          coordinates: 'PDF default user space; lower-left origin; userUnit retained; item rectangle is an estimate, not glyph bounds'
+        })
+        for (const [index, item] of content.items.entries()) {
+          if (!('str' in item)) continue
+          const position = nativePdfItemLocation(item, p, page.view)
+          nativeNodes.push({
+            key: `${key}:item:${index}`,
+            parent: key,
+            kind: 'field',
+            text: item.str,
+            location: position.location,
+            issues: position.issues
+          })
+        }
+      }
       let text = ''
       let lastY: number | null = null
       for (const item of content.items as { str: string; transform: number[]; hasEOL?: boolean }[]) {
@@ -88,6 +147,15 @@ export async function parsePdf(path: string, progress: (p: number) => void): Pro
           error: `Page detection failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 500)
         })
       }
+      if (options) {
+        const pageNode = nativeNodes.find((node) => node.key === `page:${p}`)!
+        pageNode.issues.push(
+          ...pages
+            .filter((need) => need.page === p)
+            .map((need) => (need.error ? 'PDF_PAGE_DETECTION_FAILED' : `PDF_${need.need.toUpperCase()}_REQUIRES_ADMITTED_ENGINE`))
+        )
+        if (pages.some((need) => need.page === p)) pageNode.unavailable = true
+      }
       page.cleanup()
       progress(p / doc.numPages)
     }
@@ -96,10 +164,76 @@ export async function parsePdf(path: string, progress: (p: number) => void): Pro
         locatorOf: (b) => ({ type: 'FragmentSelector', conformsTo: 'http://tools.ietf.org/rfc/rfc3778', value: `page=${b.page}` })
       }).map((c) => ({ ...c, kind: 'page' }))
     )
-    return { segments: out, pages }
+    if (!options) return { segments: out, pages }
+    if (options.documentStructure) {
+      const artifact = createNativeArtifact(
+        'pdf',
+        original,
+        { name: 'jiwei-document-structure', version: 'structure-v1' },
+        pdfDocumentNodes(layout, pages),
+        { pages: nativePages, detection: pages, pdfjs: pdfjs.version }
+      )
+      return { segments: out, pages, ...nativeParseResult(artifact, options) }
+    }
+    const artifact = createNativeArtifact('pdf', original, { name: 'pdfjs-dist', version: pdfjs.version }, nativeNodes, {
+      pages: nativePages,
+      detection: pages
+    })
+    return { segments: out, pages, ...nativeParseResult(artifact, options) }
   } finally {
     await task.destroy()
   }
+}
+
+/** Built-in PDF document structure: pdf.js layout blocks (heading/paragraph/
+ * table/code) as one ordered stream under the document root, each bound to its
+ * verified page. Pages that need OCR are marked unavailable, never guessed. */
+function pdfDocumentNodes(layout: PdfPageItems[], pages: PdfParse['pages']): NativeNode[] {
+  const nodes: NativeNode[] = [
+    {
+      key: 'document',
+      parent: null,
+      kind: 'document',
+      text: null,
+      location: { kind: 'source', precision: 'source', validationStatus: 'verified' },
+      issues: ['PDF_READING_ORDER_HEURISTIC'],
+      document: { role: 'document', links: [] }
+    }
+  ]
+  for (const need of pages) {
+    if (need.need !== 'scan' && !need.error) continue
+    nodes.push({
+      key: `page:${need.page}:unavailable`,
+      parent: 'document',
+      kind: 'section',
+      text: null,
+      location: { kind: 'page', page: need.page, precision: 'unit', validationStatus: 'verified' },
+      issues: [need.error ? 'PDF_PAGE_DETECTION_FAILED' : 'PDF_SCAN_REQUIRES_ADMITTED_ENGINE'],
+      unavailable: true,
+      document: { role: 'page_inventory', links: [] }
+    })
+  }
+  for (const [index, block] of pdfLayout(layout).entries()) {
+    const text =
+      block.type === 'table'
+        ? [block.caption, block.header?.join(' | '), ...block.rows.map((row) => row.join(' | '))].filter(Boolean).join('\n')
+        : block.text
+    if (!text?.trim()) continue
+    const page = block.page ?? 1
+    nodes.push({
+      key: `block:${index}`,
+      parent: 'document',
+      kind: 'paragraph',
+      text,
+      location: { kind: 'page', page, precision: 'unit', validationStatus: 'verified' },
+      issues: [],
+      document:
+        block.type === 'heading'
+          ? { role: 'section_header', level: block.level, links: [] }
+          : { role: block.type === 'paragraph' ? 'text' : block.type, links: [] }
+    })
+  }
+  return nodes
 }
 
 /** pdf.js 在工作进程中用 @napi-rs/canvas 绘制（随 pdfjs-dist 安装） */
@@ -160,42 +294,4 @@ export async function renderPdfPage(path: string, pageNo: number, maxSide = 1600
   }
 }
 
-export async function parseHtml(path: string): Promise<{ title: string; segments: Segment[] }> {
-  const html = await readFile(path, 'utf8')
-  const { parseHTML } = await import('linkedom')
-  const { Readability } = await import('@mozilla/readability')
-  const { document } = parseHTML(html)
-  const article = new Readability(document as never).parse()
-  const blocks = htmlBlocks(article?.content ?? html)
-  return {
-    title: article?.title ?? document.title ?? '',
-    segments: chunkBlocks(blocks, { locatorOf: (b) => ({ type: 'FragmentSelector', value: `block=${blocks.indexOf(b)}` }) })
-  }
-}
-
-export async function parseEpub(path: string, progress: (p: number) => void): Promise<Segment[]> {
-  const JSZip = (await import('jszip')).default
-  const zip = await JSZip.loadAsync(await readFile(path))
-  const container = await zip.file('META-INF/container.xml')?.async('string')
-  const opfPath = container?.match(/full-path="([^"]+)"/)?.[1]
-  if (!opfPath) throw new Error('无效的 EPUB 文件')
-  const opf = (await zip.file(opfPath)?.async('string')) ?? ''
-  const base = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : ''
-  const manifest = new Map<string, string>()
-  for (const m of opf.matchAll(/<item\b[^>]*>/g)) {
-    const id = m[0].match(/\bid="([^"]+)"/)?.[1]
-    const href = m[0].match(/\bhref="([^"]+)"/)?.[1]
-    if (id && href) manifest.set(id, decodeURIComponent(href))
-  }
-  const spine = [...opf.matchAll(/<itemref\b[^>]*idref="([^"]+)"/g)].map((m) => m[1])
-  const out: Segment[] = []
-  for (let i = 0; i < spine.length; i++) {
-    const href = manifest.get(spine[i])
-    const html = href ? await zip.file(base + href)?.async('string') : null
-    if (!html) continue
-    const blocks = htmlBlocks(html)
-    out.push(...chunkBlocks(blocks, { locatorOf: () => ({ type: 'FragmentSelector', value: `chapter=${i + 1}` }) }))
-    progress((i + 1) / spine.length)
-  }
-  return out
-}
+export { parseHtml, parseEpub } from './documentFormats'

@@ -28,7 +28,7 @@ import {
   ChevronRight,
   Bot
 } from 'lucide-react'
-import type { ActivityKind, TodaySummary } from '@shared/activity'
+import type { ActivityKind, TodayBriefing, TodaySummary } from '@shared/activity'
 import { api, cn, formatRelative } from '@/lib/utils'
 import { useApp } from '@/store/app'
 import { useCreateNote } from '@/lib/shortcuts'
@@ -151,7 +151,7 @@ function WeekBars({ week }: { week: TodaySummary['week'] }) {
   )
 }
 
-function AskBox({ reply, clearReply }: { reply: string | null; clearReply: () => void }) {
+function AskBox({ reply, clearReply }: { reply: TodayBriefing | null; clearReply: () => void }) {
   const { t } = useTranslation()
   const [text, setText] = useState('')
   const ref = useRef<HTMLTextAreaElement>(null)
@@ -160,7 +160,12 @@ function AskBox({ reply, clearReply }: { reply: string | null; clearReply: () =>
   }, [reply])
   const send = (): void => {
     if (!text.trim()) return
-    useApp.getState().askAssistant(text.trim(), reply ?? undefined)
+    useApp
+      .getState()
+      .askAssistant(
+        text.trim(),
+        reply ? { title: t('today.briefing'), text: '', owner: { type: 'today', view: 'briefing', briefingId: reply.id } } : undefined
+      )
     setText('')
     clearReply()
   }
@@ -173,7 +178,7 @@ function AskBox({ reply, clearReply }: { reply: string | null; clearReply: () =>
         <div className="flex items-center gap-2 border-b border-border/60 px-4 pt-3 pb-2 text-xs text-muted">
           <Reply className="size-3.5 text-accent" />
           <span className="min-w-0 flex-1 truncate">
-            {t('today.replyingTo')}：{reply}
+            {t('today.replyingTo')}：{reply.text}
           </span>
           <button aria-label={t('today.cancelReply')} onClick={clearReply} className="rounded p-0.5 hover:bg-surface-hover hover:text-fg">
             <X className="size-3.5" />
@@ -216,7 +221,7 @@ function AskBox({ reply, clearReply }: { reply: string | null; clearReply: () =>
   )
 }
 
-function Briefing({ onReply }: { onReply: (text: string) => void }) {
+function Briefing({ onReply }: { onReply: (briefing: TodayBriefing) => void }) {
   const { t } = useTranslation()
   const qc = useQueryClient()
   const { data, isFetching } = useQuery({ queryKey: ['today-briefing'], queryFn: () => api.today.briefing(), staleTime: 5 * 60_000 })
@@ -242,7 +247,7 @@ function Briefing({ onReply }: { onReply: (text: string) => void }) {
         <h2 className="flex-1 text-xs font-semibold tracking-wide text-accent">{t('today.briefing')}</h2>
         {data && !loading && (
           <>
-            <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => onReply(data.text)}>
+            <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => onReply(data)}>
               <Reply />
               {t('today.reply')}
             </Button>
@@ -264,7 +269,16 @@ function Briefing({ onReply }: { onReply: (text: string) => void }) {
           <p className="mt-2.5 font-serif text-[16px] leading-[1.85] text-fg" data-testid="today-briefing-text">
             {data.text}
           </p>
-          {!data.ai && <p className="mt-2 text-xs text-muted">{t('today.briefingTemplate')}</p>}
+          {!data.ai && (
+            <p className="mt-2 text-xs text-muted">
+              {t(data.fallbackReason === 'no_model' ? 'today.briefingTemplate' : 'today.briefingUnavailable')}
+            </p>
+          )}
+          {data.omittedInputs && (
+            <p className="mt-2 text-xs text-muted" data-testid="today-briefing-coverage">
+              {t('today.briefingCoverage')}
+            </p>
+          )}
         </>
       )}
     </section>
@@ -322,34 +336,6 @@ function Fresh() {
   )
 }
 
-/** 给积微助手侧栏的页面上下文：只有这个页面已经显示的数字和标题 */
-function pageText(s: TodaySummary, brief: string | undefined, zh: boolean): string {
-  const lines = zh
-    ? [
-        `日期 ${s.date}，连续学习 ${s.streak} 天，今天已学习 ${Object.values(s.minutes).reduce((a, b) => a + b, 0)} 分钟。`,
-        `复习到期 ${s.review.due} 张（今天已复习 ${s.review.doneToday}）；错题可练 ${s.mistakes.practiceReady} 道，待核对 ${s.mistakes.unverified} 道；收件箱待整理 ${s.inbox.pending} 条；待确认修改 ${s.proposals.pending} 处。`,
-        ...s.actions.map(
-          (a) => `行动项：${a.title}${a.dueAt ? `（${new Date(a.dueAt).toLocaleDateString()} 截止${a.overdue ? '，已逾期' : ''}）` : ''}`
-        ),
-        ...s.goals.map(
-          (g) => `目标：${g.title}，掌握 ${Math.round(g.mastered * 100)}%${g.daysLeft !== null ? `，剩 ${g.daysLeft} 天` : ''}`
-        ),
-        ...(brief ? [`晨报：${brief}`] : [])
-      ]
-    : [
-        `Date ${s.date}, ${s.streak}-day streak, ${Object.values(s.minutes).reduce((a, b) => a + b, 0)} minutes studied today.`,
-        `${s.review.due} cards due (${s.review.doneToday} reviewed today); ${s.mistakes.practiceReady} mistakes to practise, ${s.mistakes.unverified} to check; ${s.inbox.pending} inbox items; ${s.proposals.pending} changes to confirm.`,
-        ...s.actions.map(
-          (a) => `Action: ${a.title}${a.dueAt ? ` (due ${new Date(a.dueAt).toLocaleDateString()}${a.overdue ? ', overdue' : ''})` : ''}`
-        ),
-        ...s.goals.map(
-          (g) => `Goal: ${g.title}, ${Math.round(g.mastered * 100)}% mastered${g.daysLeft !== null ? `, ${g.daysLeft} days left` : ''}`
-        ),
-        ...(brief ? [`Brief: ${brief}`] : [])
-      ]
-  return lines.join('\n')
-}
-
 /** 费用达到上限时提醒（v0.7）：后台 AI 整理已暂停，可以今天继续或调整上限 */
 function BudgetBanner() {
   const { t } = useTranslation()
@@ -395,11 +381,20 @@ export function TodayView() {
   const qc = useQueryClient()
   const { data: s } = useToday()
   const brief = useQuery({ queryKey: ['today-briefing'], queryFn: () => api.today.briefing(), staleTime: 5 * 60_000, enabled: false })
-  const [reply, setReply] = useState<string | null>(null)
+  const [reply, setReply] = useState<TodayBriefing | null>(null)
   const app = useApp.getState()
-  const zh = i18n.language.startsWith('zh')
   useProvidePageContext(
-    useMemo(() => (s ? { title: t('today.pageTitle'), text: pageText(s, brief.data?.text, zh) } : null), [s, brief.data?.text, zh, t])
+    useMemo(
+      () =>
+        s
+          ? {
+              title: t('today.pageTitle'),
+              text: '',
+              owner: { type: 'today' as const, view: 'overview' as const, briefingId: brief.data?.id }
+            }
+          : null,
+      [s, brief.data?.id, t]
+    )
   )
 
   const today = new Intl.DateTimeFormat(i18n.language, { month: 'long', day: 'numeric', weekday: 'long' }).format(new Date())

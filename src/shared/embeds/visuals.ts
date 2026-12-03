@@ -8,6 +8,11 @@ const Anchor = z.object({ type: z.enum(['segment', 'block', 'source']), id: z.st
 
 /* ——— 图表 ——— */
 
+const ScatterPoint = z
+  .array(z.number())
+  .length(2)
+  .pipe(z.tuple([z.number(), z.number()]))
+
 export const ChartDataSchema = z.object({
   type: z.enum(['bar', 'line', 'pie', 'scatter', 'radar']),
   title: z.string().max(120).optional(),
@@ -19,7 +24,7 @@ export const ChartDataSchema = z.object({
         name: z.string().max(60),
         /** 与 categories 一一对应的数值；散点图为 [x, y] 对 */
         data: z
-          .array(z.union([z.number(), z.tuple([z.number(), z.number()])]))
+          .array(z.union([z.number(), ScatterPoint]))
           .min(1)
           .max(500)
       })

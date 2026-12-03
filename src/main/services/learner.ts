@@ -4,6 +4,11 @@ import { emit } from '../events'
 import { LEVEL_MASTERY, MASTERY_START, masteryLevel, nextMastery, normConcept } from '../lib/learner'
 import type { Concept, ConceptSignal } from '@shared/types'
 import { memoryProjectId } from './ai/memoryScope'
+import type { EvidenceDependencyGraph } from '@shared/ragCore'
+import { deriveEvidenceDependencies, mergeEvidenceDependencies } from './ai/evidenceDependencies'
+import { memoryEvidenceGraph } from './memoryEvidence'
+import { getSqlite } from '../db'
+import { payloadHash } from '../db/derivedPayloads'
 
 // 学习者模型：每个概念的掌握度，由行为信号累积（请求解释、没听懂、表现出理解）。
 // 用途：回答时据此调整讲解深浅；「关于我」中可查看、校正；v0.4 的复习与掌握度地图在此基础上扩展。
@@ -39,6 +44,16 @@ const COUNTER: Record<ConceptSignal, 'asked' | 'confused' | 'understood'> = {
   confused: 'confused',
   understood: 'understood'
 }
+type ConceptEvidence = {
+  conversationId?: string
+  note?: string
+  vaultId?: string
+  evidenceDependencies?: EvidenceDependencyGraph
+}
+export type ConceptEvidenceScope = {
+  conversationId?: string | null
+  onEvidence?(graph: EvidenceDependencyGraph, concept: Concept): void
+}
 
 /**
  * 记录一次信号。同一对话中同一概念的同类信号只计一次
@@ -47,7 +62,7 @@ const COUNTER: Record<ConceptSignal, 'asked' | 'confused' | 'understood'> = {
 export function recordConcept(
   name: string,
   signal: ConceptSignal,
-  evidence: { conversationId?: string; note?: string } = {},
+  evidence: ConceptEvidence = {},
   opts: { silent?: boolean } = {}
 ): Concept | null {
   const clean = name.trim().slice(0, 40)
@@ -56,8 +71,7 @@ export function recordConcept(
   const db = profileDb()
   // 掌握度仍是全局信号，但仅限项目对话中的原文不能进入全局备注或证据。
   // 保留对话 ID 供同类信号去重，不保存可能复述项目内容的 note。
-  const publicEvidence =
-    evidence.conversationId && memoryProjectId(evidence.conversationId) ? { conversationId: evidence.conversationId } : evidence
+  const publicEvidence = evidence.conversationId && memoryProjectId(evidence.conversationId) ? { ...evidence, note: undefined } : evidence
   const now = Date.now()
   let row = db.prepare('SELECT * FROM concepts WHERE norm = ?').get(norm) as Row | undefined
   if (row && evidence.conversationId) {
@@ -86,12 +100,20 @@ export function recordConcept(
       now,
       row.id
     )
+    const eventId = newId()
     db.prepare('INSERT INTO concept_events (id, concept_id, type, at, evidence) VALUES (?, ?, ?, ?, ?)').run(
-      newId(),
+      eventId,
       row.id,
       signal,
       now,
-      JSON.stringify(publicEvidence)
+      JSON.stringify({
+        ...publicEvidence,
+        ...(publicEvidence.evidenceDependencies
+          ? {
+              evidenceDependencies: deriveEvidenceDependencies(eventId, publicEvidence.evidenceDependencies)
+            }
+          : {})
+      })
     )
   })()
   if (!opts.silent) emit('memory:changed', {})
@@ -100,6 +122,54 @@ export function recordConcept(
 
 export function listConcepts(): Concept[] {
   return (profileDb().prepare('SELECT * FROM concepts ORDER BY last_seen DESC LIMIT 1000').all() as Row[]).map(toConcept)
+}
+export function getConcept(id: string): Concept | null {
+  const row = profileDb().prepare('SELECT * FROM concepts WHERE id=?').get(id) as Row | undefined
+  return row ? toConcept(row) : null
+}
+/** Every contributing event can affect the aggregate name, note or mastery.
+ * Unknown history remains locally visible and supplies no model context. */
+export function conceptEvidenceGraph(id: string, conversationId: string | null = null): EvidenceDependencyGraph | null {
+  try {
+    const events = profileDb().prepare('SELECT id,evidence FROM concept_events WHERE concept_id=? ORDER BY id').all(id) as {
+      id: string
+      evidence: string | null
+    }[]
+    if (!events.length) return null
+    const graphs = events.map((event) =>
+      memoryEvidenceGraph({ id: event.id, origin: 'ai', evidence: event.evidence ? JSON.parse(event.evidence) : null }, conversationId)
+    )
+    if (graphs.some((graph) => !graph)) return null
+    return mergeEvidenceDependencies(id, graphs)
+  } catch {
+    return null
+  }
+}
+
+/** Freeze the aggregate and all contributing event receipts. A matching name
+ * elsewhere is never a substitute for the concept's actual input ancestry. */
+export function captureConceptEvidence(id: string, conversationId: string | null = null) {
+  try {
+    const profile = profileDb(),
+      connection = getSqlite(),
+      row = profile.prepare('SELECT * FROM concepts WHERE id=?').get(id) as Row | undefined,
+      events = profile.prepare('SELECT * FROM concept_events WHERE concept_id=? ORDER BY id').all(id),
+      graph = conceptEvidenceGraph(id, conversationId)
+    if (!row || !graph) return null
+    const snapshotHash = payloadHash(JSON.stringify([row, events]))
+    return {
+      value: toConcept(row),
+      graph,
+      snapshotHash,
+      assertCurrent(): void {
+        if (getSqlite() !== connection || profileDb() !== profile) throw new Error('CONCEPT_INPUT_CHANGED')
+        const current = captureConceptEvidence(id, conversationId)
+        if (!current || current.snapshotHash !== snapshotHash) throw new Error('CONCEPT_INPUT_CHANGED')
+      }
+    }
+  } catch {
+    return null
+  }
 }
 
 export function removeConcept(id: string): void {
@@ -128,6 +198,16 @@ export function conceptsIn(text: string, limit = 5): Concept[] {
     .slice(0, limit)
     .map(toConcept)
 }
+export function conceptsForAI(text: string, limit = 5, scope: ConceptEvidenceScope = {}): Concept[] {
+  const admitted = conceptsIn(text, 2000)
+    .flatMap((concept) => {
+      const graph = conceptEvidenceGraph(concept.id, scope.conversationId)
+      return graph ? [{ concept, graph }] : []
+    })
+    .slice(0, limit)
+  admitted.forEach(({ concept, graph }) => scope.onEvidence?.(graph, concept))
+  return admitted.map(({ concept }) => concept)
+}
 
 const LEVEL_LABEL: Record<Concept['level'], [string, string]> = {
   weak: ['薄弱', 'weak'],
@@ -145,8 +225,8 @@ export function describeConcept(c: Concept, zh: boolean): string {
 }
 
 /** 本轮问题涉及的已知概念的掌握情况（放在本轮上下文里，不进系统提示，不影响缓存） */
-export function learnerNote(text: string, zh: boolean): string | null {
-  const list = conceptsIn(text)
+export function learnerNote(text: string, zh: boolean, scope: ConceptEvidenceScope = {}): string | null {
+  const list = conceptsForAI(text, 5, scope)
   if (!list.length) return null
   return `${zh ? '用户对相关概念的掌握情况（据此调整讲解深浅，不要复述）' : "The user's grasp of related concepts (adjust depth; do not recite)"}：\n${list
     .map((c) => `- ${describeConcept(c, zh)}`)

@@ -1,4 +1,5 @@
 import type { SourceKind } from './types'
+import type { SourceCapabilities } from './ragCore'
 import { CODE_EXTS } from './attachments'
 
 export interface FormatInfo {
@@ -32,4 +33,31 @@ export const FORMATS: Record<string, FormatInfo> = {
   xls: { kind: 'document', parser: null, label: 'Excel', note: legacy },
   ppt: { kind: 'document', parser: null, label: 'PowerPoint', note: legacy },
   ...group(CODE_EXTS, 'document', '代码', 'parseCode')
+}
+
+/** Format registration selects candidates; only per-file/current-engine facts establish ability. */
+export function unmeasuredSourceCapabilities(): SourceCapabilities {
+  return {
+    parse: { status: 'unknown', reasonCode: 'CAPABILITY_NOT_MEASURED' },
+    preview: { status: 'unknown', reasonCode: 'CAPABILITY_NOT_MEASURED' },
+    locate: { status: 'unknown', reasonCode: 'CAPABILITY_NOT_MEASURED' },
+    edit: { status: 'unknown', reasonCode: 'CAPABILITY_NOT_MEASURED' }
+  }
+}
+
+export function isCapabilityUnknown(capability: SourceCapabilities[keyof SourceCapabilities]): boolean {
+  // Read existing persisted capabilities without turning their old unknown sentinel into a failure.
+  return capability.status === 'unknown' || (capability.status === 'unavailable' && capability.reasonCode === 'CAPABILITY_NOT_MEASURED')
+}
+
+/** Parsing/preview classification does not imply precise location or editability. */
+export function classifySourceCapabilities(
+  capabilities: SourceCapabilities
+): 'supported' | 'partial' | 'preview_only' | 'unprocessable' | 'unknown' {
+  if (isCapabilityUnknown(capabilities.parse)) return 'unknown'
+  if (capabilities.parse.status === 'supported') return 'supported'
+  if (capabilities.parse.status === 'partial') return 'partial'
+  if (isCapabilityUnknown(capabilities.preview)) return 'unknown'
+  if (capabilities.preview.status === 'supported' || capabilities.preview.status === 'partial') return 'preview_only'
+  return 'unprocessable'
 }

@@ -1,0 +1,30 @@
+{
+  "title": "Cornell notes: Orbital Greenhouse Botany",
+  "rows": [
+    {
+      "cue": "What is the Halcyon module?",
+      "body": "Halcyon is the fictional rotating greenhouse module of the Meridian orbital station. It spins at 3.1 rpm to create about 0.38 g of artificial gravity, roughly Mars gravity."
+    },
+    {
+      "cue": "Which crops grow best?",
+      "body": "Dwarf wheat cultivar Apogee-7 and red romaine lettuce performed best. Tomatoes flowered but set almost no fruit without manual pollination."
+    },
+    {
+      "cue": "Why not use soil?",
+      "body": "Soil is NOT used because dust becomes an inhalation hazard in microgravity and it is too heavy to launch. Crops grow in a porous ceramic substrate called arcillite."
+    },
+    {
+      "cue": "Lighting recipe",
+      "body": "The LED recipe is 70 percent red at 660 nm, 20 percent blue at 450 nm and 10 percent far-red. Photoperiod is 16 hours on, 8 hours off."
+    },
+    {
+      "cue": "Water recycling",
+      "body": "Transpiration water is condensed and recycled; the loop recovers 93 percent of the water. The remaining loss is mostly in harvested biomass."
+    },
+    {
+      "cue": "Lecture date and lecturer",
+      "body": "Lecture given by Professor Ada Okonkwo on 2026-03-18 in the Space Agriculture seminar, session 5 of 12."
+    }
+  ],
+  "summary": "Rotating greenhouses trade complexity for partial gravity; substrate, light recipe and water recovery decide crop yield."
+}

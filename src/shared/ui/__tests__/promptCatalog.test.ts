@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { promptCatalog, uiModeFor } from '../promptCatalog'
+import { selectedAnswerUiMode, promptCatalog, uiModeFor } from '../promptCatalog'
 import { UI_DEFAULTS } from '../settings'
 import { UI_TYPES } from '../catalog'
 
@@ -23,4 +23,30 @@ it.each([
   ['chat', 'custom', { ...UI_DEFAULTS, density: 'rich' }, 'rich']
 ])('uiMode 规则 %s %s', (kind, provider, settings, expected) => {
   expect(uiModeFor(kind as 'chat', provider as 'custom', settings as typeof UI_DEFAULTS)).toBe(expected)
+})
+
+it('keeps selected-source factual answers focused while preserving requested interactive work and user preferences', () => {
+  for (const question of [
+    '按维修记录，哪一天更换了阀门？由谁复检？',
+    'Which valve was replaced and who checked it?',
+    '表格里备件 B2 的数量是多少？',
+    'What quantity is recorded in the maintenance table?',
+    'Which checklist did the inspector sign?'
+  ])
+    expect(selectedAnswerUiMode('normal', true, question)).toBe('off')
+  for (const question of [
+    '按维修记录，哪天换了阀门？请把检修经过画成时间线。',
+    'Which valves failed? Make an interactive comparison table.',
+    'Which valves failed? Answer as a table.',
+    '哪些阀门坏了？请用表格列出。',
+    'How should I study for the maintenance exam?',
+    '我应该如何安排这门课的学习时间？',
+    'Can you draft a quiz about the valves?',
+    '请给这份材料出一套练习题，看看我掌握了哪些内容。',
+    '请写一份邮件。'
+  ])
+    expect(selectedAnswerUiMode('normal', true, question)).toBe('normal')
+  expect(selectedAnswerUiMode('normal', false, '谁检查了阀门？')).toBe('normal')
+  expect(selectedAnswerUiMode('rich', true, '谁检查了阀门？')).toBe('rich')
+  expect(selectedAnswerUiMode('off', true, 'Draw a chart.')).toBe('off')
 })

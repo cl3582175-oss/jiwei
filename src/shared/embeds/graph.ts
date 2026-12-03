@@ -186,6 +186,12 @@ const color = z.enum(['bamboo', 'sky', 'lotus', 'apricot', 'sakura', 'gosling', 
 const id = z.string().regex(/^[A-Za-z][A-Za-z0-9_]{0,15}$/)
 const label = z.string().max(40).optional()
 
+const ViewBounds = z
+  .array(z.number())
+  .length(4)
+  .pipe(z.tuple([z.number(), z.number(), z.number(), z.number()]))
+  .default([-6, 6, -4, 4])
+
 const FunctionGraph = z.object({
   type: z.literal('function'),
   functions: z
@@ -205,17 +211,35 @@ const FunctionGraph = z.object({
     .max(4)
     .default([]),
   /** 视窗 [xmin, xmax, ymin, ymax] */
-  view: z.tuple([z.number(), z.number(), z.number(), z.number()]).default([-6, 6, -4, 4])
+  view: ViewBounds
 })
 
 const GeoElement = z.discriminatedUnion('type', [
   z.object({ type: z.literal('point'), id, x: z.number(), y: z.number(), fixed: z.boolean().optional(), label, color }),
-  z.object({ type: z.literal('midpoint'), id, of: z.tuple([id, id]), label, color }),
+  z.object({
+    type: z.literal('midpoint'),
+    id,
+    of: z
+      .array(id)
+      .length(2)
+      .pipe(z.tuple([id, id])),
+    label,
+    color
+  }),
   z.object({ type: z.literal('segment'), id, from: id, to: id, label, color }),
   z.object({ type: z.literal('line'), id, from: id, to: id, label, color }),
   z.object({ type: z.literal('circle'), id, center: id, through: id.optional(), radius: z.number().positive().optional(), label, color }),
   z.object({ type: z.literal('polygon'), id, points: z.array(id).min(3).max(12), label, color }),
-  z.object({ type: z.literal('angle'), id, points: z.tuple([id, id, id]), label, color }),
+  z.object({
+    type: z.literal('angle'),
+    id,
+    points: z
+      .array(id)
+      .length(3)
+      .pipe(z.tuple([id, id, id])),
+    label,
+    color
+  }),
   z.object({ type: z.literal('perpendicular'), id, line: id, through: id, label, color }),
   z.object({ type: z.literal('parallel'), id, line: id, through: id, label, color })
 ])
@@ -223,7 +247,7 @@ const GeoElement = z.discriminatedUnion('type', [
 const GeometryGraph = z.object({
   type: z.literal('geometry'),
   elements: z.array(GeoElement).min(1).max(40),
-  view: z.tuple([z.number(), z.number(), z.number(), z.number()]).default([-6, 6, -4, 4]),
+  view: ViewBounds,
   axes: z.boolean().default(false)
 })
 

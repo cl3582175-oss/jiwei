@@ -91,5 +91,7 @@ export interface ValidSchedule {
 }
 export interface SchedulePreview extends ValidSchedule {
   id: string; options: z.infer<typeof ScheduleOptions>; expiresAt: number; cost: number; estimatedCost: number | null
+  omittedInputs?: boolean
+  localConstraintInputsUnavailable?: boolean
 }
 export interface PlanLag { goalId: string; title: string; missed: number; milestones: number }

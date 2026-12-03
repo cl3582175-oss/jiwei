@@ -1,20 +1,32 @@
-import { and, desc, eq, inArray, isNull, lte, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import log from 'electron-log/main'
 import type { TodayBriefing, TodaySummary } from '@shared/activity'
-import { getDb } from '../db'
-import { cards, inboxItems, meta, mistakes, notes, proposals, sources } from '../db/schema'
+import { getDb, getSqlite } from '../db'
+import { activity, inboxItems, meta, mistakes, notes, proposals, reviews, sources } from '../db/schema'
+import { payloadHash } from '../db/derivedPayloads'
+import { newId } from '../lib/ids'
+import { EvidenceDependencyGraphSchema, type EvidenceDependencyGraph } from '@shared/ragCore'
+import type { ContextPacket } from '@shared/context'
 import { minutesOn, recentMinutes } from './activity'
 import { heatmap, localDate } from './stats'
-import { reviewStats } from './review'
+import { dueMistakeCount, reviewStats } from './review'
 import { listGoals, goalProgress } from './progress'
 import { listActions, reflectionOverview } from './reflection'
+import { admitActionCalendarEvent, readAuthorizedActionInputs, type ActionEvidenceInput, type ActionEvidenceScope } from './actionEvidence'
 import { getSettings } from './settings'
 import { structured, quickModel } from './ai/structured'
 import { events as planEvents } from './plan/calendar'
 import { planLags } from './plan/schedule'
 import { todayTaskResults } from './tasks/service'
+import { captureTaskRunEvidence } from './tasks/evidence'
 import { addDays, dayStart } from '@shared/plan'
+import { createLearningInputScope } from './learningEvidence'
+import { captureInboxEvidence } from './inboxEvidence'
+import { currentRepresentationVault } from './ai/requestReader'
+import { assertRegisteredKnowledgeConnection } from './knowledgeHealth/vault'
+import { deriveEvidenceDependencies, historyEvidenceDependenciesReadable } from './ai/evidenceDependencies'
+import { asExternalData } from './agent/wrap'
 
 // 「今日」首页（v0.6.7）：回答“今天该做什么”。只汇总已有数据，不新建任何学习内容。
 
@@ -36,7 +48,13 @@ function streakDays(): number {
   return s
 }
 
-export function todaySummary(): TodaySummary {
+type TaskEvidenceInput = NonNullable<ReturnType<typeof captureTaskRunEvidence>>
+type TodayActionScope = ActionEvidenceScope & {
+  includeSchedule?: boolean
+  onTaskEvidence?(input: TaskEvidenceInput): void
+  onTaskOmission?(): void
+}
+export function todaySummary(actionScope?: TodayActionScope): TodaySummary {
   const db = getDb(),
     now = Date.now(),
     settings = getSettings()
@@ -46,15 +64,7 @@ export function todaySummary(): TodaySummary {
     .from(mistakes)
     .where(isNull(mistakes.deletedAt))
     .all()
-  const practiceReady =
-    db
-      .select({ n: sql<number>`count(*)` })
-      .from(cards)
-      .innerJoin(notes, eq(notes.id, cards.noteId))
-      .where(
-        and(eq(cards.kind, 'mistake'), isNull(cards.deletedAt), isNull(notes.deletedAt), eq(cards.suspended, false), lte(cards.due, now))
-      )
-      .get()?.n ?? 0
+  const practiceReady = dueMistakeCount()
   const inboxPending =
     db
       .select({ n: sql<number>`count(*)` })
@@ -70,9 +80,21 @@ export function todaySummary(): TodaySummary {
     .orderBy(desc(sql`max(${proposals.createdAt})`))
     .all()
   const end = endOfToday()
-  const open = listActions('open')
+  const actionPage = actionScope
+      ? readAuthorizedActionInputs(
+          { status: 'open', limit: 8, dueThrough: end },
+          { conversationId: actionScope.conversationId, onOmission: actionScope.onOmission }
+        )
+      : null,
+    open = actionPage ? actionPage.inputs.map((input) => input.value) : listActions('open')
   const dated = open.filter((a) => a.dueAt !== null && a.dueAt <= end).sort((a, b) => a.dueAt! - b.dueAt!)
-  const actions = [...dated, ...open.filter((a) => a.dueAt === null).slice(0, Math.max(0, 3 - dated.length))].slice(0, 8).map((a) => ({
+  const chosenActions = [...dated, ...open.filter((a) => a.dueAt === null).slice(0, Math.max(0, 3 - dated.length))].slice(0, 8)
+  if (actionPage)
+    for (const action of chosenActions) {
+      const captured = actionPage.inputs.find((input) => input.value.id === action.id)!
+      actionScope?.onEvidence?.(captured)
+    }
+  const actions = chosenActions.map((a) => ({
     id: a.id,
     title: a.title,
     dueAt: a.dueAt,
@@ -114,11 +136,23 @@ export function todaySummary(): TodaySummary {
       .from(sources)
       .where(and(isNull(sources.deletedAt), eq(sources.space, 'library')))
       .get()?.n ?? 0
+  const schedule = (
+    !actionScope || actionScope.includeSchedule ? planEvents({ startAt: dayStart(now), endAt: addDays(dayStart(now), 1) }) : []
+  ).filter((event) => !actionScope || admitActionCalendarEvent(event, actionScope))
   return {
     date: localDate(),
     planLags: planLags(now),
-    taskResults: todayTaskResults(),
-    schedule: planEvents({ startAt: dayStart(now), endAt: addDays(dayStart(now), 1) }),
+    taskResults: todayTaskResults().filter((result) => {
+      if (!actionScope) return true
+      const captured = captureTaskRunEvidence(result.id)
+      if (!captured) {
+        actionScope.onTaskOmission?.()
+        return false
+      }
+      actionScope.onTaskEvidence?.(captured)
+      return true
+    }),
+    schedule,
     streak: streakDays(),
     minutes: minutesOn(localDate()),
     week: recentMinutes(7),
@@ -162,33 +196,160 @@ Write two or three sentences, at most 60 words: first name the single most impor
 Plain, warm and specific, like a companion who knows the user; no exclamation marks, no Markdown, do not list every number. If everything is zero, encourage starting with one small step (write a note or import a source).`
 
 /** 提供给模型的事实：只给数字和用户自己写的标题，不给笔记正文；“不给 AI”的笔记不出现。 */
-function briefingFacts(s: TodaySummary): unknown {
-  const hidden = new Set(
-    getDb()
-      .select({ id: notes.id })
-      .from(notes)
-      .where(eq(notes.aiExcluded, true))
+type TodayInputOptions = TodayActionScope & {
+  retainAction?(input: ActionEvidenceInput): ActionEvidenceInput
+  onInput?(input: { graph: EvidenceDependencyGraph; assertCurrent(): void }): void
+}
+const hash = (value: unknown): string => payloadHash(JSON.stringify(value) ?? 'undefined')
+
+/** Separate from the local overview: every contributor is admitted before
+ * aggregation/selection. This grants no private/project access or body reader. */
+export function captureTodayInput(options: TodayInputOptions = {}) {
+  const now = Date.now(),
+    date = localDate(new Date(now)),
+    learning = createLearningInputScope(now),
+    { core } = learning,
+    db = getDb(),
+    actionInputs = new Map<string, ActionEvidenceInput>()
+  let omittedActions = false,
+    omittedTasks = false
+  const retainAction = (input: ActionEvidenceInput): ActionEvidenceInput => {
+    const prior = actionInputs.get(input.value.id)
+    if (prior) return prior
+    const captured = options.retainAction?.(input) ?? input
+    actionInputs.set(input.value.id, captured)
+    core.include('action:' + input.value.id, captured)
+    options.onEvidence?.(captured)
+    return captured
+  }
+  const selected = todaySummary({
+      conversationId: options.conversationId,
+      includeSchedule: options.includeSchedule,
+      onEvidence: (input) => {
+        retainAction(input)
+      },
+      onOmission: () => {
+        omittedActions = true
+        core.omit()
+        options.onOmission?.()
+      },
+      onTaskEvidence: (input) => {
+        core.include('today-task:' + input.snapshotHash, input)
+        options.onTaskEvidence?.(input)
+      },
+      onTaskOmission: () => {
+        omittedTasks = true
+        core.omit()
+        options.onTaskOmission?.()
+      }
+    }),
+    goals = learning.goals(),
+    review = learning.review().value,
+    mistakeRows = learning.mistakes().rows,
+    active = learning.activity()
+  core.watch('today-settings', () => ({
+    reflection: getSettings().reflection,
+    capture: getSettings().capture,
+    language: getSettings().language
+  }))
+  const pendingInbox = () =>
+    db
+      .select()
+      .from(inboxItems)
+      .where(and(isNull(inboxItems.deletedAt), inArray(inboxItems.status, ['new', 'suggested'])))
       .all()
-      .map((n) => n.id)
-  )
+  core.watch('today-pending-inbox', pendingInbox)
+  const inboxCount = pendingInbox().filter((row) => core.include('today-inbox:' + row.id, captureInboxEvidence(row.id))).length
+  const pendingProposals = () =>
+    db
+      .select({ proposal: proposals })
+      .from(proposals)
+      .innerJoin(notes, eq(notes.id, proposals.noteId))
+      .where(and(eq(proposals.status, 'pending'), isNull(notes.deletedAt)))
+      .all()
+      .map((r) => r.proposal)
+  core.watch('today-pending-proposals', pendingProposals)
+  const proposalCount = pendingProposals().filter((row) => {
+    try {
+      if (!core.root('note', row.noteId)) return false
+      const graph = EvidenceDependencyGraphSchema.parse(JSON.parse(row.ops).evidenceDependencies)
+      if (!historyEvidenceDependenciesReadable(JSON.stringify({ evidenceDependencies: graph }), '', getSqlite())) return core.omit()
+      return core.include('today-proposal:' + row.id, {
+        graph,
+        snapshotHash: hash(row),
+        assertCurrent() {
+          if (hash(db.select().from(proposals).where(eq(proposals.id, row.id)).get()) !== hash(row))
+            throw new Error('TODAY_INPUT_UNAVAILABLE')
+        }
+      })
+    } catch {
+      return core.omit()
+    }
+  }).length
+  const recentNotes = () =>
+    db
+      .select({ id: notes.id, title: notes.title, editedAt: notes.editedAt })
+      .from(notes)
+      .where(and(isNull(notes.deletedAt), inArray(notes.kind, ['cornell', 'free', 'reading'])))
+      .orderBy(desc(notes.editedAt), notes.id)
+      .all()
+  core.watch('today-recent-note-selection', () => recentNotes().map((n) => [n.id, n.editedAt]))
+  const admittedNotes: ReturnType<typeof recentNotes> = []
+  for (const note of recentNotes()) {
+    if (core.root('note', note.id)) admittedNotes.push(note)
+    if (admittedNotes.length === 4) break
+  }
+  const overview = reflectionOverview(),
+    settings = getSettings(),
+    weekday = new Date(now).getDay()
+  const status = (kind: 'daily' | 'weekly', start: number): boolean | null => {
+      const read = () =>
+        db
+          .select()
+          .from(reviews)
+          .where(and(eq(reviews.kind, kind), eq(reviews.periodStart, start), isNull(reviews.deletedAt)))
+          .all()
+      core.watch('today-reflection:' + kind, read)
+      const row = read()[0]
+      if (!row) return false
+      if (!row.noteId || !core.root('note', row.noteId)) {
+        core.omit()
+        return null
+      }
+      return row.status === 'done'
+    },
+    dailyDone = status('daily', dayStart(now)),
+    weeklyDone = status('weekly', overview.weekStart)
+  // The heatmap includes historical note/create/word counters without owner
+  // refs. A narrower activity-event streak would silently change its meaning.
+  core.watch('today-heatmap-coverage', () => db.select().from(activity).all())
+  const streak = db.select().from(activity).all().length ? (core.omit(), null) : 0
+  const schedule = selected.schedule.map((event) => core.event(event, retainAction)).filter((event) => event !== null)
   const cut = (v: string, n: number): string => (v.length > n ? v.slice(0, n) + '…' : v)
-  return {
-    weekday: new Date().toLocaleDateString(getSettings().language, { weekday: 'long' }),
-    streakDays: s.streak,
-    minutesYesterday: s.week.at(-2)?.minutes ?? 0,
-    reviewDue: s.review.due,
-    reviewedToday: s.review.doneToday,
-    mistakesToPractise: s.mistakes.practiceReady,
-    mistakesAwaitingCheck: s.mistakes.unverified,
-    inboxToSort: s.inbox.pending,
-    proposalsToConfirm: s.proposals.pending,
-    actions: s.actions.map((a) => ({
+  const facts = {
+    date,
+    weekday: new Date(now).toLocaleDateString(settings.language, { weekday: 'long' }),
+    streakDays: streak,
+    minutesToday: Object.values(active.minutes).reduce((a, b) => a + b, 0),
+    minutesYesterday: active.week.at(-2)?.minutes ?? 0,
+    reviewDue: review.due,
+    reviewedToday: review.reviewedToday,
+    mistakesToPractise: review.practiceReady,
+    mistakesAwaitingCheck: mistakeRows.filter((m) => m.answerOrigin === 'ai' && !m.verified).length,
+    inboxToSort: inboxCount,
+    proposalsToConfirm: proposalCount,
+    actions: selected.actions.map((a) => ({
       title: cut(a.title, 60),
       due: a.dueAt ? new Date(a.dueAt).toISOString().slice(0, 10) : null,
       overdue: a.overdue
     })),
-    goals: s.goals.map((g) => ({ title: cut(g.title, 40), daysLeft: g.daysLeft, masteredPercent: Math.round(g.mastered * 100) })),
-    schedule: s.schedule.map((e) => ({
+    actionCoverage: { scope: 'selected_authorized_actions_and_calendar_markers', omittedInputs: omittedActions },
+    goals: goals.map(({ goal, progress }) => ({
+      title: cut(goal.title, 40),
+      daysLeft: progress.daysLeft,
+      masteredPercent: progress.cards ? Math.round(progress.mastered * 100) : null
+    })),
+    schedule: schedule.map((e) => ({
       title: cut(e.title, 60),
       kind: e.kind,
       startAt: e.startAt,
@@ -196,10 +357,36 @@ function briefingFacts(s: TodaySummary): unknown {
       allDay: e.allDay,
       status: e.status
     })),
-    taskResults: s.taskResults.map((r) => ({ name: r.name, summary: r.summary.slice(0, 1000) })),
-    reflection: s.reflection,
-    recentNotes: s.recentNotes.filter((n) => !hidden.has(n.id)).map((n) => cut(n.title || '', 40))
+    taskResults: selected.taskResults.map((r) => ({ name: r.name, summary: r.summary.slice(0, 1000) })),
+    taskCoverage: { scope: 'selected_authorized_task_results', omittedInputs: omittedTasks },
+    reflection: {
+      dailyEnabled: settings.reflection.daily,
+      time: settings.reflection.time,
+      dailyDone,
+      weeklyDue:
+        settings.reflection.weekly && weekday === settings.reflection.weeklyDay ? (weeklyDone === null ? null : !weeklyDone) : false
+    },
+    recentNotes: admittedNotes.map((n) => cut(n.title || '', 40)),
+    coverage: {
+      scope: 'admitted_stored_learning_contributors',
+      omittedInputs: core.omittedInputs,
+      missing: 'unknown_never_zero',
+      streak: streak === null ? 'unavailable_legacy_aggregate' : 'known_empty',
+      newReviewQuotaKnown: review.newQuotaKnown
+    }
   }
+  const input = core.finish(facts),
+    captured = {
+      ...input,
+      actions: [...actionInputs.values()],
+      assertCurrent() {
+        if (localDate() !== date) throw new Error('TODAY_INPUT_UNAVAILABLE')
+        input.assertCurrent()
+      }
+    }
+  captured.assertCurrent()
+  options.onInput?.(captured)
+  return captured
 }
 
 /** 没有模型或调用失败时的模板晨报 */
@@ -232,20 +419,77 @@ function cached(): TodayBriefing | null {
   const row = getDb().select().from(meta).where(eq(meta.key, KEY)).get()
   if (!row) return null
   try {
-    return JSON.parse(row.value) as TodayBriefing
+    return CachedBriefingSchema.parse(JSON.parse(row.value))
   } catch {
     return null
   }
 }
-function save(b: TodayBriefing): void {
-  getDb()
-    .insert(meta)
-    .values({ key: KEY, value: JSON.stringify(b) })
-    .onConflictDoUpdate({ target: meta.key, set: { value: JSON.stringify(b) } })
-    .run()
-}
+const sha = z.string().regex(/^[a-f0-9]{64}$/),
+  EVIDENCE_KEY = 'today.briefing-evidence',
+  CachedBriefingSchema = z.object({
+    id: z.uuidv7().optional(),
+    date: z.string(),
+    text: z.string().max(2000),
+    ai: z.boolean(),
+    generatedAt: z.number(),
+    fingerprint: z.string().optional(),
+    omittedInputs: z.boolean().optional(),
+    fallbackReason: z.enum(['no_model', 'unavailable']).optional()
+  }),
+  GenerationSchema = z.strictObject({
+    id: z.uuidv7(),
+    purpose: z.literal('briefing'),
+    providerId: z.string().min(1),
+    model: z.string().min(1),
+    systemHash: sha,
+    promptHash: sha,
+    resultHash: sha
+  }),
+  ReceiptSchema = z.strictObject({
+    version: z.literal('today-briefing-evidence-v1'),
+    vaultId: z.string().min(1),
+    id: z.uuidv7(),
+    payloadHash: sha,
+    inputHash: sha,
+    graph: EvidenceDependencyGraphSchema,
+    graphHash: sha,
+    generation: GenerationSchema
+  })
+type BriefingGeneration = z.infer<typeof GenerationSchema>
+const inflight = new WeakMap<ReturnType<typeof getSqlite>, { print: string; promise: Promise<TodayBriefing> }>()
 
-let inflight: { print: string; promise: Promise<TodayBriefing> } | null = null
+function captureBriefingInput(id: string | undefined) {
+  try {
+    const opened = currentRepresentationVault(),
+      b = cached(),
+      raw = opened.connection.prepare('SELECT value FROM meta WHERE key=?').get(EVIDENCE_KEY) as { value: string } | undefined
+    if (!id || !b?.ai || b.id !== id || !raw) return null
+    const record = ReceiptSchema.parse(JSON.parse(raw.value))
+    if (
+      record.id !== id ||
+      record.vaultId !== opened.vaultId ||
+      record.payloadHash !== hash(b) ||
+      record.graphHash !== hash(record.graph) ||
+      record.generation.resultHash !== hash({ text: b.text }) ||
+      !historyEvidenceDependenciesReadable(JSON.stringify({ evidenceDependencies: record.graph }), '', opened.connection)
+    )
+      return null
+    const snapshotHash = hash([b, record]),
+      captured = {
+        value: b,
+        graph: record.graph,
+        snapshotHash,
+        assertCurrent() {
+          if (getSqlite() !== opened.connection) throw new Error('TODAY_INPUT_UNAVAILABLE')
+          const actual = captureBriefingInput(id)
+          if (!actual || actual.snapshotHash !== snapshotHash) throw new Error('TODAY_INPUT_UNAVAILABLE')
+        }
+      }
+    return captured
+  } catch {
+    return null
+  }
+}
 
 /**
  * 晨报的“要点指纹”：行动项、目标、是否有到期复习 / 错题 / 收件箱 / 待确认修改、是否全新用户。
@@ -269,83 +513,210 @@ export function fingerprint(s: TodaySummary): string {
 
 /** 当天的晨报：一天生成一次（可手动刷新）；没有模型时用模板。 */
 export function todayBriefing(refresh = false): Promise<TodayBriefing> {
-  const date = localDate(),
+  const opened = currentRepresentationVault(),
+    connection = opened.connection,
+    db = getDb(),
+    date = localDate(),
     old = cached(),
     summaryNow = todaySummary(),
     print = fingerprint(summaryNow)
+  const display = (b: TodayBriefing): TodayBriefing => (b.ai && !captureBriefingInput(b.id) ? { ...b, omittedInputs: true } : b)
   if (!refresh && old && old.date === date) {
-    if (old.fingerprint === print) return Promise.resolve(old)
+    if (old.fingerprint === print) return Promise.resolve(display(old))
     // 要点变了：最多 10 分钟重新生成一次（连续添加数据时不反复花钱）。
     // 例外：上一份是模板（当时还没设置模型）或者是全新用户的晨报，立即换成真正的晨报。
     const freshBefore = old.fingerprint?.startsWith('[true') ?? false
     const chat = getSettings().ai.chat
     const upgrade = (!old.ai && !!chat.providerId && !!chat.model) || freshBefore
-    if (!upgrade && Date.now() - old.generatedAt < 10 * 60_000) return Promise.resolve(old)
+    if (!upgrade && Date.now() - old.generatedAt < 10 * 60_000) return Promise.resolve(display(old))
   }
   // 正在生成：要点相同就等它；手动刷新或数据已经变了，等它结束后按最新数据再生成
-  if (inflight)
-    return inflight.print === print && !refresh
-      ? inflight.promise
-      : inflight.promise.catch(() => undefined).then(() => todayBriefing(refresh))
+  const pending = inflight.get(connection)
+  const assertOwner = (): void => {
+    if (getSqlite() !== connection || getDb() !== db || localDate() !== date) throw new Error('TODAY_INPUT_UNAVAILABLE')
+    assertRegisteredKnowledgeConnection(connection, opened.vaultId)
+  }
+  if (pending)
+    return pending.print === print && !refresh
+      ? pending.promise
+      : pending.promise
+          .catch(() => undefined)
+          .then(() => {
+            assertOwner()
+            return todayBriefing(refresh)
+          })
   const promise = (async () => {
-    const summary = summaryNow
     const chat = getSettings().ai.chat
-    let text = templateBriefing(summary),
-      ai = false
+    let text = templateBriefing(summaryNow),
+      ai = false,
+      inputUnavailable = false,
+      omittedInputs = false,
+      input: ReturnType<typeof captureTodayInput> | undefined,
+      generation: BriefingGeneration | undefined
     if (chat.providerId && chat.model) {
       try {
-        const zh = getSettings().language.startsWith('zh')
+        input = captureTodayInput({ includeSchedule: true })
+        const model = quickModel(chat.providerId, chat.model),
+          system = getSettings().language.startsWith('zh') ? BRIEFING_PROMPT_ZH : BRIEFING_PROMPT_EN,
+          prompt = `<today>\n${JSON.stringify(input.value).replace(/[<>&]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))}\n</today>`,
+          guard = () => {
+            try {
+              assertOwner()
+              input!.assertCurrent()
+            } catch (error) {
+              inputUnavailable = true
+              throw error
+            }
+          }
         const r = await structured({
           purpose: 'briefing',
           providerId: chat.providerId,
-          model: quickModel(chat.providerId, chat.model),
-          system: zh ? BRIEFING_PROMPT_ZH : BRIEFING_PROMPT_EN,
-          prompt: `<today>\n${JSON.stringify(briefingFacts(summary))}\n</today>`,
+          model,
+          system,
+          prompt,
           schema: BriefSchema,
-          signal: AbortSignal.timeout(60_000)
+          signal: AbortSignal.timeout(60_000),
+          guard
         })
+        guard()
         text = r.text.trim()
         ai = true
-      } catch (e) {
-        log.warn('[today] briefing fell back to template', e instanceof Error ? e.message : e)
+        omittedInputs = input.omittedInputs
+        generation = GenerationSchema.parse({
+          id: newId(),
+          purpose: 'briefing',
+          providerId: chat.providerId,
+          model,
+          systemHash: payloadHash(system),
+          promptHash: payloadHash(prompt),
+          resultHash: hash({ text })
+        })
+      } catch {
+        // Exceptions may contain source bodies or provider secrets.
+        log.warn('[today] briefing fell back to template', 'TODAY_BRIEFING_UNAVAILABLE')
+        assertOwner()
+        text = templateBriefing(todaySummary())
+        omittedInputs = inputUnavailable || !input || input.omittedInputs
+        input = undefined
+        generation = undefined
       }
     }
-    const b: TodayBriefing = { date, text, ai, generatedAt: Date.now(), fingerprint: print }
-    save(b)
+    assertOwner()
+    const b: TodayBriefing = {
+      id: newId(),
+      date,
+      text,
+      ai,
+      generatedAt: Date.now(),
+      fingerprint: print,
+      omittedInputs,
+      ...(!ai ? { fallbackReason: chat.providerId && chat.model ? ('unavailable' as const) : ('no_model' as const) } : {})
+    }
+    connection.transaction(() => {
+      assertOwner()
+      input?.assertCurrent()
+      db.insert(meta)
+        .values({ key: KEY, value: JSON.stringify(b) })
+        .onConflictDoUpdate({ target: meta.key, set: { value: JSON.stringify(b) } })
+        .run()
+      if (input && generation) {
+        const graph = deriveEvidenceDependencies(b.id!, input.graph),
+          record = ReceiptSchema.parse({
+            version: 'today-briefing-evidence-v1',
+            vaultId: opened.vaultId,
+            id: b.id,
+            payloadHash: hash(b),
+            inputHash: input.snapshotHash,
+            graph,
+            graphHash: hash(graph),
+            generation
+          })
+        db.insert(meta)
+          .values({ key: EVIDENCE_KEY, value: JSON.stringify(record) })
+          .onConflictDoUpdate({ target: meta.key, set: { value: JSON.stringify(record) } })
+          .run()
+      } else db.delete(meta).where(eq(meta.key, EVIDENCE_KEY)).run()
+      assertOwner()
+      input?.assertCurrent()
+    })()
     return b
   })().finally(() => {
-    if (inflight?.promise === promise) inflight = null
+    if (inflight.get(connection)?.promise === promise) inflight.delete(connection)
   })
-  inflight = { print, promise }
+  inflight.set(connection, { print, promise })
   return promise
 }
 
 /** 积微助手的 today_overview 工具：用文字概括今天（与「今日」页一致，只含数字与用户自己的标题） */
-export function todayOverviewText(zh: boolean): string {
-  const s = todaySummary()
-  const minutes = Object.values(s.minutes).reduce((a, b) => a + b, 0)
+export function todayOverviewText(zh: boolean, options: TodayInputOptions = {}): string {
+  const captured = captureTodayInput(options)
+  return todayInputText(captured.value, zh)
+}
+function todayInputText(s: ReturnType<typeof captureTodayInput>['value'], zh: boolean): string {
+  const known = (value: number | boolean | null): string => (value === null ? (zh ? '未知' : 'unknown') : String(value))
   const lines = zh
     ? [
-        `日期 ${s.date}；连续学习 ${s.streak} 天；今天已学习 ${minutes} 分钟。`,
-        `复习到期 ${s.review.due} 张（今天已复习 ${s.review.doneToday}）；错题可练 ${s.mistakes.practiceReady} 道、AI 解答待核对 ${s.mistakes.unverified} 道；收件箱待整理 ${s.inbox.pending} 条；待确认修改 ${s.proposals.pending} 处。`,
-        ...s.actions.map(
-          (a) => `行动项：${a.title}${a.dueAt ? `（${localDate(new Date(a.dueAt))} 截止${a.overdue ? '，已逾期' : ''}）` : ''}`
-        ),
+        `日期 ${s.date}；连续学习 ${known(s.streakDays)} 天；获准活动今天已学习 ${s.minutesToday} 分钟。`,
+        `获准复习到期 ${known(s.reviewDue)} 张（今天已复习 ${s.reviewedToday}）；获准错题可练 ${s.mistakesToPractise} 道、AI 解答待核对 ${s.mistakesAwaitingCheck} 道；获准收件箱待整理 ${s.inboxToSort} 条；获准待确认修改 ${s.proposalsToConfirm} 处。`,
+        ...s.actions.map((a) => `行动项：${a.title}${a.due ? `（${a.due} 截止${a.overdue ? '，已逾期' : ''}）` : ''}`),
         ...s.goals.map(
-          (g) => `目标：${g.title}，掌握 ${Math.round(g.mastered * 100)}%${g.daysLeft !== null ? `，剩 ${g.daysLeft} 天` : ''}`
+          (g) =>
+            `目标：${g.title}，获准卡片掌握 ${known(g.masteredPercent)}${g.masteredPercent === null ? '' : '%'}${g.daysLeft !== null ? `，剩 ${g.daysLeft} 天` : ''}`
         ),
-        s.reflection.dailyEnabled ? `每日复盘 ${s.reflection.time}：${s.reflection.dailyDone ? '已完成' : '未完成'}` : ''
+        s.reflection.dailyEnabled
+          ? `每日复盘 ${s.reflection.time}：${s.reflection.dailyDone === null ? '未知' : s.reflection.dailyDone ? '已完成' : '未完成'}`
+          : ''
       ]
     : [
-        `Date ${s.date}; ${s.streak}-day streak; ${minutes} minutes studied today.`,
-        `${s.review.due} cards due (${s.review.doneToday} reviewed today); ${s.mistakes.practiceReady} mistakes to practise, ${s.mistakes.unverified} AI solutions to check; ${s.inbox.pending} inbox items; ${s.proposals.pending} changes to confirm.`,
-        ...s.actions.map(
-          (a) => `Action: ${a.title}${a.dueAt ? ` (due ${localDate(new Date(a.dueAt))}${a.overdue ? ', overdue' : ''})` : ''}`
-        ),
+        `Date ${s.date}; ${known(s.streakDays)}-day streak; ${s.minutesToday} admitted minutes studied today.`,
+        `${known(s.reviewDue)} cards due in the admitted view (${s.reviewedToday} reviewed today); ${s.mistakesToPractise} admitted mistakes to practise, ${s.mistakesAwaitingCheck} AI solutions to check; ${s.inboxToSort} admitted inbox items; ${s.proposalsToConfirm} admitted changes to confirm.`,
+        ...s.actions.map((a) => `Action: ${a.title}${a.due ? ` (due ${a.due}${a.overdue ? ', overdue' : ''})` : ''}`),
         ...s.goals.map(
-          (g) => `Goal: ${g.title}, ${Math.round(g.mastered * 100)}% mastered${g.daysLeft !== null ? `, ${g.daysLeft} days left` : ''}`
+          (g) =>
+            `Goal: ${g.title}, ${known(g.masteredPercent)}${g.masteredPercent === null ? '' : '%'} admitted mastery${g.daysLeft !== null ? `, ${g.daysLeft} days left` : ''}`
         ),
-        s.reflection.dailyEnabled ? `Daily reflection at ${s.reflection.time}: ${s.reflection.dailyDone ? 'done' : 'not done'}` : ''
+        s.reflection.dailyEnabled
+          ? `Daily reflection at ${s.reflection.time}: ${s.reflection.dailyDone === null ? 'unknown' : s.reflection.dailyDone ? 'done' : 'not done'}`
+          : ''
       ]
+  if (s.coverage.omittedInputs)
+    lines.push(
+      zh
+        ? '部分学习输入因来源、权限或历史统计归属不可用而省略；以上仅覆盖获准记录，缺失是未知，不代表全局为零。'
+        : 'Some learning inputs were omitted because provenance, permissions or historical aggregate ownership are unavailable; counts cover admitted records only. Missing inputs are unknown, never a global zero.'
+    )
   return lines.filter(Boolean).join('\n')
+}
+
+/** Reconstruct the actual page/cache in main. Renderer text and an id are
+ * locators, never proof that a historical summary may enter a model. */
+export function captureTodayPage(owner: Extract<NonNullable<NonNullable<ContextPacket['page']>['owner']>, { type: 'today' }>, zh: boolean) {
+  const opened = currentRepresentationVault(),
+    core = createLearningInputScope().core,
+    overview = owner.view === 'overview' ? captureTodayInput({ includeSchedule: true }) : null
+  if (overview) {
+    core.include('today-page-overview', overview)
+    if (overview.omittedInputs) core.omit()
+  }
+  const briefing = captureBriefingInput(owner.briefingId),
+    briefingOmitted = !briefing && (owner.view === 'briefing' || !!owner.briefingId)
+  if (briefing) core.include('today-page-briefing', briefing)
+  else if (briefingOmitted) core.omit()
+  const parts = [
+      overview ? todayInputText(overview.value, zh) : '',
+      briefing ? `${zh ? '晨报' : 'Briefing'} (${briefing.value.date}):\n${briefing.value.text}` : '',
+      briefingOmitted
+        ? zh
+          ? '原晨报来源不可用，已省略；本地摘要仍保留。'
+          : 'The original briefing inputs are unavailable and its text was omitted; the local summary is retained.'
+        : ''
+    ].filter(Boolean),
+    captured = core.finish(parts.join('\n\n'))
+  return {
+    ...captured,
+    opened,
+    actions: overview?.actions ?? [],
+    title: zh ? '今日' : 'Today',
+    value: asExternalData('today-page', captured.value)
+  }
 }

@@ -1,14 +1,19 @@
 import { getSettings } from '../settings'
+import { getProviderRow } from './providers'
 import { and, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm'
 import log from 'electron-log/main'
 import { getDb, getSqlite } from '../../db'
 import { annotations, assetTexts, noteAssetBlocks, blocks, chunks, notes, sourceSegments, sources } from '../../db/schema'
 import { hashText } from '../../lib/derive'
-import { enqueue, registerJobKind } from '../jobs'
-import { currentModelId, embed, isReady, setStatus } from './embedding'
+import { registerJobKind } from '../jobs'
+import { currentModelId, embed, setStatus } from './embedding'
 import { embeddingText } from '../../lib/chunker'
 import { isIndexableText } from '../../lib/indexableText'
 import { EmbeddingDimensionError } from '../../lib/embeddingDimension'
+import { registerIngestJob, enqueueIngestBuilds, type IngestRoot } from './ingestIndex'
+import { currentRepresentationVault } from './requestReader'
+import { createKnowledgeAccess } from '../knowledgeHealth/access'
+import { sourceEvidenceDependencyGraphs } from '../sourceEvidence'
 
 // 知识库索引：笔记（康奈尔行 + 总结段落）与原始资料（分段）两类来源。
 // - “不发送给 AI”的笔记与资料不进入索引（使用云端向量服务时也不会外发）
@@ -66,7 +71,7 @@ export function desiredChunks(): DesiredChunk[] {
       )
     )
     .all()
-  return [
+  const candidates: DesiredChunk[] = [
     ...annotationChunks(),
     ...db
       .select({ ref: noteAssetBlocks, text: assetTexts.text, title: notes.title })
@@ -108,6 +113,35 @@ export function desiredChunks(): DesiredChunk[] {
         hash: r.heading ? hashText(r.title, r.heading, r.text) : hashText(r.title, r.text)
       }))
   ]
+  const opened = currentRepresentationVault(),
+    access = createKnowledgeAccess(opened.connection, opened.vaultId),
+    allowed = new Map<string, boolean>()
+  // Compatibility maintenance uses the same live provenance policy as immutable
+  // producers. Only original private attachments keep their retained local index;
+  // derived/private/unknown bodies cannot reach a durable or cloud embedding sink.
+  return candidates.filter((chunk) => {
+    const key = chunk.parentType + ':' + chunk.parentId
+    if (!allowed.has(key)) {
+      let eligible = false
+      try {
+        const row =
+            chunk.parentType === 'source'
+              ? (opened.connection.prepare('SELECT space FROM sources WHERE id=?').get(chunk.parentId) as { space: string } | undefined)
+              : undefined,
+          privateOriginal = row?.space === 'attachment' && sourceEvidenceDependencyGraphs(opened.connection, chunk.parentId).length === 0
+        eligible =
+          access.authorize({
+            rootRef: { vaultId: opened.vaultId, entityType: chunk.parentType, entityId: chunk.parentId },
+            purpose: privateOriginal ? 'local_embedding' : 'persistence',
+            sink: { type: 'local' }
+          }).decision === 'allowed'
+      } catch {
+        /* Unproven owners cannot authorize compatibility indexing. */
+      }
+      allowed.set(key, eligible)
+    }
+    return allowed.get(key)!
+  })
 }
 
 /** 批注检索时的文字：评论 / 提问 + 原文 */
@@ -156,18 +190,23 @@ function annotationChunks(): DesiredChunk[] {
   return out
 }
 
-function deleteChunks(rowids: number[]): void {
+/** Legacy compatibility maintenance never owns an immutable v3 physical index.
+ * T035 owns its real builder/activation; these writes cannot clear it. */
+function assertLegacyIndexIsolation(sqlite: ReturnType<typeof getSqlite>): void {
+  if (sqlite.prepare("SELECT 1 FROM vector_index_catalog WHERE table_name='vec_chunks' AND state<>'dropped' LIMIT 1").get())
+    throw new Error('IMMUTABLE_INDEX_OWNED_TABLE')
+}
+function deleteChunks(rowids: number[], db: ReturnType<typeof getDb>, sqlite: ReturnType<typeof getSqlite>): void {
   if (!rowids.length) return
-  const sqlite = getSqlite()
+  assertLegacyIndexIsolation(sqlite)
   const delVec = sqlite.prepare('DELETE FROM vec_chunks WHERE rowid = ?')
   sqlite.transaction(() => {
     for (const r of rowids) delVec.run(BigInt(r))
+    for (let i = 0; i < rowids.length; i += 500)
+      db.delete(chunks)
+        .where(inArray(chunks.rowid, rowids.slice(i, i + 500)))
+        .run()
   })()
-  for (let i = 0; i < rowids.length; i += 500)
-    getDb()
-      .delete(chunks)
-      .where(inArray(chunks.rowid, rowids.slice(i, i + 500)))
-      .run()
 }
 
 const BATCH = 32
@@ -184,34 +223,60 @@ export async function syncIndex(
   canceled: () => boolean,
   yieldPoint: () => void = () => {}
 ): Promise<{ added: number; removed: number }> {
+  const db = getDb(),
+    sqlite = getSqlite()
+  const guardVault = (): void => {
+    if (!sqlite.open || getSqlite() !== sqlite || getDb() !== db) throw new Error('INDEX_VAULT_CHANGED')
+    assertLegacyIndexIsolation(sqlite)
+  }
+  guardVault()
   const model = currentModelId()
+  const configuration = (): string => {
+    const settings = getSettings().ai.embedding
+    const provider = settings.mode === 'cloud' && settings.providerId ? getProviderRow(settings.providerId, sqlite) : null
+    return JSON.stringify([
+      settings,
+      provider ? { kind: provider.kind, baseUrl: provider.baseUrl, enabled: provider.enabled, modelCaps: provider.modelCaps } : null
+    ])
+  }
+  const initialConfiguration = configuration()
   const want = desiredChunks()
   const wantMap = new Map(want.map((c) => [`${c.ownerType}:${c.ownerId}`, c]))
-  const have = getDb().select().from(chunks).all()
+  const have = db.select().from(chunks).all()
   const stale = have.filter((h) => {
     const w = wantMap.get(`${h.ownerType}:${h.ownerId}`)
     return !w || w.hash !== h.hash || h.model !== model
   })
-  deleteChunks(stale.map((s) => s.rowid))
+  deleteChunks(
+    stale.map((s) => s.rowid),
+    db,
+    sqlite
+  )
   const keep = new Set(have.filter((h) => !stale.includes(h)).map((h) => `${h.ownerType}:${h.ownerId}`))
   const todo = want.filter((c) => !keep.has(`${c.ownerType}:${c.ownerId}`))
   setStatus({ indexed: want.length - todo.length, total: want.length })
   if (!todo.length) return { added: 0, removed: stale.length }
 
-  const sqlite = getSqlite()
   const insVec = sqlite.prepare('INSERT INTO vec_chunks(rowid, embedding) VALUES (?, ?)')
   let done = 0
   const written: number[] = []
   try {
     for (let i = 0; i < todo.length; i += BATCH) {
+      guardVault()
       if (canceled()) break
       // 队列与云端向量调用之间可能发生删除/隐私切换，发送前重新核对当前派生状态。
       const current = new Map(desiredChunks().map((c) => [`${c.ownerType}:${c.ownerId}`, c.hash]))
       const batch = todo.slice(i, i + BATCH).filter((c) => current.get(`${c.ownerType}:${c.ownerId}`) === c.hash)
       if (!batch.length) continue
       const guard = (): void => {
+        guardVault()
         const live = new Map(desiredChunks().map((c) => [`${c.ownerType}:${c.ownerId}`, c.hash]))
-        if (canceled() || currentModelId() !== model || batch.some((c) => live.get(`${c.ownerType}:${c.ownerId}`) !== c.hash))
+        if (
+          canceled() ||
+          currentModelId() !== model ||
+          configuration() !== initialConfiguration ||
+          batch.some((c) => live.get(`${c.ownerType}:${c.ownerId}`) !== c.hash)
+        )
           throw new Error('Index content permission changed')
       }
       const vecs = await embed(
@@ -223,7 +288,7 @@ export async function syncIndex(
       guard()
       sqlite.transaction(() => {
         batch.forEach((c, j) => {
-          const row = getDb()
+          const row = db
             .insert(chunks)
             .values({
               ownerType: c.ownerType,
@@ -244,50 +309,54 @@ export async function syncIndex(
       })()
       done += batch.length
       progress(done / todo.length)
+      guardVault()
       setStatus({ indexed: want.length - todo.length + done, total: want.length })
       yieldPoint()
     }
   } catch (error) {
     if (error instanceof EmbeddingDimensionError) {
       // 后续批次才暴露不兼容时，也回收本轮已写入的向量，避免报告半轮成功。
-      deleteChunks(written)
+      guardVault()
+      deleteChunks(written, db, sqlite)
       setStatus({ state: 'error', message: error.message, indexed: want.length - todo.length, total: want.length }, model)
     }
     throw error
   }
+  guardVault()
   if (done > 0) setStatus({ state: 'ready', message: null })
   return { added: done, removed: stale.length }
 }
 
-/** 请求同步索引（合并重复请求；向量模型就绪后才执行） */
-export function requestIndex(): void {
-  void isReady().then((ready) => {
-    if (ready) enqueue('index.sync', {}, { dedupeKey: 'index.sync' })
-  })
+/** Schedule the guarded serving index, with or without an installed model. */
+export async function requestIndex(affected?: IngestRoot): Promise<void> {
+  try {
+    enqueueIngestBuilds(affected ? [affected] : undefined)
+  } catch {
+    log.warn('[index] ingest request unavailable')
+  }
 }
 
 export function registerIndexJob(): void {
+  registerIngestJob()
+  // Jobs persisted before the transition still have a valid resume path.
   registerJobKind('index.sync', {
     title: () => '更新知识库索引',
-    async run(_p, ctx) {
-      const r = await syncIndex(ctx.progress, ctx.isCanceled, ctx.yieldPoint)
-      log.info('[index] sync', r)
-      return r
+    async run() {
+      enqueueIngestBuilds()
+      return { delegatedTo: 'ingest.project' }
     }
   })
 }
 
-/** 索引统计（用于设置页显示） */
-export function indexStats(): { indexed: number; total: number } {
-  const total = desiredChunks().length
-  const indexed = (getSqlite().prepare('SELECT COUNT(*) AS n FROM chunks WHERE model = ?').get(currentModelId()) as { n: number }).n
-  return { indexed: Math.min(indexed, total), total }
-}
-
 export function clearIndex(): void {
-  getSqlite().exec('DELETE FROM vec_chunks')
-  getDb().delete(chunks).run()
+  const sqlite = getSqlite(),
+    db = getDb()
+  assertLegacyIndexIsolation(sqlite)
+  sqlite.transaction(() => {
+    sqlite.exec('DELETE FROM vec_chunks')
+    db.delete(chunks).run()
+  })()
 }
 
 /** 一份资料的检索准备情况（v0.7.6）：文字分段立即可按关键词检索；语义索引由本地向量模型在后台建立 */
-export { sourceIndexStatus } from './sourceIndexStatus'
+export { indexStats, sourceIndexStatus } from './sourceIndexStatus'

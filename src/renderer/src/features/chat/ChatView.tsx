@@ -80,7 +80,11 @@ function ChatPanel() {
     useApp.setState({ chatMessageId: null })
   }, [chatMessageId, msgs])
 
-  const send = async (text: string, page?: { title: string; text: string }, uiEvent?: UiEvent): Promise<boolean> => {
+  const send = async (
+    text: string,
+    page?: NonNullable<import('@shared/context').ContextPacket['page']>,
+    uiEvent?: UiEvent
+  ): Promise<boolean> => {
     if (!choice.providerId || !choice.model) {
       toast.error(t('chat.needModel'))
       return false
@@ -165,7 +169,7 @@ function ChatPanel() {
     const d = useApp.getState().takeAssistantDraft()
     if (!d) return
     draftSent.current = true
-    void send(d.text, d.context ? { title: t('today.briefing'), text: d.context } : undefined)
+    void send(d.text, d.context)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [choice.providerId, choice.model])
 

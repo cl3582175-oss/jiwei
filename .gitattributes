@@ -1,0 +1,4 @@
+# The application verifies these shipped parser resources by their byte hashes.
+resources/parsers/docling/worker.py text eol=lf
+resources/parsers/docling/controlled-worker.sb text eol=lf
+resources/parsers/asr/controlled-decoder.sb text eol=lf

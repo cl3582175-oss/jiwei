@@ -14,8 +14,11 @@ import { nextTriggerAt } from './triggers'
 import { structured, quickModel } from '../ai/structured'
 import { withRun } from '../agent/context'
 import { checkBudget, perRunLimit } from '../agent/usage'
-import { clearTriggerState, initializeTrigger } from './scheduler'
+import { clearTriggerState, prepareTrigger, writeTriggerState } from './scheduler'
 import { accountRow } from '../mail/accounts'
+import type { EvidenceDependencyGraph } from '@shared/ragCore'
+import { sealTaskConfigurationEvidence } from './evidence'
+import { captureTaskTriggerInput, sealTaskTriggerEvidence, pruneTaskTriggerEvidence, type TaskTriggerObservation } from './triggerEvidence'
 
 export const changed = (): void => emit('tasks:changed', {})
 const spendKey = (id: string, at: number): string => {
@@ -73,7 +76,8 @@ export function listTasks(): AiTask[] {
 export function getTask(id: string): AiTask | undefined {
   return listTasks().find((t) => t.id === id)
 }
-export async function saveTask(input: TaskInput): Promise<AiTask> {
+export async function saveTask(input: TaskInput, evidenceDependencies?: EvidenceDependencyGraph): Promise<AiTask> {
+  const identity = getDb()
   const v = TaskSave.parse(input),
     old = v.id ? getTask(v.id) : undefined
   if (v.id && !old) throw new Error('Task not found')
@@ -105,7 +109,8 @@ export async function saveTask(input: TaskInput): Promise<AiTask> {
   const id = v.id ?? newId(),
     now = Date.now(),
     triggerChanged = !old || JSON.stringify(old.trigger) !== JSON.stringify(v.trigger)
-  if (v.enabled && (triggerChanged || !old?.enabled)) await initializeTrigger(id, v.trigger)
+  const trigger = v.enabled && (triggerChanged || !old?.enabled) ? await prepareTrigger(v.trigger) : null
+  if (getDb() !== identity) throw new Error('TASK_CONFIGURATION_OWNER_CHANGED')
   // 工具/触发器验证会 await；期间插件可能被卸载，不能把旧来源写回用户任务。
   const currentOld = old ? getTask(old.id) : undefined
   if (old && !currentOld) throw new Error('Task not found')
@@ -128,12 +133,17 @@ export async function saveTask(input: TaskInput): Promise<AiTask> {
     updatedAt: now,
     updatedBy: deviceId()
   }
-  if (old) getDb().update(aiTasks).set(row).where(eq(aiTasks.id, id)).run()
-  else
-    getDb()
-      .insert(aiTasks)
-      .values({ ...row, id, createdAt: now })
-      .run()
+  getDb().transaction(() => {
+    if (trigger) writeTriggerState(id, trigger)
+    const previous = old ? getDb().select().from(aiTasks).where(eq(aiTasks.id, id)).get() : undefined
+    if (old) getDb().update(aiTasks).set(row).where(eq(aiTasks.id, id)).run()
+    else
+      getDb()
+        .insert(aiTasks)
+        .values({ ...row, id, createdAt: now })
+        .run()
+    sealTaskConfigurationEvidence(id, previous, evidenceDependencies)
+  })
   if (!v.enabled) cancelTaskJobs(id)
   changed()
   return getTask(id)!
@@ -145,6 +155,7 @@ function cancelTaskJobs(id: string, afterCommit?: (effect: () => void) => void):
     .where(and(eq(jobs.kind, 'ai.task'), sql`${jobs.status} IN ('running','queued')`))
     .all())
     if (JSON.parse(j.payload).taskId === id) cancelJob(j.id, afterCommit)
+  pruneTaskTriggerEvidence(id)
 }
 export function removeTask(id: string, afterCommit?: (effect: () => void) => void): void {
   cancelTaskJobs(id, afterCommit)
@@ -165,11 +176,36 @@ export function taskBusy(id: string): boolean {
     .get()
 }
 /** null 表示新负载没有入队；调度器只能在真正接收后推进来源游标。 */
-export function queueTriggeredTask(id: string, triggerInfo: Record<string, unknown>, delayed = false): string | null {
+export function queueTriggeredTask(
+  id: string,
+  triggerInfo: Record<string, unknown>,
+  delayed = false,
+  observation?: TaskTriggerObservation,
+  afterCommit?: (effect: () => void) => void
+): string | null {
   const task = getTask(id)
   if (!task || !task.enabled || getSettings().tasks.paused) throw new Error('Task is paused or unavailable')
   if (taskBusy(id)) return null
-  return enqueue('ai.task', { taskId: id, triggerInfo, delayed }, { dedupeKey: `task:${id}` })
+  const db = getDb(),
+    input = captureTaskTriggerInput(id, triggerInfo, observation),
+    effects: (() => void)[] = []
+  const jobId = db.transaction(() => {
+    input.assertCurrent()
+    const queued = enqueue(
+      'ai.task',
+      { taskId: id, triggerInfo, delayed },
+      { dedupeKey: `task:${id}`, afterCommit: (effect) => effects.push(effect) }
+    )
+    sealTaskTriggerEvidence(queued, id, input)
+    input.assertCurrent()
+    pruneTaskTriggerEvidence(id)
+    return queued
+  })
+  for (const effect of effects) {
+    if (afterCommit) afterCommit(effect)
+    else effect()
+  }
+  return jobId
 }
 export function queueTask(id: string, triggerInfo: Record<string, unknown> = { type: 'manual' }, delayed = false): string {
   const queued = queueTriggeredTask(id, triggerInfo, delayed)

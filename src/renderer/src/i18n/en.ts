@@ -1,5 +1,7 @@
+import { knowledgeHealthEn } from '../features/knowledgeHealth/messages'
 import { notePrivacyEn } from '../features/notes/notePrivacyMessages'
 import { localComputeEn } from '../features/ai/localComputeMessages'
+import { documentComponentEn } from '../features/ai/documentComponentMessages'
 import { readyEn } from '../features/library/readinessMessages'
 import { attachEn } from '../features/attachments/messages'
 import { uiEn } from '../features/ui/messages'
@@ -139,8 +141,10 @@ const en: Messages = {
   },
   ...readyEn,
   ...attachEn,
+  knowledgeHealth: knowledgeHealthEn,
   ui: uiEn,
   localCompute: localComputeEn,
+  documentComponents: documentComponentEn,
   updates: updatesEn,
   importer: importerEn,
   discover: discoverEn,
@@ -358,6 +362,7 @@ const en: Messages = {
     noSuggestion: 'No suggestion; choose a filing destination',
     invalidNote: 'Choose an active Cornell note that permits proposals',
     sourceFailed: 'Source import failed. Try again.',
+    sourceInputChanged: 'The capture or current vault changed. Reopen the item and try again.',
     unknownProposal: 'Unknown inbox proposal. Reopen the item.',
     proposalMissing: 'Proposal missing. Reopen the item.',
     proposalUnapplied: 'Proposal content has not been applied. Continue filing.',
@@ -861,11 +866,13 @@ const en: Messages = {
     },
     index: {
       ready: 'In knowledge base',
-      building: 'Semantic index {{pct}}%',
+      building: 'Preparing search',
+      unavailable: 'Search not ready',
       off: 'Keyword search only',
-      hint: 'Text is keyword-searchable as soon as it is extracted; the local embedding model builds a semantic index in the background ({{done}}/{{total}} segments) so differently worded content is found too.',
+      hint: 'Search uses the currently active content. Updates that are not active do not replace the existing version.',
       hintOff:
-        'Text is keyword-searchable. The local embedding model is not ready, so semantic search is unavailable (Settings → AI models → Knowledge search).'
+        'The currently active content is keyword-searchable. Semantic search is unavailable (Settings → AI models → Knowledge search).',
+      notReadyHint: 'You can still open and read this source. This status updates when its search index becomes active.'
     },
     recog: {
       pending: '{{count}} pages need recognition ({{detail}})',
@@ -895,6 +902,7 @@ const en: Messages = {
     webHint: 'Built-in reading and text extraction for web pages arrives in v0.2. Open it in your browser for now.'
   },
   jobs: {
+    paused: 'Paused',
     title: 'Background tasks',
     running: '{{count}} task(s) running',
     failed: '{{count}} task(s) failed',
@@ -1164,10 +1172,16 @@ const en: Messages = {
       max: 'Deepest thinking for hard problems (slower, costs more)',
       'openai-max': 'Use the highest thinking effort supported by this model (slowest, highest cost)'
     },
-    kbTitle: 'Knowledge base embeddings',
-    kbDesc:
-      'Semantic search uses an embedding model. The built-in model runs on your computer so your notes never leave it; you can also use a cloud service.',
+    kbTitle: 'Knowledge base search',
+    kbDesc: 'Use keyword search on its own, or add an embedding model for semantic search.',
+    modelQueryRewrite: 'Suggest search terms with the chat model',
+    modelQueryRewriteHelp:
+      'Send the current question and any related previous question to the selected chat model for more search terms. The extra call may incur charges.',
+    modelAnswerSupport: 'Check answer support with the chat model',
+    modelAnswerSupportHelp:
+      'Ask the selected chat model to review each sentence against the excerpts already sent for the answer. The extra call may incur charges.',
     emb: {
+      off: 'Keyword only',
       local: 'Built-in (local)',
       cloud: 'Cloud service',
       localDesc:
@@ -1177,13 +1191,18 @@ const en: Messages = {
       starting: 'Starting…',
       ready: 'Ready · {{indexed}} / {{total}} passages indexed',
       reindex: 'Rebuild index',
-      cloudDesc:
-        "Use a provider's embedding API (e.g. OpenAI, Qwen, Zhipu). Your note text is sent to that provider; items hidden from AI are never sent.",
+      cloudDesc: 'Jiwei verifies the embedding API and its token counts before sending authorized text to the selected provider.',
+      cloudWaiting: 'Waiting for the cloud vector index. Keyword search is available.',
+      cloudVerificationFailed: 'Cloud embedding verification failed. Check the endpoint, model, and API key before retrying.',
+      cloudVerify: 'Verify service again',
       provider: 'Choose a provider',
       model: 'Embedding model name'
     }
   },
   chat: {
+    citedOriginal: 'Cited original',
+    returnToAnswer: 'Return to answer',
+    checkAnswer: 'Check this answer',
     history: 'Conversations',
     title: 'Jiwei Assistant',
     new: 'New chat',
@@ -1210,7 +1229,9 @@ const en: Messages = {
     basisHint:
       'Keyword: literal matches; semantic: similar meaning found by the local embedding model; open in workspace: the source you have open',
     via: { keyword: 'keyword', semantic: 'semantic', both: 'keyword + semantic', context: 'open in workspace', web: 'Web' },
-    generalOnly: "This answer doesn't cite your knowledge base; it comes from the model's general knowledge.",
+    generalOnly: 'This answer has no knowledge-base citations.',
+    historyOmitted:
+      'Some earlier messages were omitted from this answer because their sources or source records were unavailable. The original conversation is kept locally. To add that context, provide available original material again.',
     copy: 'Copy',
     effortLabel: 'Thinking: {{level}}',
     reasoningTokens: '{{n}} reasoning',
@@ -1220,7 +1241,8 @@ const en: Messages = {
     s2: 'Which of my notes contradict each other?',
     s3: 'Quiz me with the Feynman technique',
     incognito: 'Incognito',
-    incognitoHint: "Incognito chat: doesn't use or create memories about you",
+    incognitoHint:
+      'Incognito chat: new messages last only for this session and cannot be restored after closing or switching vaults. No memories used or created',
     steps: '{{count}} steps',
     reviewProposal: 'Review',
     scope: {
@@ -1663,6 +1685,25 @@ const en: Messages = {
   },
   graph: {
     title: 'Knowledge graph',
+    qualityLayers: 'Quality layers',
+    defaultQualityCenter: 'Choose default center',
+    qualityEmpty: 'No local nodes collected in the currently authorized scope; other coverage is unknown.',
+    qualityCategoryNotRead: 'Category not read',
+    quality: {
+      openIndexVersion: 'View index version',
+      errors: {
+        RESTRICTED: 'Your current access does not allow you to view this part of the graph.',
+        PERMISSION_CHANGED: 'Access changed. Refresh the graph.',
+        WRONG_VAULT: 'Switch to the library that owns this record.',
+        VAULT_UNAVAILABLE: 'The current library could not be opened.',
+        STALE_INPUT: 'The graph data changed. Refresh to see the latest view.',
+        RESOURCE_LIMIT: 'Choose a smaller graph scope and try again.',
+        INVALID_INPUT: 'Choose a valid graph scope and try again.',
+        UNSUPPORTED: 'This type of record cannot be opened from the graph.',
+        INTERNAL: 'The graph could not be read. Try again.'
+      },
+      verdict: { supported: 'Supported', contradicted: 'Contradicted', not_found: 'Evidence not found', pending: 'Pending review' }
+    },
     count: '{{notes}} notes · {{sources}} sources · {{edges}} links',
     colorBy: { category: 'By category', mastery: 'By mastery' },
     search: 'Find a note',
@@ -1777,6 +1818,9 @@ const en: Messages = {
     createNote: 'Create note “{{title}}” and link'
   },
   review: {
+    inputUnavailable:
+      'This card has unavailable provenance or access and cannot be sent to AI. You can still read the local answer and rate it yourself.',
+    inputChanged: 'The card or its sources changed, so this check was discarded. Reopen the card before checking again.',
     title: 'Review',
     statDue: 'Due',
     statToday: 'Reviewed today',
@@ -2087,6 +2131,7 @@ const en: Messages = {
       reviewInSource: 'Confirm or undo this landing in the recording review panel.',
       modified: 'An object was edited and cannot be overwritten.',
       personNote: 'Person notes exceed 2000 characters. Select fewer items.',
+      learningPending: 'The reviewed results were saved. Learning records are pending and will retry automatically.',
       undo: 'The undo period expired or an object was edited.',
       undoTitle: 'Undo lens save'
     }
@@ -2128,7 +2173,15 @@ const en: Messages = {
     footer: 'Custom skills live in the skills folder; a custom skill with the same name as a built-in one takes precedence.'
   },
   palette: {
-    placeholder: 'Search notes or type a command…',
+    placeholder: 'Search notes and sources, or type a command…',
+    knowledge: 'Knowledge library',
+    searchKnowledge: 'Search knowledge for “{{query}}”',
+    searching: 'Searching sources…',
+    noKnowledge: 'No matching sources.',
+    notReady: 'These sources are still being prepared. Check their progress in Knowledge Health.',
+    searchFailed: 'Search could not finish. Please try again.',
+    reviewSources: 'Review sources',
+    retrySearch: 'Retry search',
     notes: 'Notes',
     actions: 'Actions',
     empty: 'No results'

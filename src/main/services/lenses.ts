@@ -3,8 +3,9 @@ import { and, desc, eq, inArray, isNull } from 'drizzle-orm'
 import { costOf, hasOffPeak } from './agent/pricing'
 import { createHash } from 'crypto'
 import { z } from 'zod'
-import { getDb } from '../db'
-import { derivations, recordings, sources, notes, actions } from '../db/schema'
+import { getDb, getSqlite } from '../db'
+import { payloadHash } from '../db/derivedPayloads'
+import { derivations, recordings, sources, notes } from '../db/schema'
 import { newId } from '../lib/ids'
 import { deviceId } from './device'
 import { getSettings } from './settings'
@@ -12,7 +13,8 @@ import { emit, onMainEvent } from '../events'
 import { enqueue, registerJobKind, type JobContext } from './jobs'
 import { listLenses } from './ai/skills'
 import { quickModel, structured } from './ai/structured'
-import { similarTo } from './ai/retrieve'
+import { similarTo, type SimilarityResult } from './ai/retrieve'
+import { captureLensSimilarity, type SimilarityInput } from './ai/similarityInput'
 import { getStatus as embeddingStatus } from './ai/embedding'
 import { embedRaw, isInstalled } from './ai/localEmbedding'
 import { listPeople } from './people'
@@ -40,6 +42,13 @@ import {
   type SceneGuess
 } from '@shared/lens'
 import type { Scene } from '@shared/recording'
+import type { ActionEvidenceInput } from './actionEvidence'
+import { createReflectionEvidenceScope } from './reflectionEvidence'
+import { capturePersonNoteEvidence } from './personNoteEvidence'
+import { sealLensDerivationEvidence, type LensEvidenceStep } from './lensEvidence'
+import { readOpenedNoteState } from './noteStoredState'
+import { noteEvidenceDependencyGraphs } from './ai/evidenceDependencies'
+import { registerLensPersonalJob } from './lensPersonal'
 
 type Row = typeof derivations.$inferSelect
 interface FrozenInput {
@@ -54,7 +63,7 @@ const asDerivation = (r: Row): Derivation => ({
   result: r.result ? JSON.parse(r.result) : null,
   stats: r.stats ? JSON.parse(r.stats) : null
 })
-const patch = (id: string, update: Partial<Row>): void => {
+const patch = (id: string, update: Partial<Row>, afterCommit?: (effect: () => void) => void): void => {
   const d = getDb().select().from(derivations).where(eq(derivations.id, id)).get()
   if (!d) return
   getDb()
@@ -62,7 +71,9 @@ const patch = (id: string, update: Partial<Row>): void => {
     .set({ ...update, updatedAt: Date.now(), updatedBy: deviceId() })
     .where(eq(derivations.id, id))
     .run()
-  emit('lenses:changed', { sourceId: d.sourceId })
+  const notify = () => emit('lenses:changed', { sourceId: d.sourceId })
+  if (afterCommit) afterCommit(notify)
+  else notify()
 }
 export function getDerivation(id: string): Derivation {
   const r = getDb()
@@ -242,12 +253,19 @@ async function derive(id: string, ctx: JobContext): Promise<void> {
     row = identity.select().from(derivations).where(eq(derivations.id, id)).get()!,
     d = getDerivation(id),
     input = JSON.parse(row.input) as FrozenInput
+  let similarityInput: SimilarityInput | undefined
   const suppliedSources = new Set<string>(),
-    suppliedNotes = new Set<string>()
+    suppliedNotes = new Set<string>(),
+    suppliedActions = new Map<string, ActionEvidenceInput>(),
+    evidence = createReflectionEvidenceScope(false),
+    steps: LensEvidenceStep[] = []
   const abort = new AbortController(),
     guard = (): void => {
       requireLensCloud(d.sourceId, identity)
+      evidence.assertCurrent()
+      similarityInput?.reader.assertCurrent()
       for (const sourceId of suppliedSources) requireLensCloud(sourceId, identity)
+      for (const input of suppliedActions.values()) input.assertCurrent()
       for (const noteId of suppliedNotes) {
         const n = identity.select().from(notes).where(eq(notes.id, noteId)).get()
         if (!n || n.deletedAt || n.aiExcluded) throw new Error(lensMessage('local'))
@@ -271,15 +289,54 @@ async function derive(id: string, ctx: JobContext): Promise<void> {
       parts = splitLensTranscript(sentences),
       people = listPeople(),
       participants = JSON.parse(record.participants) as string[]
+    if (
+      !evidence.root('source', d.sourceId, {
+        view: 'lens_transcript',
+        revision: d.transcriptRevision,
+        sentencesHash: payloadHash(JSON.stringify(sentences))
+      })
+    )
+      throw new Error('LENS_INPUT_UNAVAILABLE')
+    evidence.watch('lens-recording', () => identity.select().from(recordings).where(eq(recordings.id, record.id)).get())
+    evidence.watch('lens-input', () => {
+      const current = identity.select().from(derivations).where(eq(derivations.id, id)).get()
+      return (
+        current && [
+          current.id,
+          current.sourceId,
+          current.lens,
+          current.lensHash,
+          current.params,
+          current.model,
+          current.input,
+          current.transcriptRevision,
+          current.deletedAt
+        ]
+      )
+    })
+    evidence.watch('lens-speakers', () => lensSentences(d.sourceId))
+    evidence.watch('lens-people', () =>
+      listPeople()
+        .map(({ id, name }) => ({ id, name }))
+        .sort((a, b) => a.id.localeCompare(b.id))
+    )
     let items: LensItem[] = [],
       course: string | undefined,
       lecture: string | undefined
     stats.segments = parts.length
     const actionCandidates = new Map<string, LensResult['actionCandidates'][number]>()
     let noteCandidates: LensResult['noteCandidates'] = []
+    let noteCandidateRetrieval: Pick<SimilarityResult, 'availability' | 'inputBasis' | 'inputProjections'> | undefined
     if (input.output === 'lecture' || input.output === 'thought') {
       guard()
-      const hits = await similarTo(sentences.map((s) => s.text).join('\n'), { type: 'all' }, 3, 0.2, { distinctCornellNotes: true, guard })
+      similarityInput = captureLensSimilarity(id, { guard, signal: abort.signal })
+      const result = await similarTo(similarityInput, 3, 0.2, { distinctCornellNotes: true })
+      const hits = result.hits
+      noteCandidateRetrieval = {
+        availability: result.availability,
+        inputBasis: result.inputBasis,
+        inputProjections: result.inputProjections
+      }
       guard()
       noteCandidates = hits
         .filter((h) => h.parentType === 'note')
@@ -287,21 +344,56 @@ async function derive(id: string, ctx: JobContext): Promise<void> {
     }
     const context = () => {
       guard()
+      let omittedPersonNotes = false
+      const contextPeople = people
+        .filter((p) => participants.includes(p.id) || sentences.some((s) => s.personId === p.id))
+        .map(({ id, name, note }) => {
+          if (!note) return { id, name, note: '' }
+          const captured = capturePersonNoteEvidence(id)
+          if (!captured) {
+            omittedPersonNotes = true
+            return { id, name, note: '' }
+          }
+          if (captured.note !== note) throw new Error('LENS_PERSON_INPUT_CHANGED')
+          evidence.include('lens-person-note:' + id, captured)
+          return { id, name, note: captured.note }
+        })
       return {
         scene: record.scene,
         date: lensDate(record.startedAt),
         weekday: new Date(record.startedAt).getDay(),
-        participants: people
-          .filter((p) => participants.includes(p.id) || sentences.some((s) => s.personId === p.id))
-          .map(({ id, name, note }) => ({ id, name, note })),
+        participants: contextPeople,
+        ...(omittedPersonNotes ? { omittedPersonNotes: true } : {}),
         speakers: sentences
           .filter((s, i, a) => a.findIndex((x) => x.speaker === s.speaker) === i)
           .map(({ speaker, name, personId }) => ({ speaker, name, personId })),
         markers: JSON.parse(record.markers),
-        series: seriesContext(record.seriesId, d.sourceId),
+        series: seriesContext(record.seriesId, d.sourceId, {
+          onSummary(input) {
+            evidence.include('lens-summary:' + input.value.id, input)
+          },
+          onEvidence(input) {
+            // Retain the first captured row: a later segment cannot silently
+            // replace input that already influenced this generation.
+            if (!suppliedActions.has(input.value.id)) suppliedActions.set(input.value.id, input)
+            evidence.include('lens-action:' + input.value.id, input)
+          }
+        }),
+        noteCandidateRetrieval,
         relatedNotes: noteCandidates.filter((n) => {
           const row = identity.select().from(notes).where(eq(notes.id, n.id)).get()
-          return row && !row.aiExcluded && !row.deletedAt
+          if (
+            !row ||
+            row.aiExcluded ||
+            row.deletedAt ||
+            !evidence.root('note', n.id, { view: 'lens_related_note', title: n.title, excerpt: n.excerpt })
+          )
+            return false
+          evidence.watch('lens-note:' + n.id, () => [
+            payloadHash(readOpenedNoteState(getSqlite(), n.id)),
+            noteEvidenceDependencyGraphs(getSqlite(), n.id)
+          ])
+          return true
         }),
         params: d.params
       }
@@ -319,24 +411,29 @@ async function derive(id: string, ctx: JobContext): Promise<void> {
         snapshot = context()
       snapshot.relatedNotes.forEach((n) => suppliedNotes.add(n.id))
       snapshot.series.summaries.forEach((s) => suppliedSources.add(s.sourceId))
-      for (const candidate of snapshot.series.actions) {
-        const a = identity.select().from(actions).where(eq(actions.id, candidate.id)).get()
-        if (a?.origin) {
-          const origin = JSON.parse(a.origin) as { sourceId: string }
-          suppliedSources.add(origin.sourceId)
-        }
-      }
       snapshot.series.actions.forEach((a) => actionCandidates.set(a.id, a))
-      const raw = await structured({ purpose: 'lens',
+      const modelInput = {
+        system: SYSTEM + input.instruction,
+        prompt: `<context_data>\n${dataJSON(snapshot)}\n</context_data>\n<transcript_data>\n${dataJSON(formatted(part))}\n</transcript_data>`
+      }
+      const raw = await structured({
+        purpose: 'lens',
         providerId: input.providerId,
         model: d.model,
-        system: SYSTEM + input.instruction,
-        prompt: `<context_data>\n${dataJSON(snapshot)}\n</context_data>\n<transcript_data>\n${dataJSON(formatted(part))}\n</transcript_data>`,
+        ...modelInput,
         schema: LENS_SCHEMAS[input.output] as z.ZodType<unknown>,
         signal: abort.signal,
         guard
       })
       guard()
+      steps.push({
+        id: newId(),
+        kind: 'map',
+        parents: [],
+        systemHash: payloadHash(modelInput.system),
+        promptHash: payloadHash(modelInput.prompt),
+        resultHash: payloadHash(JSON.stringify(raw))
+      })
       const normalized = normalizeLensOutput(input.output, raw),
         validated = await validateEvidence(normalized.items, part, localSimilarity)
       guard()
@@ -403,18 +500,30 @@ async function derive(id: string, ctx: JobContext): Promise<void> {
         .join(' ')
         .slice(0, 1200)
     if (parts.length > 1 && items.length) {
-      const final = await structured({ purpose: 'lens',
-        providerId: input.providerId,
-        model: d.model,
+      const modelInput = {
         system:
           SYSTEM +
           'Organize only the accepted items. Return an ordered list of existing item IDs and one short overall summary with evidence. Do not introduce new items. For a three sentence brief, choose exactly three existing IDs.',
-        prompt: dataJSON({ items }),
+        prompt: dataJSON({ items })
+      }
+      const final = await structured({
+        purpose: 'lens',
+        providerId: input.providerId,
+        model: d.model,
+        ...modelInput,
         schema: z.object({ order: z.array(z.string()).max(500), summary: LensEntrySchema }),
         signal: abort.signal,
         guard
       })
       guard()
+      steps.push({
+        id: newId(),
+        kind: 'reduce',
+        parents: steps.filter((step) => step.kind === 'map').map((step) => step.id),
+        systemHash: payloadHash(modelInput.system),
+        promptHash: payloadHash(modelInput.prompt),
+        resultHash: payloadHash(JSON.stringify(final))
+      })
       const known = new Map(items.map((i) => [i.id, i])),
         order = [...new Set(final.order)].filter((key) => known.has(key))
       const ordered = order.map((key) => known.get(key)!)
@@ -427,19 +536,30 @@ async function derive(id: string, ctx: JobContext): Promise<void> {
     guard()
     if (input.output === 'brief' && items.length !== 3) throw new Error(lensMessage('brief'))
     stats.count = items.length
-    patch(id, {
-      status: 'ready',
-      result: JSON.stringify({
-        items,
-        sentences,
-        noteCandidates: context().relatedNotes,
-        actionCandidates: [...actionCandidates.values()],
-        ...(course ? { course } : {}),
-        ...(lecture ? { lecture } : {})
-      }),
-      stats: JSON.stringify(stats),
-      summary
+    const effects: (() => void)[] = []
+    getDb().transaction(() => {
+      guard()
+      const graph = evidence.dependencies()
+      patch(
+        id,
+        {
+          status: 'ready',
+          result: JSON.stringify({
+            items,
+            sentences,
+            noteCandidates: noteCandidates.filter((candidate) => suppliedNotes.has(candidate.id)),
+            actionCandidates: [...actionCandidates.values()],
+            ...(course ? { course } : {}),
+            ...(lecture ? { lecture } : {})
+          }),
+          stats: JSON.stringify(stats),
+          summary
+        },
+        (effect) => effects.push(effect)
+      )
+      sealLensDerivationEvidence(id, graph, steps)
     })
+    effects.forEach((effect) => effect())
     ctx.progress(1)
   } catch (e) {
     if (getDb() === identity && !ctx.isCanceled())
@@ -449,10 +569,12 @@ async function derive(id: string, ctx: JobContext): Promise<void> {
       })
     throw e
   } finally {
+    similarityInput?.release()
     clearInterval(timer)
   }
 }
 export function registerLensJobs(): void {
+  registerLensPersonalJob()
   registerJobKind<{ id: string }>('lens.derive', {
     lane: 'user',
     title: ({ id }) => getDerivation(id).lensTitle,

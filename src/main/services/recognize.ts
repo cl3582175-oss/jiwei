@@ -5,7 +5,7 @@ import { nativeImage, net } from 'electron'
 import { and, eq, gte, inArray, lte } from 'drizzle-orm'
 import { generateText } from 'ai'
 import log from 'electron-log/main'
-import { getDb } from '../db'
+import { getDb, getSqlite } from '../db'
 import { assets, jobs, jobSteps, sourcePages, sources } from '../db/schema'
 import { FORMATS } from '@shared/formats'
 import { download } from './download'
@@ -35,6 +35,35 @@ import { queueNoteImages, registerNoteImageJob } from './noteImages'
 import { guardRecognition, recognitionScope } from './recognitionAccess'
 import { z } from 'zod'
 import type { JobWaiting, RegionRecognition, ScanPageText, RecognizerStatus, SourceRecognition } from '@shared/types'
+import type { OpenedRepresentationVault } from './ai/representationStore'
+import type { NativeIRContext } from './parsers/nativeDocument'
+import { readNativeParserInput } from './knowledgeHealth/jobInput'
+import { captureOriginal } from './knowledgeHealth/sourceInput'
+import { registeredVaultId } from './vaultIdentity'
+import { RecognitionInputFrameSchema } from '@shared/recognitionFrame'
+
+/** Existing OCR owner exposes its actual captured cache rows before any legacy
+ * merge. A content context alone cannot read bodies or schedule this worker. */
+export async function parseRecognitionStructure(
+  opened: OpenedRepresentationVault,
+  ctx: JobContext,
+  context: NativeIRContext,
+  workerBuildHash: string
+) {
+  if (!ctx.inputGuard || !ctx.executionLease) throw new Error('NATIVE_JOB_AUTHORITY_REQUIRED')
+  const snapshot = readNativeParserInput(ctx.inputGuard, opened.connection, opened.vaultId, ctx.executionLease)
+  if (
+    snapshot.kind !== 'recognition' ||
+    context.rootRef.entityType !== 'source' ||
+    context.rootRef.entityId !== snapshot.sourceId ||
+    context.snapshotHash !== ctx.inputGuard.proof.original.snapshotHash ||
+    context.rootRef.vaultId !== opened.vaultId
+  )
+    throw new Error('NATIVE_INPUT_FAMILY_MISMATCH')
+  const result = await ctx.worker('nativeUnits', { snapshot, sourceIRContext: context }, ctx.signal, workerBuildHash)
+  ctx.inputGuard.assertCurrent()
+  return result
+}
 
 // 文档识别（v0.5.2 起，设计见 docs/design/v0.5.2-document-recognition.md）：
 //   - 解析时按页分流（扫描页 / 表格页 / 图页），只识别文字层不够用的页
@@ -250,31 +279,36 @@ export function stopRecognizer(): void {
   setStatus({ running: false })
 }
 
-async function recognizeLocal(jpeg: Uint8Array, signal: AbortSignal, grounding = true): Promise<string> {
+async function recognizeLocal(jpeg: Uint8Array, signal: AbortSignal, grounding = true, guard?: () => void): Promise<string> {
+  guard?.()
   if (['win32', 'linux'].includes(process.platform)) await (await import('./ai/localEmbedding')).prepareLocalCompute()
-  return localServer.run((url) => requestLocal(url, jpeg, signal, grounding), signal)
+  return localServer.run((url) => {
+    guard?.()
+    return requestLocal(url, jpeg, signal, grounding, guard)
+  }, signal)
 }
 
 /**
  * 采样（温度 0.2）偶尔陷入重复输出：重新识别，最多 3 次；仍然重复时改用普通转写模式（不带版面块）。
  * PMBOK 实测：143 页中有 1 页在 grounding 模式下偶发重复，单独重试即正常。
  */
-async function recognizeLocalRobust(jpeg: Uint8Array, signal: AbortSignal): Promise<string> {
+async function recognizeLocalRobust(jpeg: Uint8Array, signal: AbortSignal, guard?: () => void): Promise<string> {
   for (let i = 0; i < 3; i++) {
-    const raw = await recognizeLocal(jpeg, signal)
+    const raw = await recognizeLocal(jpeg, signal, true, guard)
     if (!isDegenerate(raw)) return raw
     log.warn('[ocr] degenerate output, retrying', i + 1)
   }
-  const plain = await recognizeLocal(jpeg, signal, false)
+  const plain = await recognizeLocal(jpeg, signal, false, guard)
   if (isDegenerate(plain)) throw new Error('识别结果异常（大量重复字符）')
   return plain
 }
 
-async function requestLocal(baseUrl: string, jpeg: Uint8Array, signal: AbortSignal, grounding = true): Promise<string> {
+async function requestLocal(baseUrl: string, jpeg: Uint8Array, signal: AbortSignal, grounding = true, guard?: () => void): Promise<string> {
   // 服务刚启动时 /health 已就绪但视觉模块可能仍在加载（HTTP 503 Loading model）：稍等重试
   for (let i = 0; ; i++) {
     try {
-      return await requestLocalOnce(baseUrl, jpeg, signal, grounding)
+      guard?.()
+      return await requestLocalOnce(baseUrl, jpeg, signal, grounding, guard)
     } catch (e) {
       if (!(e instanceof LoadingError) || i >= 60 || signal.aborted) throw e
       await new Promise((r) => setTimeout(r, 1000))
@@ -284,9 +318,16 @@ async function requestLocal(baseUrl: string, jpeg: Uint8Array, signal: AbortSign
 
 class LoadingError extends Error {}
 
-async function requestLocalOnce(baseUrl: string, jpeg: Uint8Array, signal: AbortSignal, grounding: boolean): Promise<string> {
+async function requestLocalOnce(
+  baseUrl: string,
+  jpeg: Uint8Array,
+  signal: AbortSignal,
+  grounding: boolean,
+  guard?: () => void
+): Promise<string> {
   // grounding 模式（官方的两种用法之一）：每块带类型与坐标；参数按官方建议
   // 单页最长 5 分钟（慢机器 CPU 推理）；服务进程意外退出时请求会立即失败
+  guard?.()
   const res = await fetch(`${baseUrl}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -306,12 +347,14 @@ async function requestLocalOnce(baseUrl: string, jpeg: Uint8Array, signal: Abort
       max_tokens: 4096
     })
   })
+  guard?.()
   if (!res.ok) {
     const text = (await res.text()).slice(0, 200)
     if (res.status === 503 && /loading/i.test(text)) throw new LoadingError(text)
     throw new Error(`识别模型出错：HTTP ${res.status} ${text}`)
   }
   const body = (await res.json()) as { choices: { message: { content: string } }[] }
+  guard?.()
   return body.choices[0]?.message.content ?? ''
 }
 
@@ -319,21 +362,31 @@ async function requestLocalOnce(baseUrl: string, jpeg: Uint8Array, signal: Abort
  * 框选提问：当前模型不能看图时，先用本地模型识别框选区域（文字、表格、插图描述）。
  * 本地模型未下载或已关闭时返回 null。
  */
-export async function recognizeRegion(dataUrl: string): Promise<string | null> {
-  return (await recognizeRegionDetailed(dataUrl))?.text ?? null
+export async function recognizeRegion(dataUrl: string, input?: { guard?: () => void; signal?: AbortSignal }): Promise<string | null> {
+  return (await recognizeRegionDetailed(dataUrl, input))?.text ?? null
 }
 
-export async function recognizeRegionDetailed(dataUrl: string): Promise<RegionRecognition | null> {
+export async function recognizeRegionDetailed(
+  dataUrl: string,
+  input?: { guard?: () => void; signal?: AbortSignal }
+): Promise<RegionRecognition | null> {
+  input?.guard?.()
   if (recognitionSettings().mode === 'off' || !localRecognizerInstalled()) return null
   if (dataUrl.length > 36 * 1024 * 1024) return null
   const m = /^data:image\/(?:png|jpe?g|webp);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
   if (!m) return null
   try {
-    const raw = await recognizeLocalRobust(new Uint8Array(Buffer.from(m[1], 'base64')), AbortSignal.timeout(90_000))
+    const raw = await recognizeLocalRobust(
+      new Uint8Array(Buffer.from(m[1], 'base64')),
+      AbortSignal.any([AbortSignal.timeout(90_000), ...(input?.signal ? [input.signal] : [])]),
+      input?.guard
+    )
+    input?.guard?.()
     const blocks = parseGrounding(raw)
     const text = (blocks.length ? groundedText(blocks, 'scan') : normalizeRecognized(raw)).trim()
     return text ? { text, blocks, engine: localModel().name } : null
   } catch (e) {
+    input?.guard?.()
     log.warn('[ocr] region failed', e)
     return null
   }
@@ -407,7 +460,11 @@ async function pageImage(path: string, ext: string, page: number, ctx: JobContex
 /* ——— 资料的待识别页 ——— */
 
 /** 解析后登记需要识别的页：类型没变且已识别的页保留结果，不再出现的页删除 */
-export function recordPages(sourceId: string, pages: { page: number; need: RecognizedNeed; error?: string }[]): void {
+export function recordPages(
+  sourceId: string,
+  pages: { page: number; need: RecognizedNeed; error?: string }[],
+  afterCommit?: (effect: () => void) => void
+): void {
   const db = getDb()
   const prev = new Map(
     db
@@ -435,7 +492,16 @@ export function recordPages(sourceId: string, pages: { page: number; need: Recog
         .values({ sourceId, page: p.page, need: p.need, status: p.error ? 'failed' : 'pending', error: p.error ?? null, updatedAt: now })
         .onConflictDoUpdate({
           target: [sourcePages.sourceId, sourcePages.page, sourcePages.need],
-          set: { need: p.need, status: p.error ? 'failed' : 'pending', text: null, engine: null, error: p.error ?? null, updatedAt: now }
+          set: {
+            need: p.need,
+            status: p.error ? 'failed' : 'pending',
+            text: null,
+            engine: null,
+            blocks: null,
+            inputFrame: null,
+            error: p.error ?? null,
+            updatedAt: now
+          }
         })
         .run()
     }
@@ -445,11 +511,13 @@ export function recordPages(sourceId: string, pages: { page: number; need: Recog
         .where(and(eq(sourcePages.sourceId, sourceId), eq(sourcePages.page, old.page), eq(sourcePages.need, old.need)))
         .run()
   })
-  emit('recognition:source', { sourceId })
+  const notify = () => emit('recognition:source', { sourceId })
+  if (afterCommit) afterCommit(notify)
+  else notify()
 }
 
 /** 已识别的结果并入资料分段（保留原有分段 ID） */
-export function applyRecognized(sourceId: string): number {
+export function applyRecognized(sourceId: string, afterCommit?: (effect: () => void) => void): number {
   const recs = getDb()
     .select()
     .from(sourcePages)
@@ -459,8 +527,10 @@ export function applyRecognized(sourceId: string): number {
     .map((r) => ({ page: r.page, need: r.need, text: r.text! }))
   const current = listSegments(sourceId)
   if (!recs.length && !current.some((s) => s.kind.startsWith('ocr:'))) return 0
-  const n = replaceSegments(sourceId, mergeRecognized(current, recs))
-  requestIndex()
+  const n = replaceSegments(sourceId, mergeRecognized(current, recs), afterCommit)
+  const index = () => void requestIndex({ type: 'source', id: sourceId })
+  if (afterCommit) afterCommit(index)
+  else index()
   return n
 }
 
@@ -575,7 +645,7 @@ export function sourceParsing(sourceId: string): boolean {
   return !!getDb()
     .select({ id: jobs.id })
     .from(jobs)
-    .where(and(eq(jobs.dedupeKey, `segment:${sourceId}`), inArray(jobs.status, ['queued', 'running'])))
+    .where(and(eq(jobs.dedupeKey, `segment:${sourceId}`), inArray(jobs.status, ['queued', 'running', 'paused'])))
     .get()
 }
 
@@ -727,6 +797,7 @@ const activeSources = new Set<string>()
 export function registerRecognizeJob(): void {
   registerNoteImageJob()
   registerJobKind<RecognitionInput>('source.recognize', {
+    processingOwner: ({ sourceId }) => ({ entityType: 'source', entityId: sourceId }),
     lane: ({ sourceId }) => (waitingDigests(sourceId).length ? 'user' : 'background'),
     offPeak: true,
     onRetry: retryRecognition,
@@ -736,15 +807,22 @@ export function registerRecognizeJob(): void {
     },
     title: ({ sourceId }) => `识别资料：${sourceJobTitle(sourceId)}`,
     async run({ sourceId, full, scoped, retryPages }, ctx) {
+      ctx.processing?.('ocr', 'running')
       const row = getDb()
         .select({ s: sources, a: assets })
         .from(sources)
         .leftJoin(assets, eq(sources.assetId, assets.id))
         .where(eq(sources.id, sourceId))
         .get()
-      if (!row?.a || row.s.deletedAt) return { skipped: 'no file' }
+      if (!row?.a || row.s.deletedAt) {
+        ctx.processing?.('ocr', 'skipped', undefined, 'SOURCE_FILE_MISSING')
+        return { skipped: 'no file' }
+      }
       const state = engineState(sourceId)
-      if (state !== 'ready') return { skipped: state }
+      if (state !== 'ready') {
+        ctx.processing?.('ocr', 'skipped', undefined, 'ENGINE_UNAVAILABLE')
+        return { skipped: state }
+      }
       if (activeSources.has(sourceId)) throw new JobDeferred(1000, 'waiting')
       activeSources.add(sourceId)
       try {
@@ -798,9 +876,16 @@ async function recognizeSource(
   })
   const retry = new Set(retryPages)
   let sinceApply = 0
+  const measured = { done: 0, failed: 0, skipped: 0 }
   try {
+    access.check()
+    const connection = getSqlite(),
+      opened = { connection, vaultId: registeredVaultId(connection) }
+    const original = await captureOriginal(opened, { vaultId: opened.vaultId, entityType: 'source', entityId: sourceId }, access.signal)
+    if (original.proof.snapshotHash !== a.id) throw new Error('SOURCE_INTEGRITY')
     while (engineState(sourceId) === 'ready') {
       access.check()
+      original.assertCurrent()
       if (ctx.isCanceled()) {
         break
       }
@@ -820,6 +905,7 @@ async function recognizeSource(
       const p = todo[0]
       const set = (patch: Partial<typeof sourcePages.$inferInsert>): void => {
         access.check()
+        original.assertCurrent()
         ctx.signal?.throwIfAborted()
         if (ctx.isCanceled()) throw new Error('canceled')
         const db = getDb()
@@ -837,11 +923,25 @@ async function recognizeSource(
               .run()
           }
         })
+        measured[outcome.status]++
         outcomes.set(outcomeKey(p), outcome)
       }
       try {
         const jpeg = await pageImage(path, a.ext, p.page, ctx)
         access.check()
+        original.assertCurrent()
+        const raster = nativeImage.createFromBuffer(Buffer.from(jpeg)),
+          size = raster.getSize(),
+          frame = raster.isEmpty()
+            ? null
+            : RecognitionInputFrameSchema.safeParse({
+                version: 1,
+                sourceHash: original.proof.snapshotHash,
+                page: p.page,
+                renderer: a.ext === 'pdf' ? 'pdfjs-page-v1' : 'electron-native-image-v1',
+                raster: { sha256: createHash('sha256').update(jpeg).digest('hex'), width: size.width, height: size.height }
+              }),
+          inputFrame = frame?.success ? JSON.stringify(frame.data) : null
         let text: string
         let engine: string
         let blocks: GroundBlock[] | null = null
@@ -859,7 +959,14 @@ async function recognizeSource(
           text = blocks.length ? groundedText(blocks, p.need) : normalizeRecognized(raw)
         }
         if (p.need === 'table') text = withCaptions(text, pageText(sourceId, p.page))
-        set({ status: text ? 'done' : 'skipped', text: text || null, engine, blocks: blocks ? JSON.stringify(blocks) : null, error: null })
+        set({
+          status: text ? 'done' : 'skipped',
+          text: text || null,
+          engine,
+          blocks: blocks ? JSON.stringify(blocks) : null,
+          inputFrame,
+          error: null
+        })
         sinceApply++
       } catch (e) {
         if (ctx.isCanceled() || access.signal.aborted) break
@@ -888,6 +995,11 @@ async function recognizeSource(
     }
   }
   const result = report()
+  if (!ctx.isCanceled() && !ctx.signal?.aborted) {
+    const count = measured.done + measured.failed + measured.skipped
+    const status = measured.failed ? (measured.done ? 'partial' : 'failed') : measured.done ? 'ready' : 'skipped'
+    ctx.processing?.('ocr', status, count, 'LEGACY_OCR_NEEDS')
+  }
   if (result.failed && !result.done)
     throw new PermanentJobError(
       getSettings().language.startsWith('zh')

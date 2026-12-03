@@ -1,10 +1,8 @@
 import { defineConfig } from '@playwright/test'
-import base from './playwright.config'
+import base from './playwright.base'
 
 export default defineConfig({
   ...base,
-  // 本轮需保留旧版本复现证据，也不能清理其他正在工作的 chat 的临时资料库。
-  globalSetup: undefined,
   testMatch: [
     '**/scanned-pdf.spec.ts',
     '**/pdf-preview.spec.ts',

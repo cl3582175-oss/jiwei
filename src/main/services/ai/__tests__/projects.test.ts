@@ -9,7 +9,7 @@ const f = vi.hoisted(() => ({
   profile: null as Database.Database | null,
   db: null as ReturnType<typeof drizzle> | null
 }))
-vi.mock('../../../db', () => ({ getDb: () => f.db, getSqlite: () => f.sql }))
+vi.mock('../../../db', () => ({ onDatabaseClosing: () => () => {}, getDb: () => f.db, getSqlite: () => f.sql }))
 vi.mock('../../../db/profile', () => ({ profileDb: () => f.profile }))
 vi.mock('../../../events', () => ({ emit: () => {} }))
 vi.mock('../../device', () => ({ deviceId: () => 'test-device' }))

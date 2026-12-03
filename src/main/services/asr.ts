@@ -1,3 +1,6 @@
+import { ASR_MODELS as MODELS, ASR_RUNTIME_VERSION as SHERPA } from '../lib/asrArtifacts'
+import { MEDIA_EXTS } from '@shared/attachments'
+import { captureSpeechResources } from '../lib/speechResources'
 import { recordingAudio, withRecordingFile } from './recording'
 import { enqueueMoss, mossStatus } from './moss'
 import { mossTranscriptRevision } from '../lib/moss'
@@ -5,7 +8,7 @@ import { voiceText } from './voiceMessages'
 import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat } from 'fs/promises'
 import { execFile } from 'child_process'
 import { tmpdir } from 'os'
-import { net } from 'electron'
+import { app, net } from 'electron'
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { eq } from 'drizzle-orm'
@@ -17,7 +20,7 @@ import { download } from './download'
 import { modelsDir } from './ai/localEmbedding'
 import { assetPath } from './assets'
 import { emit } from '../events'
-import { enqueue, registerJobKind } from './jobs'
+import { enqueue, registerJobKind, PermanentJobError } from './jobs'
 import { listSegments, replaceSegments } from './segments'
 import { sourceJobTitle } from './sourceJobTitle'
 import { requestIndex } from './ai/indexer'
@@ -33,7 +36,6 @@ import type { AsrStatus } from '@shared/types'
 //   - 转写在后台工作进程中进行；结果按停顿合并为带时间段的片段，进入知识库索引
 // 资料附带字幕（同名 .srt / .vtt）时直接使用字幕，不做识别。
 
-const SHERPA = '1.13.8'
 const NPM = (pkg: string, file: string): string[] => [
   `https://registry.npmmirror.com/${pkg}/-/${file}`,
   `https://registry.npmjs.org/${pkg}/-/${file}`
@@ -81,33 +83,6 @@ const FFMPEG: Record<string, { pkg: string; file: string; size: number; sha256: 
     sha256: 'b836abe532912ae6c3388dbe713952af293a3d005fc9e4d34d52f14da99dda71'
   }
 }
-const MS = 'https://www.modelscope.cn/models'
-const MODELS = {
-  vad: {
-    file: 'silero_vad.onnx',
-    size: 2327524,
-    sha256: '2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5bdd788f',
-    urls: [`${MS}/pengzhendong/silero-vad/resolve/master/silero_vad.onnx`]
-  },
-  tokens: {
-    file: 'sense-voice-2024-07-17/tokens.txt',
-    size: 315894,
-    sha256: 'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc',
-    urls: [
-      `${MS}/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/tokens.txt`,
-      'https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt'
-    ]
-  },
-  model: {
-    file: 'sense-voice-2024-07-17/model.int8.onnx',
-    size: 239233841,
-    sha256: 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51',
-    urls: [
-      `${MS}/pengzhendong/sherpa-onnx-sense-voice-zh-en-ja-ko-yue/resolve/master/model.int8.onnx`,
-      'https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx'
-    ]
-  }
-}
 
 const asrDir = (): string => join(modelsDir(), 'asr')
 const runtimeDir = (): string => join(modelsDir(), `sherpa-onnx-${SHERPA}`)
@@ -152,6 +127,33 @@ export function asrStatus(): AsrStatus {
 export const asrSupported = (): boolean => PLATFORM in SHERPA_PKG && PLATFORM in FFMPEG
 
 let installing: Promise<void> | null = null
+
+/** Existing installed-resource owner, with no source-triggered install or cloud
+ * fallback. Its synchronous receipt is safe for the final queue transaction. */
+export async function captureInstalledAsr(signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  if (installing || !asrSupported() || !installed()) throw new Error('MEDIA_ENGINE_UNAVAILABLE')
+  if (process.platform !== 'darwin' || !existsSync('/usr/bin/sandbox-exec')) throw new Error('MEDIA_ISOLATION_UNAVAILABLE')
+  const nativePaths = () => ({
+    ...asrPaths(),
+    decoderSandbox: join(
+      app.isPackaged ? app.getAppPath() + '.unpacked' : app.getAppPath(),
+      'resources',
+      'parsers',
+      'asr',
+      'controlled-decoder.sb'
+    )
+  })
+  const paths = Object.freeze(nativePaths()),
+    resources = await captureSpeechResources(paths, signal)
+  const assertCurrentSync = () => {
+    signal?.throwIfAborted()
+    if (installing || JSON.stringify(paths) !== JSON.stringify(nativePaths())) throw new Error('MEDIA_RESOURCE_CHANGED')
+    resources.assertCurrentSync()
+  }
+  assertCurrentSync()
+  return { paths, proof: resources.proof, assertCurrentSync }
+}
 
 /** 下载并安装转写引擎与模型（可重复调用：已完成的部分会跳过） */
 export function installAsr(): Promise<void> {
@@ -352,7 +354,6 @@ export function canAutoTranscribe(): boolean {
 
 /* ——— 字幕与转写任务 ——— */
 
-const MEDIA_EXTS = new Set(['mp4', 'mov', 'm4v', 'webm', 'mkv', 'avi', 'mp3', 'm4a', 'wav', 'aac', 'flac', 'ogg', 'opus'])
 export const isMedia = (ext: string): boolean => MEDIA_EXTS.has(ext.toLowerCase())
 
 /** 导入媒体时：同目录同名字幕优先 */
@@ -387,18 +388,22 @@ export function enqueueTranscribe(sourceId: string, overwrite = false): void {
   )
 }
 
-
 export function registerAsrJob(): void {
   registerJobKind<{ sourceId: string; transcriptRevision?: string }>('source.transcribe', {
+    processingOwner: ({ sourceId }) => ({ entityType: 'source', entityId: sourceId }),
     title: ({ sourceId }) => `转写：${sourceJobTitle(sourceId)}`,
     async run({ sourceId, transcriptRevision }, ctx) {
+      ctx.processing?.('asr', 'running')
       const row = getDb()
         .select({ a: assets, s: sources })
         .from(sources)
         .leftJoin(assets, eq(sources.assetId, assets.id))
         .where(eq(sources.id, sourceId))
         .get()
-      if (!row || row.s.deletedAt) return { skipped: 'no source' }
+      if (!row || row.s.deletedAt) {
+        ctx.processing?.('asr', 'skipped', undefined, 'SOURCE_UNAVAILABLE')
+        return { skipped: 'no source' }
+      }
       const db = getDb(),
         revision = transcriptRevision ?? mossTranscriptRevision(listSegments(sourceId))
       if (mossTranscriptRevision(listSegments(sourceId)) !== revision) throw new Error(voiceText('transcriptChanged'))
@@ -420,7 +425,10 @@ export function registerAsrJob(): void {
             }
           )
         else {
-          if (!installed()) await installAsr()
+          // Installation is an explicit settings action. A source task may
+          // observe missing resources, but cannot download them or retry an
+          // unchanged missing-resource state in the background.
+          if (!installed()) throw new PermanentJobError('MEDIA_ENGINE_UNAVAILABLE')
           cues = await ctx.worker<Cue[]>('transcribe', { file, ...asrPaths() })
         }
       }
@@ -428,9 +436,13 @@ export function registerAsrJob(): void {
       else await transcribe(file)
       if (ctx.isCanceled()) return
       if (getDb() !== db || mossTranscriptRevision(listSegments(sourceId)) !== revision) throw new Error(voiceText('transcriptChanged'))
-      if (!cues.length) return { segments: 0, note: 'no speech' }
+      if (!cues.length) {
+        ctx.processing?.('asr', 'skipped', 0, 'NO_SPEECH')
+        return { segments: 0, note: 'no speech' }
+      }
       const n = replaceSegments(sourceId, [...listSegments(sourceId).filter((s) => s.kind !== 'transcript'), ...cuesToSegments(cues)])
       requestIndex()
+      ctx.processing?.('asr', 'ready', cues.length, 'LEGACY_ASR_CUES')
       return { segments: n, cues: cues.length }
     }
   })

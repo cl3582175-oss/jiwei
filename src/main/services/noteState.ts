@@ -16,3 +16,7 @@ export function readNoteState(noteId: string): Uint8Array {
   const parts = [...(base ? [new Uint8Array(base.state)] : []), ...updates.map((r) => new Uint8Array(r.u))]
   return parts.length === 0 ? Y.encodeStateAsUpdate(new Y.Doc()) : parts.length === 1 ? parts[0] : Y.mergeUpdates(parts)
 }
+
+export { readOpenedNoteState } from './noteStoredState'
+
+export { decodeNoteState, captureOpenedNoteText } from './noteReadSnapshot'

@@ -7,7 +7,7 @@ import { samples } from '@shared/ui/__tests__/fixtures'
 import { getLoadablePath } from 'sqlite-vec'
 
 const fixture = vi.hoisted(() => ({ db: null as ReturnType<typeof drizzle> | null, sqlite: null as Database.Database | null }))
-vi.mock('../../db', () => ({ getDb: () => fixture.db, getSqlite: () => fixture.sqlite }))
+vi.mock('../../db', () => ({ onDatabaseClosing: () => () => {}, getDb: () => fixture.db, getSqlite: () => fixture.sqlite }))
 vi.mock('electron', () => ({ app: { getLocale: () => 'zh-CN', isPackaged: false }, nativeTheme: { themeSource: 'system' } }))
 vi.mock('../../events', () => ({ emit: () => undefined }))
 vi.mock('../device', () => ({ deviceId: () => 'test-device' }))

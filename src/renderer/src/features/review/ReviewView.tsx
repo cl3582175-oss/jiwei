@@ -298,12 +298,19 @@ function ReviewToday() {
   // 积微助手侧栏的页面上下文：当前这张卡（“不给 AI”的笔记不附带）
   useProvidePageContext(
     card && !card.aiExcluded
-      ? { title: t('nav.review'), text: `${t('review.pageCard', { title: card.noteTitle })}\n${card.question}${revealed && card.answer ? `\n---\n${card.answer}` : ''}` }
+      ? { title: t('nav.review'), text: '', owner: { type: 'review', cardId: card.id, variantId: card.variantId, revealed } }
       : null
   )
   const [answer, setAnswer] = useState('')
   const [check, setCheck] = useState<AnswerCheck | null>(null)
   const [checking, setChecking] = useState(false)
+  const checkGeneration = useRef(0)
+  useEffect(
+    () => () => {
+      checkGeneration.current++
+    },
+    []
+  )
   const [busy, setBusy] = useState(false)
   const [session, setSession] = useState({ done: 0, again: 0, practice: 0 })
   // v0.7.7：今日复习先看清单、可以取消勾选，开始后按清单顺序复习（mode = today，全部计入排期）；
@@ -322,10 +329,12 @@ function ReviewToday() {
   const appended = useRef(false)
 
   const show = useCallback((c: ReviewCard | null) => {
+    checkGeneration.current++
     setCard(c)
     setRevealed(false)
     setAnswer('')
     setCheck(null)
+    setChecking(false)
     shownAt.current = Date.now()
   }, [])
   const setQueue = (next: string[], at: number): void => {
@@ -443,14 +452,25 @@ function ReviewToday() {
 
   const runCheck = async (): Promise<void> => {
     if (!card || !answer.trim()) return
+    const generation = checkGeneration.current
     setRevealed(true)
     setChecking(true)
     try {
-      setCheck(await api.review.check(card.id, answer.trim(), card.variantId))
+      const result = await api.review.check(card.id, answer.trim(), card.variantId)
+      if (generation === checkGeneration.current) setCheck(result)
     } catch (e) {
-      toast.error(errText(e))
+      if (generation === checkGeneration.current) {
+        const message = errText(e)
+        toast.error(
+          /REVIEW_INPUT_UNAVAILABLE/.test(message)
+            ? t('review.inputUnavailable')
+            : /PLAN_INPUT_(CHANGED|UNAVAILABLE)|MISTAKE_VARIANT_INPUT_CHANGED/.test(message)
+              ? t('review.inputChanged')
+              : message
+        )
+      }
     } finally {
-      setChecking(false)
+      if (generation === checkGeneration.current) setChecking(false)
     }
   }
 

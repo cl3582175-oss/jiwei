@@ -13,13 +13,19 @@ import { ensureRecordingMetadata, lensMessage, transcriptRevision, requireLensCl
 import { lensDate, relativeLensDate } from '../lib/lensDates'
 import { createNote, getNote, trashNote } from './notes'
 import { createProposal, listProposals, resolveOp } from './proposals'
-import { listPeople, savePerson } from './people'
+import { listPeople } from './people'
 import { loadDoc, pushUpdate, stateToJSON } from './docs'
 import { createAction, createLensInsight, updateAction } from './reflection'
-import { recordConcept } from './learner'
 import { listSeries } from './series'
 import { deviceId } from './device'
 import { emit } from '../events'
+import { lensDerivationDependencies, lensLandingDependencies, sealLensLandingEvidence } from './lensEvidence'
+import { protectProposalEvidence } from './attachmentDerived'
+import { queueLensPersonalWrites, settleLensPersonalWrites } from './lensPersonal'
+import { currentRepresentationVault } from './ai/requestReader'
+import { captureRootMetadataDependencies, mergeEvidenceDependencies } from './ai/evidenceDependencies'
+import { payloadHash } from '../db/derivedPayloads'
+import { sealActionEvidence } from './actionEvidence'
 
 type Row = typeof derivationLandings.$inferSelect
 const raw = (id: string): Row => {
@@ -175,7 +181,9 @@ export function prepare(input: z.infer<typeof LensLand>): Landing {
     mapping = mapLensLanding(d.landing, items, d.result.sentences, d.sourceId, date),
     id = newId(),
     now = Date.now(),
-    objects: LandingObject[] = []
+    objects: LandingObject[] = [],
+    evidence = lensDerivationDependencies(d.id),
+    effects: (() => void)[] = []
   let noteId: string | null = null,
     proposalId: string | null = null
   getDb().transaction(() => {
@@ -194,15 +202,19 @@ export function prepare(input: z.infer<typeof LensLand>): Landing {
       const segmentIds = items.flatMap((i) =>
         i.evidence.map((ref) => d.result!.sentences.find((s) => s.ref === ref)?.segmentId).filter((id): id is string => !!id)
       )
-      const p = createProposal({
-        noteId: note.id,
-        title: d.lensTitle,
-        ops: mapping.ops,
-        model: d.model,
-        auto: false,
-        skill: 'lens-landing',
-        sources: [{ type: 'source', id: d.sourceId }, ...segmentIds.map((id) => ({ type: 'segment' as const, id }))]
-      })
+      const p = createProposal(
+        {
+          noteId: note.id,
+          title: d.lensTitle,
+          ops: mapping.ops,
+          model: d.model,
+          auto: false,
+          skill: 'lens-landing',
+          sources: [{ type: 'source', id: d.sourceId }, ...segmentIds.map((id) => ({ type: 'segment' as const, id }))]
+        },
+        (effect) => effects.push(effect)
+      )
+      protectProposalEvidence(p.id, evidence, (effect) => effects.push(effect))
       proposalId = p.id
     }
     if (mapping.personNotes.length) {
@@ -231,7 +243,9 @@ export function prepare(input: z.infer<typeof LensLand>): Landing {
         updatedBy: deviceId()
       })
       .run()
+    sealLensLandingEvidence(id, evidence)
   })
+  effects.forEach((effect) => effect())
   return toLanding(raw(id))
 }
 function mergedDoc(noteId: string, update: Uint8Array): DocJSON {
@@ -289,7 +303,14 @@ function verifyApplied(doc: DocJSON, proposal: Proposal): DocNode[] {
 }
 export function complete(id: string, update: Uint8Array): Landing {
   const row = raw(id)
-  if (row.status === 'applied') return toLanding(row)
+  if (row.status === 'applied') {
+    try {
+      settleLensPersonalWrites(id)
+    } catch {
+      throw new Error(lensMessage('learningPending'))
+    }
+    return toLanding(raw(id))
+  }
   if (row.status !== 'pending') throw new Error(lensMessage('landing'))
   const d = getDerivation(row.derivationId),
     items = JSON.parse(row.items) as LensItem[],
@@ -308,33 +329,28 @@ export function complete(id: string, update: Uint8Array): Landing {
     blocks = verifyApplied(mergedDoc(row.noteId, update), p).map((n) => ({ id: String(n.attrs?.id), snapshot: JSON.stringify(n) }))
   }
   const mapping = mapLensLanding(d.landing, items, d.result.sentences, d.sourceId, lensDate(record.startedAt)),
-    objects = JSON.parse(row.objects) as LandingObject[]
-  // 个人库没有跨库事务；以每条落地身份做现有概念信号去重，崩溃重试不会重复加分。
-  for (const item of mapping.concepts) {
-    const c = recordConcept(
-      item.title,
-      'asked',
-      { conversationId: `lens:${id}:${item.id}`, note: JSON.stringify({ derivationId: d.id, itemId: item.id, sourceId: d.sourceId }) },
-      { silent: true }
-    )
-    if (c) objects.push({ kind: 'concept', id: c.id, itemId: item.id, snapshot: '' })
-  }
-  for (const o of objects.filter((o) => o.kind === 'person')) {
-    const person = listPeople().find((p) => p.id === o.id),
-      s = JSON.parse(o.snapshot) as { before: string; after: string }
-    if (!person || (person.note !== s.before && person.note !== s.after)) throw new Error(lensMessage('modified'))
-    if (s.after.length > 2000) throw new Error(lensMessage('personNote'))
-    savePerson({ ...person, note: s.after }, person.id)
-  }
+    objects = JSON.parse(row.objects) as LandingObject[],
+    actionEffects: (() => void)[] = [],
+    evidence = lensLandingDependencies(id)
+  const personWrites = objects
+    .filter((object) => object.kind === 'person')
+    .map((o) => {
+      const person = listPeople().find((p) => p.id === o.id),
+        s = JSON.parse(o.snapshot) as { before: string; after: string }
+      if (!person || (person.note !== s.before && person.note !== s.after)) throw new Error(lensMessage('modified'))
+      if (s.after.length > 2000) throw new Error(lensMessage('personNote'))
+      return { id: person.id, before: s.before, after: s.after }
+    })
   getDb().transaction(() => {
     if (row.noteId && p) {
-      pushUpdate(row.noteId, update)
+      pushUpdate(row.noteId, update, (effect) => actionEffects.push(effect))
       p.ops.forEach((_, i) =>
         resolveOp(
           p!.id,
           i,
           'accepted',
-          blocks.map((b) => b.id)
+          blocks.map((b) => b.id),
+          (effect) => actionEffects.push(effect)
         )
       )
     }
@@ -345,15 +361,23 @@ export function complete(id: string, update: Uint8Array): Landing {
       t: d.result!.sentences.find((s) => s.ref === item.evidence[0])?.start ?? 0
     })
     for (const item of mapping.actions) {
-      const action = createAction(item.body, item.dueDate ? new Date(`${item.dueDate}T12:00:00`).getTime() : null, null, {
-        ownerPersonId: item.ownerPersonId,
-        ownerName: item.ownerName,
-        origin: origin(item)
-      })
+      const action = createAction(
+        item.body,
+        item.dueDate ? new Date(`${item.dueDate}T12:00:00`).getTime() : null,
+        null,
+        {
+          ownerPersonId: item.ownerPersonId,
+          ownerName: item.ownerName,
+          origin: origin(item),
+          inputOrigin: 'ai',
+          evidenceDependencies: evidence
+        },
+        (effect) => actionEffects.push(effect)
+      )
       objects.push({ kind: 'action', id: action.id, itemId: item.id, snapshot: JSON.stringify(objectRow('action', action.id)) })
     }
     for (const item of mapping.insights) {
-      const insight = createLensInsight(item.body, origin(item))
+      const insight = createLensInsight(item.body, origin(item), (effect) => actionEffects.push(effect), evidence)
       objects.push({ kind: 'insight', id: insight.id, itemId: item.id, snapshot: JSON.stringify(objectRow('insight', insight.id)) })
     }
     const completed = new Set<string>()
@@ -368,7 +392,7 @@ export function complete(id: string, update: Uint8Array): Landing {
       const before = objectRow('action', item.actionId) as typeof actions.$inferSelect | undefined
       if (!before || before.deletedAt || before.status === 'done') continue
       completed.add(item.actionId)
-      updateAction(item.actionId, { status: 'done' })
+      updateAction(item.actionId, { status: 'done' }, (effect) => actionEffects.push(effect), evidence)
       objects.push({
         kind: 'progress',
         id: item.actionId,
@@ -377,7 +401,33 @@ export function complete(id: string, update: Uint8Array): Landing {
       })
     }
     patch(id, { status: 'applied', objects: JSON.stringify(objects), blocks: JSON.stringify(blocks), appliedAt: Date.now() })
+    const opened = currentRepresentationVault(),
+      personalGraph = mergeEvidenceDependencies(newId(), [
+        evidence,
+        ...(row.noteId
+          ? [
+              captureRootMetadataDependencies(
+                opened,
+                newId(),
+                { vaultId: opened.vaultId, entityType: 'note', entityId: row.noteId },
+                { view: 'lens_applied_note', landingId: id, stateHash: payloadHash(loadDoc(row.noteId)) }
+              )
+            ]
+          : [])
+      ])
+    queueLensPersonalWrites(
+      id,
+      mapping.concepts.map((item) => ({ itemId: item.id, name: item.title })),
+      personWrites,
+      personalGraph
+    )
   })
+  actionEffects.forEach((effect) => effect())
+  try {
+    settleLensPersonalWrites(id)
+  } catch {
+    throw new Error(lensMessage('learningPending'))
+  }
   if (row.noteId) emit('docs:updated', { noteId: row.noteId, update })
   emit('lenses:changed', { sourceId: d.sourceId })
   emit('memory:changed', {})
@@ -390,6 +440,7 @@ export function undo(id: string): Landing {
   if (row.status !== 'applied' || row.appliedAt === null || !canUndoLanding(row.appliedAt, Date.now(), intact(row)))
     throw new Error(lensMessage('undo'))
   let undoProposalId: string | null = null
+  const effects: (() => void)[] = []
   getDb().transaction(() => {
     if (row.noteId) {
       const blocks = JSON.parse(row.blocks) as Landing['blocks'],
@@ -414,23 +465,37 @@ export function undo(id: string): Landing {
           }
         return { op: 'delete_block', blockId: b.id }
       })
-      if (ops.length)
-        undoProposalId = createProposal({
-          noteId: row.noteId,
-          title: lensMessage('undoTitle'),
-          ops,
-          auto: false,
-          skill: 'lens-landing',
-          sources: [{ type: 'source', id: getDerivation(row.derivationId).sourceId }]
-        }).id
+      if (ops.length) {
+        const proposal = createProposal(
+          {
+            noteId: row.noteId,
+            title: lensMessage('undoTitle'),
+            ops,
+            auto: false,
+            skill: 'lens-landing',
+            sources: [{ type: 'source', id: getDerivation(row.derivationId).sourceId }]
+          },
+          (effect) => effects.push(effect)
+        )
+        protectProposalEvidence(proposal.id, lensLandingDependencies(id, false), (effect) => effects.push(effect))
+        undoProposalId = proposal.id
+      }
     }
     patch(id, { status: 'undoing', undoProposalId })
   })
+  effects.forEach((effect) => effect())
   return toLanding(raw(id))
 }
 export function undoComplete(id: string, update: Uint8Array): Landing {
   const row = raw(id)
-  if (row.status === 'undone') return toLanding(row)
+  if (row.status === 'undone') {
+    try {
+      settleLensPersonalWrites(id, 'undo')
+    } catch {
+      throw new Error(lensMessage('learningPending'))
+    }
+    return toLanding(raw(id))
+  }
   if (row.status !== 'undoing' || row.appliedAt === null || !canUndoLanding(row.appliedAt, Date.now(), intact(row)))
     throw new Error(lensMessage('undo'))
   let p: Proposal | undefined
@@ -438,16 +503,18 @@ export function undoComplete(id: string, update: Uint8Array): Landing {
     p = listProposals(row.noteId).find((p) => p.id === row.undoProposalId)
     if (!p || proposalNodes(mergedDoc(row.noteId, update), row.proposalId!).length) throw new Error(lensMessage('unapplied'))
   }
-  const objects = JSON.parse(row.objects) as LandingObject[]
-  for (const o of objects.filter((o) => o.kind === 'person')) {
-    const person = listPeople().find((p) => p.id === o.id)!,
-      snapshot = JSON.parse(o.snapshot) as { before: string }
-    savePerson({ ...person, note: snapshot.before }, person.id)
-  }
+  const objects = JSON.parse(row.objects) as LandingObject[],
+    effects: (() => void)[] = [],
+    personWrites = objects
+      .filter((object) => object.kind === 'person')
+      .map((object) => {
+        const snapshot = JSON.parse(object.snapshot) as { before: string; after: string }
+        return { id: object.id, before: snapshot.after, after: snapshot.before }
+      })
   getDb().transaction(() => {
     if (row.noteId && p) {
-      pushUpdate(row.noteId, update)
-      p.ops.forEach((_, i) => resolveOp(p!.id, i, 'accepted'))
+      pushUpdate(row.noteId, update, (effect) => effects.push(effect))
+      p.ops.forEach((_, i) => resolveOp(p!.id, i, 'accepted', undefined, (effect) => effects.push(effect)))
     }
     const now = Date.now()
     for (const o of objects) {
@@ -456,19 +523,29 @@ export function undoComplete(id: string, update: Uint8Array): Landing {
       if (o.kind === 'progress') {
         const before = (JSON.parse(o.snapshot) as { before: typeof actions.$inferSelect }).before
         getDb().update(actions).set({ status: before.status, doneAt: before.doneAt, updatedAt: now }).where(eq(actions.id, o.id)).run()
+        // intact() verified the entire applied row against this main-owned
+        // snapshot. Exact undo restores its prior provenance with a new seal.
+        sealActionEvidence(o.id, {}, before)
       }
       if (o.kind === 'note' && row.noteId) {
         const note = getNote(o.id),
           snapshot = JSON.parse(o.snapshot) as { title: string; categoryId: string | null },
           remaining = mergedDoc(row.noteId, update)
         if (note?.title === snapshot.title && note.categoryId === snapshot.categoryId && !JSON.stringify(remaining).match(/"text":/))
-          trashNote(o.id)
+          trashNote(o.id, (effect) => effects.push(effect))
       }
     }
     if (row.undoProposalId)
       getDb().update(proposals).set({ status: 'resolved', resolvedAt: now }).where(eq(proposals.id, row.undoProposalId)).run()
     patch(id, { status: 'undone' })
+    queueLensPersonalWrites(id, [], personWrites, lensLandingDependencies(id, false), 'undo')
   })
+  effects.forEach((effect) => effect())
+  try {
+    settleLensPersonalWrites(id, 'undo')
+  } catch {
+    throw new Error(lensMessage('learningPending'))
+  }
   if (row.noteId) emit('docs:updated', { noteId: row.noteId, update })
   emit('lenses:changed', { sourceId: getDerivation(row.derivationId).sourceId })
   emit('reflection:changed', {})

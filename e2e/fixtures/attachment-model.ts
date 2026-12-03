@@ -12,11 +12,12 @@ export async function attachmentModel(options: { embeddingDimensions?: number; c
   server: Server
   url: string
   requests: ModelRequest[]
-  setAnswer(text: string): void
+  setAnswer(text: string | ((request: ModelRequest) => string)): void
   tool(name: string, input: unknown): void
 }> {
   const requests: ModelRequest[] = []
   let answer = '已根据提供的内容回答。',
+    streamAnswer: ((request: ModelRequest) => string) | null = null,
     next: { name: string; input: unknown } | null = null
   const server = createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/feed') {
@@ -156,7 +157,9 @@ export async function attachmentModel(options: { embeddingDimensions?: number; c
       } else {
         if (options.reasoning) send({ reasoning_content: options.reasoning }, null)
         const system = textOf(input.messages.find((m) => m.role === 'system')?.content)
-        const response = /第一行.*#|first line.*#/i.test(system) ? `# 受控主题\n- 摘要稳定事实 {${segmentId}}` : answer
+        const response = /第一行.*#|first line.*#/i.test(system)
+          ? `# 受控主题\n- 摘要稳定事实 {${segmentId}}`
+          : (streamAnswer?.(input) ?? answer)
         const chunkSize = Math.max(1, options.chunkSize ?? 12)
         for (let i = 0; i < response.length; i += chunkSize) {
           if (options.chunkDelayMs) await new Promise((resolve) => setTimeout(resolve, options.chunkDelayMs))
@@ -176,7 +179,8 @@ export async function attachmentModel(options: { embeddingDimensions?: number; c
     url: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
     requests,
     setAnswer: (text) => {
-      answer = text
+      streamAnswer = typeof text === 'function' ? text : null
+      if (typeof text === 'string') answer = text
     },
     tool: (name, input) => {
       next = { name, input }

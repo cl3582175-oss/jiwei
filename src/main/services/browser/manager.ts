@@ -11,6 +11,7 @@ import { getSettings, setSettings } from '../settings'
 import { loginBlocked, domainMatches } from '@shared/browserSafety'
 import { clearConcepts } from './concepts'
 import type { ReadingState } from '@shared/reading'
+import { forgetPageReadingOutputs } from './pageEvidence'
 
 // 内置浏览器（v0.6.0，设计见 docs/design/v0.6-browser-and-capture.md §3.1）：
 //   - 每个标签页是一个 WebContentsView（Electron 推荐的嵌入方式），叠放在工作区左栏的占位区域上
@@ -41,6 +42,8 @@ interface Tab {
   scope: string
   /** 框选身份每次主框架导航都失效，不干扰课程的媒体会话。 */
   captureScope: string
+  /** Main-owned document lifetime; hash/history navigation retains pixels. */
+  pageScope: string
   course: CourseState
   pendingSeek: { t: number; play: boolean; url: string } | null
   reading: ReadingState | null
@@ -246,7 +249,9 @@ function createTab(url: string, opts: { incognito?: boolean; activate?: boolean 
   const view = new WebContentsView({
     webPreferences: {
       session: ses,
-      preload: join(__dirname, '../preload/browser.js'),
+      // This service may be emitted into out/main/chunks. The application root
+      // is stable in development and in app.asar, as for the compiled workers.
+      preload: join(app.getAppPath(), 'out', 'preload', 'browser.js'),
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
@@ -273,6 +278,7 @@ function createTab(url: string, opts: { incognito?: boolean; activate?: boolean 
     media: null,
     scope: newId(),
     captureScope: newId(),
+    pageScope: newId(),
     course: initialCourse(),
     pendingSeek: null,
     reading: null,
@@ -320,6 +326,10 @@ function createTab(url: string, opts: { incognito?: boolean; activate?: boolean 
     }
   })
   wc.on('did-navigate', (_e, url) => {
+    // An aborted navigation can leave the old document and its generated
+    // pixels alive. Retire its provenance only after a new document commits.
+    t.pageScope = newId()
+    forgetPageReadingOutputs(t.id)
     t.navigating = false
     t.hasPassword = false
     t.committedUrl = url
@@ -408,6 +418,7 @@ export function openTab(input: string, opts: { incognito?: boolean; activate?: b
 }
 
 export function closeTab(id: string): void {
+  forgetPageReadingOutputs(id)
   const t = tabs.get(id)
   if (!t) return
   readingReset?.(t.id)
@@ -471,7 +482,8 @@ function redirectExternal(t: Tab, url: string): boolean {
 export async function openExternalTab(id: string): Promise<void> {
   const t = getTab(id),
     url = t?.loginBlocked?.url ?? t?.externalNotice?.url ?? (t ? tabUrl(t) : '')
-  if (!/^https?:\/\//i.test(url)) throw new Error(tr('只能在系统浏览器中打开网页网址', 'Only web addresses can be opened in the system browser'))
+  if (!/^https?:\/\//i.test(url))
+    throw new Error(tr('只能在系统浏览器中打开网页网址', 'Only web addresses can be opened in the system browser'))
   await shell.openExternal(url)
 }
 export function dismissLogin(id: string): void {

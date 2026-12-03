@@ -1,0 +1,2043 @@
+{
+  "version": 1,
+  "description": "积微检索评测题集：自制虚构样本库上的 150 题，金标准为来源名 + 必须命中的原文片段。",
+  "questions": [
+    {
+      "id": "Q001",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "星桥计划的主桥全长是多少米？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "主桥全长 1260 米"
+        }
+      ]
+    },
+    {
+      "id": "Q002",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "星桥计划由哪两家单位联合发起？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "由青岚科技与雾港市交通局联合发起"
+        }
+      ]
+    },
+    {
+      "id": "Q003",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "谁负责潮间带生态与萤火虫栖息地保护？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "环境评估负责人：林栖梧"
+        }
+      ]
+    },
+    {
+      "id": "Q004",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "星桥的设计寿命是多少年？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "设计寿命 120 年"
+        }
+      ]
+    },
+    {
+      "id": "Q005",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "星桥计划的项目总预算是多少？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "项目总预算 6.8 亿元"
+        }
+      ]
+    },
+    {
+      "id": "Q006",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "雾港市年平均降雨量是多少毫米？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "年平均降雨量为 1680 毫米"
+        }
+      ]
+    },
+    {
+      "id": "Q007",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "栖霞公园地下的调蓄池容积有多大？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "容积 18 万立方米"
+        }
+      ]
+    },
+    {
+      "id": "Q008",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "白鹭河沿岸要恢复多长的生态缓坡？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "恢复 12 公里的生态缓坡"
+        }
+      ]
+    },
+    {
+      "id": "Q009",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "雾港水系规划的总投资是多少？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "规划总投资 214 亿元"
+        }
+      ]
+    },
+    {
+      "id": "Q010",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "第二季度技术评审会在哪个会议室召开？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "“观潮”会议室"
+        }
+      ]
+    },
+    {
+      "id": "Q011",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "技术评审会议的记录人是谁？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "记录人：韩若澄"
+        }
+      ]
+    },
+    {
+      "id": "Q012",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "评审会最终采用了哪种升降方案？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "会议决定采用方案 A 液压顶升"
+        }
+      ]
+    },
+    {
+      "id": "Q013",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "雾港的萤火虫俗名叫什么？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "雾灯萤"
+        }
+      ]
+    },
+    {
+      "id": "Q014",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "《雾港夜话》第十二期的主持人是谁？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "主持人苏晚晴"
+        }
+      ]
+    },
+    {
+      "id": "Q015",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "夜数萤活动的报名截止日期是哪天？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "报名截止日期是六月三十日"
+        }
+      ]
+    },
+    {
+      "id": "Q016",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "海藻电池的负极用的是什么材料？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "负极为锌片"
+        }
+      ]
+    },
+    {
+      "id": "Q017",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "海藻电池实验的导师叫什么名字？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "导师温以宁"
+        }
+      ]
+    },
+    {
+      "id": "Q018",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "What is the spin rate of the Halcyon greenhouse module?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "3.1 rpm"
+        }
+      ]
+    },
+    {
+      "id": "Q019",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "Which dwarf wheat cultivar performed best in the orbital greenhouse?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "Apogee-7"
+        }
+      ]
+    },
+    {
+      "id": "Q020",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "What substrate do the orbital greenhouse crops grow in?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "porous ceramic substrate called arcillite"
+        }
+      ]
+    },
+    {
+      "id": "Q021",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "Who is the logkeeper of Aurora Station?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Logkeeper: Dr. Imogen Vale"
+        }
+      ]
+    },
+    {
+      "id": "Q022",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "What was the dominant emission line in the first aurora spectrum?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Dominant emission line at 557.7 nm"
+        }
+      ]
+    },
+    {
+      "id": "Q023",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "How long was the snowcat crossing to Aurora Station?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "14-hour snowcat crossing"
+        }
+      ]
+    },
+    {
+      "id": "Q024",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "What is the maximum deck height allowed by the tide scheduler?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "MAX_DECK_HEIGHT_M = 9.8"
+        }
+      ]
+    },
+    {
+      "id": "Q025",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "What default clearance above the tide does plan_lift use?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "clearance_m: float = 3.5"
+        }
+      ]
+    },
+    {
+      "id": "Q026",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "What is the hydraulic pressure floor in LiftCoordinator?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "PRESSURE_FLOOR_BAR = 182"
+        }
+      ]
+    },
+    {
+      "id": "Q027",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "设备台账里液压密封件检测台存放在哪里？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "液压密封件检测台"
+        }
+      ]
+    },
+    {
+      "id": "Q028",
+      "category": "single_hop",
+      "lang": "zh",
+      "query": "盐雾试验箱的责任人是谁？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "盐雾试验箱"
+        }
+      ]
+    },
+    {
+      "id": "Q029",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "Which vendor supplies the hydraulic cylinder set?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Hydraulic cylinder set"
+        }
+      ]
+    },
+    {
+      "id": "Q030",
+      "category": "single_hop",
+      "lang": "en",
+      "query": "How much is budgeted for salt-fog corrosion sensors?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Salt-fog corrosion sensors"
+        }
+      ]
+    },
+    {
+      "id": "Q031",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "负责萤火虫保护的那位负责人，在播客里说 2025 年夏季统计到多少只成虫？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "环境评估负责人：林栖梧"
+        },
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "1840 只成虫"
+        }
+      ]
+    },
+    {
+      "id": "Q032",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "星桥桥面的最低高度在项目章程和调度代码里分别是怎么规定的？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "4.2 米至 9.8 米"
+        },
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "MIN_DECK_HEIGHT_M = 4.2"
+        }
+      ]
+    },
+    {
+      "id": "Q033",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "评审会要求桥面冻结的风速，在调度代码里对应哪个常量？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "每小时 75 公里"
+        },
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "WIND_FREEZE_KMH = 75"
+        }
+      ]
+    },
+    {
+      "id": "Q034",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "M3 里程碑为什么推迟？推迟到了哪一天？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "推迟到 2026-08-30"
+        },
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "2000 小时的防盐雾测试"
+        }
+      ]
+    },
+    {
+      "id": "Q035",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "章程对施工照明的要求和生态议题的会议结论一致吗？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "590 纳米以上的琥珀色光源"
+        },
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "施工照明已全部改为琥珀色光源"
+        }
+      ]
+    },
+    {
+      "id": "Q036",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "海藻电池用的褐藻来自哪条河，这条河的流域在水系规划里以什么为主？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "白鹭河口的人工养殖区"
+        },
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "白鹭河流域以"
+        }
+      ]
+    },
+    {
+      "id": "Q037",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "章程里的静默期和 tide_scheduler 的 QUIET_HOURS 是否一致？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "每天 23:00 至次日 05:00"
+        },
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "QUIET_HOURS = (23, 5)"
+        }
+      ]
+    },
+    {
+      "id": "Q038",
+      "category": "multi_hop",
+      "lang": "en",
+      "query": "Who leads tide_scheduler development, and which version fixed the midnight quiet-hours bug?",
+      "need": "all",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "软件负责人：Marcus Ellery"
+        },
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "v2.3.1 修复了跨午夜静默期判断错误"
+        }
+      ]
+    },
+    {
+      "id": "Q039",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "tide_scheduler v2.3.1 的热修复预算是多少，它修复了什么问题？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "tide_scheduler v2.3.1 hotfix"
+        },
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "修复了跨午夜静默期判断错误"
+        }
+      ]
+    },
+    {
+      "id": "Q040",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "繁殖季期间，播客说桥面路灯调暗到多少？评审会又决定暂停什么作业？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "调暗到百分之二十"
+        },
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "暂停夜间打桩作业"
+        }
+      ]
+    },
+    {
+      "id": "Q041",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "章程里的生态补偿科目编码，在 2026 预算表中对应哪一项？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "生态补偿为 BX-441"
+        },
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Firefly habitat compensation"
+        }
+      ]
+    },
+    {
+      "id": "Q042",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "章程里结构工程的科目编码在预算表中对应什么条目和金额？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "结构工程为 BX-4410"
+        },
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Pier concrete pouring"
+        }
+      ]
+    },
+    {
+      "id": "Q043",
+      "category": "multi_hop",
+      "lang": "en",
+      "query": "Compare the rare red aurora line logged after summer with the red LED wavelength used in the orbital greenhouse.",
+      "need": "all",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "rare red line at 630.0 nm"
+        },
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "70 percent red at 660 nm"
+        }
+      ]
+    },
+    {
+      "id": "Q044",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "台账里顾长庚负责的液压密封件检测台，和章程中哪一条风险有关？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "液压密封件检测台"
+        },
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "密封件供应商只有一家"
+        }
+      ]
+    },
+    {
+      "id": "Q045",
+      "category": "multi_hop",
+      "lang": "zh",
+      "query": "雾港的咸潮期和星桥大雾季节施工限制分别在哪几个月？",
+      "need": "all",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "每年十二月至次年三月为咸潮期"
+        },
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "每年 11 月至次年 2 月只能夜间作业"
+        }
+      ]
+    },
+    {
+      "id": "Q046",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "XJ-0177 是什么设备？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "琥珀色施工灯组"
+        }
+      ]
+    },
+    {
+      "id": "Q047",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "XJ-017 是什么设备？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "液压密封件检测台"
+        }
+      ]
+    },
+    {
+      "id": "Q048",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "XJ-0177 存放在哪里？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "南塔冷库"
+        }
+      ]
+    },
+    {
+      "id": "Q049",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "XJ-017 最近一次检修是什么时候？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "液压密封件检测台"
+        }
+      ]
+    },
+    {
+      "id": "Q050",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "XJ-118 现在是什么状态？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "潮位传感器"
+        }
+      ]
+    },
+    {
+      "id": "Q051",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "预算科目 BX-441 对应什么支出？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "生态补偿为 BX-441"
+        }
+      ]
+    },
+    {
+      "id": "Q052",
+      "category": "number_id",
+      "lang": "en",
+      "query": "What is budget line BX-4410 in the 2026 budget sheet?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Pier concrete pouring"
+        }
+      ]
+    },
+    {
+      "id": "Q053",
+      "category": "number_id",
+      "lang": "en",
+      "query": "What does budget code BX-4415 cover?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Hydraulic cylinder set"
+        }
+      ]
+    },
+    {
+      "id": "Q054",
+      "category": "number_id",
+      "lang": "en",
+      "query": "What does error code TS-E404 mean?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "TS-E404 tide gauge silent"
+        }
+      ]
+    },
+    {
+      "id": "Q055",
+      "category": "number_id",
+      "lang": "en",
+      "query": "What does error TS-E40 mean in the tide scheduler?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "TS-E40 hydraulic pressure below floor"
+        }
+      ]
+    },
+    {
+      "id": "Q056",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "tide_scheduler v2.3.1 修复了什么问题？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "修复了跨午夜静默期判断错误"
+        }
+      ]
+    },
+    {
+      "id": "Q057",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "行动项 A-02 是什么？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "发布 tide_scheduler v2.3.2"
+        }
+      ]
+    },
+    {
+      "id": "Q058",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "行动项 A-04 的负责人是谁？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "与财政局确认第三笔拨款"
+        }
+      ]
+    },
+    {
+      "id": "Q059",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "风险 R-12 指的是什么？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "风险 R-12"
+        }
+      ]
+    },
+    {
+      "id": "Q060",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "风险 R-19 的交付周期有多长？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "交付周期长达 26 周"
+        }
+      ]
+    },
+    {
+      "id": "Q061",
+      "category": "number_id",
+      "lang": "en",
+      "query": "What is stored under batch code SA-2203?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "SA-2203"
+        }
+      ]
+    },
+    {
+      "id": "Q062",
+      "category": "number_id",
+      "lang": "en",
+      "query": "What happened to lichen chamber LC-3 on 2026-05-02?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Humidity drift reduced to 0.4 percent per day"
+        }
+      ]
+    },
+    {
+      "id": "Q063",
+      "category": "number_id",
+      "lang": "en",
+      "query": "What is the amount for budget code SW-0230?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "tide_scheduler v2.3 maintenance"
+        }
+      ]
+    },
+    {
+      "id": "Q064",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "褐藻样本的批次编号以什么开头？举个例子。",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "ZA-0412"
+        }
+      ]
+    },
+    {
+      "id": "Q065",
+      "category": "number_id",
+      "lang": "zh",
+      "query": "灰石泵站扩建后排涝能力是每秒多少立方米？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "每秒 140 立方米"
+        }
+      ]
+    },
+    {
+      "id": "Q066",
+      "category": "negation",
+      "lang": "zh",
+      "query": "哪些事项不在星桥计划的范围内？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "旧渡轮码头的拆除"
+        }
+      ]
+    },
+    {
+      "id": "Q067",
+      "category": "negation",
+      "lang": "zh",
+      "query": "升降方案 B 为什么没有被采用？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "方案 B 因在盐雾环境下齿面腐蚀风险过高而被否决"
+        }
+      ]
+    },
+    {
+      "id": "Q068",
+      "category": "negation",
+      "lang": "zh",
+      "query": "方案 C 被否决的原因是什么？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "方案 C 因无法满足 11 分钟内完成升降的要求而被否决"
+        }
+      ]
+    },
+    {
+      "id": "Q069",
+      "category": "negation",
+      "lang": "zh",
+      "query": "评审会没有批准哪项申请？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "会议没有批准在潮间带设置临时码头的申请"
+        }
+      ]
+    },
+    {
+      "id": "Q070",
+      "category": "negation",
+      "lang": "zh",
+      "query": "水系规划白皮书不适用于哪些地区或项目？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "鹿鸣岛和海上风电场"
+        }
+      ]
+    },
+    {
+      "id": "Q071",
+      "category": "negation",
+      "lang": "zh",
+      "query": "机动车道有透水铺装的强制比例要求吗？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "机动车道不作强制要求"
+        }
+      ]
+    },
+    {
+      "id": "Q072",
+      "category": "negation",
+      "lang": "zh",
+      "query": "林栖梧说他们并不打算做什么？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "并不打算人工放养萤火虫"
+        }
+      ]
+    },
+    {
+      "id": "Q073",
+      "category": "negation",
+      "lang": "zh",
+      "query": "为什么不能用海带直接晒干磨粉代替海藻酸钠？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "杂质中的碘会腐蚀锌片"
+        }
+      ]
+    },
+    {
+      "id": "Q074",
+      "category": "negation",
+      "lang": "zh",
+      "query": "不加甘油的对照组结果怎么样？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "不加甘油的对照组在零下 5 度放置一夜后全部失效"
+        }
+      ]
+    },
+    {
+      "id": "Q075",
+      "category": "negation",
+      "lang": "en",
+      "query": "Why is soil not used in the orbital greenhouse?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "dust becomes an inhalation hazard"
+        }
+      ]
+    },
+    {
+      "id": "Q076",
+      "category": "negation",
+      "lang": "en",
+      "query": "Which drone must not be flown at Aurora Station?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Petrel-2 has a cracked propeller"
+        }
+      ]
+    },
+    {
+      "id": "Q077",
+      "category": "negation",
+      "lang": "en",
+      "query": "When are hydraulic pump self tests not allowed?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "pump self tests are forbidden during quiet hours"
+        }
+      ]
+    },
+    {
+      "id": "Q078",
+      "category": "negation",
+      "lang": "zh",
+      "query": "桥面因大风冻结时，可以人工解锁吗？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "不允许人工越权解锁"
+        }
+      ]
+    },
+    {
+      "id": "Q079",
+      "category": "negation",
+      "lang": "en",
+      "query": "Which budget item was rejected?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Night-shift amber lighting rental"
+        }
+      ]
+    },
+    {
+      "id": "Q080",
+      "category": "negation",
+      "lang": "zh",
+      "query": "在潮间带保护区，水系工程不得做什么？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "不得填埋潮沟"
+        }
+      ]
+    },
+    {
+      "id": "Q081",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "M2 里程碑计划什么时候完成？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "初步设计评审通过"
+        }
+      ]
+    },
+    {
+      "id": "Q082",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "2027 年 9 月计划完成哪个里程碑？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "桥面合龙"
+        }
+      ]
+    },
+    {
+      "id": "Q083",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "星桥计划什么时候试运行和验收？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "试运行与验收"
+        }
+      ]
+    },
+    {
+      "id": "Q084",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "下一次技术评审会议什么时候召开？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "2026 年 7 月 22 日召开"
+        }
+      ]
+    },
+    {
+      "id": "Q085",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "第二季度技术评审会是哪天开的？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "2026 年 4 月 15 日 14:00"
+        }
+      ]
+    },
+    {
+      "id": "Q086",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "海藻电池第二次实验是哪天做的，结果如何？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "2026 年 4 月 22 日改用 0.3 毫米厚的锌箔"
+        }
+      ]
+    },
+    {
+      "id": "Q087",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "海藻电池第一次实验是什么时候做的？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "2026 年 3 月 4 日第一次组装"
+        }
+      ]
+    },
+    {
+      "id": "Q088",
+      "category": "temporal",
+      "lang": "en",
+      "query": "What happened at Aurora Station on 2026-02-14?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Wind gusts peaked at 118 km/h"
+        }
+      ]
+    },
+    {
+      "id": "Q089",
+      "category": "temporal",
+      "lang": "en",
+      "query": "When did aurora observations resume after the midnight sun season?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Aurora observations resumed"
+        }
+      ]
+    },
+    {
+      "id": "Q090",
+      "category": "temporal",
+      "lang": "en",
+      "query": "What was recorded at Aurora Station in late March 2026?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Kp index 7"
+        }
+      ]
+    },
+    {
+      "id": "Q091",
+      "category": "temporal",
+      "lang": "en",
+      "query": "When was the orbital greenhouse botany lecture given?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "2026-03-18"
+        }
+      ]
+    },
+    {
+      "id": "Q092",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "第一阶段（2026—2028）要建成哪些工程？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "建成栖霞公园调蓄池和灰石泵站扩建工程"
+        }
+      ]
+    },
+    {
+      "id": "Q093",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "到 2035 年，城区内涝点的目标是多少处？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "减少到 5 处以内"
+        }
+      ]
+    },
+    {
+      "id": "Q094",
+      "category": "temporal",
+      "lang": "en",
+      "query": "What did the June 30 mid-season review at Aurora Station report?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Total aurora spectra collected: 64"
+        }
+      ]
+    },
+    {
+      "id": "Q095",
+      "category": "temporal",
+      "lang": "zh",
+      "query": "每年几月到几月是萤火虫繁殖季，桥面路灯会调暗？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "每年六月到八月的繁殖季"
+        }
+      ]
+    },
+    {
+      "id": "Q096",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "她的单笔审批上限是多少？",
+      "prev": "星桥计划的总负责人是谁？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "单笔审批上限为 480 万元"
+        }
+      ]
+    },
+    {
+      "id": "Q097",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "它需要补做多少小时的测试？",
+      "prev": "评审会决定采用哪种升降方案？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "2000 小时的防盐雾测试"
+        }
+      ]
+    },
+    {
+      "id": "Q098",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "它的幼虫生活在哪里？",
+      "prev": "播客里谈到的雾港萤火虫叫什么？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "幼虫生活在半咸水的芦苇丛里"
+        }
+      ]
+    },
+    {
+      "id": "Q099",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "要加多少甘油？",
+      "prev": "海藻电池用什么做凝胶电解质？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "加入 8% 甘油"
+        }
+      ]
+    },
+    {
+      "id": "Q100",
+      "category": "follow_up",
+      "lang": "en",
+      "query": "What was the drift before that?",
+      "prev": "Who recalibrated lichen chamber LC-3?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "humidity drift of 6 percent per day"
+        }
+      ]
+    },
+    {
+      "id": "Q101",
+      "category": "follow_up",
+      "lang": "en",
+      "query": "And what about tomatoes?",
+      "prev": "Which crops grow best in the Halcyon greenhouse?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "Tomatoes flowered but set almost no fruit"
+        }
+      ]
+    },
+    {
+      "id": "Q102",
+      "category": "follow_up",
+      "lang": "en",
+      "query": "How long is the photoperiod?",
+      "prev": "What is the LED lighting recipe in the orbital greenhouse?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "Photoperiod is 16 hours on, 8 hours off"
+        }
+      ]
+    },
+    {
+      "id": "Q103",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "它的水质目标是什么？",
+      "prev": "白鹭河流域的规划重点是什么？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "从 V 类提升到 III 类"
+        }
+      ]
+    },
+    {
+      "id": "Q104",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "现在的排涝能力是多少？",
+      "prev": "灰石河流域怎么规划？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "每秒 85 立方米"
+        }
+      ]
+    },
+    {
+      "id": "Q105",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "它现在是什么状态，由谁负责？",
+      "prev": "XJ-0177 是什么设备？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "琥珀色施工灯组"
+        }
+      ]
+    },
+    {
+      "id": "Q106",
+      "category": "follow_up",
+      "lang": "en",
+      "query": "When does it return None?",
+      "prev": "What does plan_lift do in the tide scheduler?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "Returns None when the deck has to be frozen"
+        }
+      ]
+    },
+    {
+      "id": "Q107",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "截止日期是什么时候？",
+      "prev": "行动项 A-03 是什么？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "完成萤火虫栖息地夏季样线调查"
+        }
+      ]
+    },
+    {
+      "id": "Q108",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "第一个风险具体是什么？",
+      "prev": "星桥计划有哪些主要风险？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "风险 R-07"
+        }
+      ]
+    },
+    {
+      "id": "Q109",
+      "category": "follow_up",
+      "lang": "en",
+      "query": "What replaced it?",
+      "prev": "What happened to generator G2 at Aurora Station?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "replaced by a new unit G3"
+        }
+      ]
+    },
+    {
+      "id": "Q110",
+      "category": "follow_up",
+      "lang": "zh",
+      "query": "他要聊什么话题？",
+      "prev": "《雾港夜话》下期请的嘉宾是谁？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "桥墩在淤泥里怎么打桩"
+        }
+      ]
+    },
+    {
+      "id": "Q111",
+      "category": "table_tail",
+      "lang": "zh",
+      "query": "设备台账中 XJ-0179 是什么设备？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "备用潮位浮标"
+        }
+      ]
+    },
+    {
+      "id": "Q112",
+      "category": "table_tail",
+      "lang": "zh",
+      "query": "设备台账里备用潮位浮标放在哪里？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "西堤临时库"
+        }
+      ]
+    },
+    {
+      "id": "Q113",
+      "category": "table_tail",
+      "lang": "en",
+      "query": "What is the last line item in the 2026 budget sheet?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Contingency reserve"
+        }
+      ]
+    },
+    {
+      "id": "Q114",
+      "category": "table_tail",
+      "lang": "en",
+      "query": "How much is the contingency reserve and what is its status?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Contingency reserve"
+        }
+      ]
+    },
+    {
+      "id": "Q115",
+      "category": "table_tail",
+      "lang": "en",
+      "query": "What is budget code CR-9999?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Contingency reserve"
+        }
+      ]
+    },
+    {
+      "id": "Q116",
+      "category": "table_tail",
+      "lang": "zh",
+      "query": "里程碑 M6 的计划完成日期是哪天？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "2027-12-18"
+        }
+      ]
+    },
+    {
+      "id": "Q117",
+      "category": "table_tail",
+      "lang": "zh",
+      "query": "行动项 A-05 是什么，谁负责？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "更新项目风险登记册"
+        }
+      ]
+    },
+    {
+      "id": "Q118",
+      "category": "table_tail",
+      "lang": "zh",
+      "query": "XJ-0178 是什么设备？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "XJ-0178"
+        }
+      ]
+    },
+    {
+      "id": "Q119",
+      "category": "table_tail",
+      "lang": "en",
+      "query": "What is Sensors line item 60 and who is the vendor?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Sensors line item 60"
+        }
+      ]
+    },
+    {
+      "id": "Q120",
+      "category": "table_tail",
+      "lang": "en",
+      "query": "What is budget code GN-1767?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Software line item 59"
+        }
+      ]
+    },
+    {
+      "id": "Q121",
+      "category": "table_tail",
+      "lang": "zh",
+      "query": "XJ-180 由谁负责？",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "XJ-180"
+        }
+      ]
+    },
+    {
+      "id": "Q122",
+      "category": "table_tail",
+      "lang": "en",
+      "query": "What is the heating set point when Aurora Station enters hibernation mode?",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "heating set point lowered to 5 C"
+        }
+      ]
+    },
+    {
+      "id": "Q123",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "咸潮",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "为咸潮期"
+        }
+      ]
+    },
+    {
+      "id": "Q124",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "甘油",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "甘油"
+        }
+      ]
+    },
+    {
+      "id": "Q125",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "芦苇",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "芦苇丛"
+        },
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "种植芦苇"
+        }
+      ]
+    },
+    {
+      "id": "Q126",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "锌片",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "锌片"
+        }
+      ]
+    },
+    {
+      "id": "Q127",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "雾灯",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "雾灯萤"
+        }
+      ]
+    },
+    {
+      "id": "Q128",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "泵站",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "灰石泵站"
+        }
+      ]
+    },
+    {
+      "id": "Q129",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "合龙",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "桥面合龙"
+        }
+      ]
+    },
+    {
+      "id": "Q130",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "否决",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "被否决"
+        }
+      ]
+    },
+    {
+      "id": "Q131",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "盐雾",
+      "need": "any",
+      "gold": [
+        {
+          "source": "2026Q2技术评审会议纪要.docx",
+          "snippet": "防盐雾测试"
+        },
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "防盐雾测试"
+        },
+        {
+          "source": "设备台账.csv",
+          "snippet": "盐雾试验箱"
+        }
+      ]
+    },
+    {
+      "id": "Q132",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "浮标",
+      "need": "any",
+      "gold": [
+        {
+          "source": "设备台账.csv",
+          "snippet": "备用潮位浮标"
+        }
+      ]
+    },
+    {
+      "id": "Q133",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "褐藻",
+      "need": "any",
+      "gold": [
+        {
+          "source": "康奈尔笔记：海藻电池实验",
+          "snippet": "褐藻"
+        }
+      ]
+    },
+    {
+      "id": "Q134",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "渡轮",
+      "need": "any",
+      "gold": [
+        {
+          "source": "星桥计划章程.md",
+          "snippet": "渡轮"
+        }
+      ]
+    },
+    {
+      "id": "Q135",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "缓坡",
+      "need": "any",
+      "gold": [
+        {
+          "source": "雾港水系规划白皮书.pdf",
+          "snippet": "生态缓坡"
+        }
+      ]
+    },
+    {
+      "id": "Q136",
+      "category": "short_zh",
+      "lang": "zh",
+      "query": "调暗",
+      "need": "any",
+      "gold": [
+        {
+          "source": "播客第12期-城市里的萤火虫.srt",
+          "snippet": "调暗到百分之二十"
+        }
+      ]
+    },
+    {
+      "id": "Q137",
+      "category": "english_term",
+      "lang": "en",
+      "query": "arcillite",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "arcillite"
+        }
+      ]
+    },
+    {
+      "id": "Q138",
+      "category": "english_term",
+      "lang": "en",
+      "query": "transpiration water recycling",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "recovers 93 percent of the water"
+        }
+      ]
+    },
+    {
+      "id": "Q139",
+      "category": "english_term",
+      "lang": "en",
+      "query": "far-red LED",
+      "need": "any",
+      "gold": [
+        {
+          "source": "Cornell notes: Orbital Greenhouse Botany",
+          "snippet": "10 percent far-red"
+        }
+      ]
+    },
+    {
+      "id": "Q140",
+      "category": "english_term",
+      "lang": "en",
+      "query": "anemometer",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "anemometer cup assembly"
+        }
+      ]
+    },
+    {
+      "id": "Q141",
+      "category": "english_term",
+      "lang": "en",
+      "query": "magnetometer geomagnetic disturbance",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "geomagnetic disturbance"
+        }
+      ]
+    },
+    {
+      "id": "Q142",
+      "category": "english_term",
+      "lang": "en",
+      "query": "snow algae",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "snow algae"
+        }
+      ]
+    },
+    {
+      "id": "Q143",
+      "category": "english_term",
+      "lang": "en",
+      "query": "Halden spectrometer",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Halden spectrometer"
+        }
+      ]
+    },
+    {
+      "id": "Q144",
+      "category": "english_term",
+      "lang": "en",
+      "query": "clamp_deck_height",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "def clamp_deck_height"
+        }
+      ]
+    },
+    {
+      "id": "Q145",
+      "category": "english_term",
+      "lang": "en",
+      "query": "LiftCoordinator audit trail",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "keeps an audit trail"
+        }
+      ]
+    },
+    {
+      "id": "Q146",
+      "category": "english_term",
+      "lang": "en",
+      "query": "harmonic forecast",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "harmonic forecast"
+        }
+      ]
+    },
+    {
+      "id": "Q147",
+      "category": "english_term",
+      "lang": "en",
+      "query": "should_freeze",
+      "need": "any",
+      "gold": [
+        {
+          "source": "tide_scheduler.py",
+          "snippet": "def should_freeze"
+        }
+      ]
+    },
+    {
+      "id": "Q148",
+      "category": "english_term",
+      "lang": "en",
+      "query": "Harbor Hydraulics",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Harbor Hydraulics"
+        }
+      ]
+    },
+    {
+      "id": "Q149",
+      "category": "english_term",
+      "lang": "en",
+      "query": "Greenreed Ecology",
+      "need": "any",
+      "gold": [
+        {
+          "source": "budget-2026.xlsx",
+          "snippet": "Greenreed Ecology"
+        }
+      ]
+    },
+    {
+      "id": "Q150",
+      "category": "english_term",
+      "lang": "en",
+      "query": "midnight sun",
+      "need": "any",
+      "gold": [
+        {
+          "source": "field-log-aurora-station.txt",
+          "snippet": "Midnight sun season begins"
+        }
+      ]
+    }
+  ]
+}

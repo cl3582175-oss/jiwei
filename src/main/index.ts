@@ -1,3 +1,9 @@
+import { registerHealthCheckJob } from './services/knowledgeHealth/checks'
+import { installKnowledgeLifecycle } from './services/knowledgeHealth/lifecycle'
+import { registerTrendSampling } from './services/knowledgeHealth/trends'
+import { listVaults } from './services/vaults'
+import { getSqlite } from './db'
+import { initializeVaultRegistry } from './services/vaults'
 import { backfillNotePrivacy } from './services/notePrivacy'
 import { cleanupDrafts, observeAttachmentChanges } from './services/attachments'
 import { getMainWindow, setMainWindow } from './mainWindow'
@@ -23,7 +29,7 @@ import { applyNativeTheme, getSettings } from './services/settings'
 import { registerProtocol, registerSchemePrivileges, collectGarbage } from './services/assets'
 import { autoBackup } from './services/backup'
 import { flushAll, pruneRevisions, rebuildNoteImageReferences } from './services/docs'
-import { requestRendererFlush } from './lifecycle'
+import { createSessionEndQuitGuard, guardRendererWindowClose } from './lifecycle'
 import { ensureIdentity } from './services/device'
 import { registerJobKinds } from './services/jobKinds'
 import { startSourceUpgrade, stopSourceUpgrade } from './services/sourceUpgrade'
@@ -43,8 +49,11 @@ import { nextOffPeak } from '@shared/inbox'
 import { reconcilePeopleReferences } from './services/people'
 import { emit } from './events'
 import { registerIndexJob, requestIndex } from './services/ai/indexer'
+import { configureInstalledIngest } from './services/ai/ingestIndex'
+import { currentRepresentationVault } from './services/ai/requestReader'
 import { refreshStatus, shutdown as shutdownEmbedding } from './services/ai/embedding'
 import { stopAll as stopChats } from './services/ai/chat'
+import { chatStorage } from './services/ai/chatStorage'
 import { startServe, stopServe } from './services/mcp/serve'
 import { closeAllMcp } from './services/mcp/client'
 import { stopCallbackServer } from './services/mcp/oauth'
@@ -92,6 +101,12 @@ app.on('open-url', (e, url) => {
   handleDeepLink(url)
 })
 
+// 终端退出后仍保留文件日志，避免错误处理再次写入已断开的控制台。
+const disableConsoleLogging = (): void => {
+  log.transports.console.level = false
+}
+process.stdout.on('error', disableConsoleLogging)
+process.stderr.on('error', disableConsoleLogging)
 log.initialize()
 // 只记录不弹窗：退出过程中的偶发错误不能用对话框阻塞退出
 log.errorHandler.startCatching({ showDialog: false })
@@ -131,6 +146,7 @@ function createWindow(): void {
 
   setMainWindow(win)
   attachResidency(win)
+  guardRendererWindowClose(win, () => quitGuard.authorized())
   win.on('closed', () => {
     void stopPhoneUpload()
   })
@@ -160,6 +176,23 @@ function createWindow(): void {
   }
 }
 
+async function initializeRetrievalIndex(): Promise<void> {
+  const opened = currentRepresentationVault()
+  const ownsIndex = () => opened.connection.open && getSqlite() === opened.connection
+  while (ownsIndex()) {
+    try {
+      await configureInstalledIngest(opened)
+    } catch (error) {
+      // A settings change can arrive while the first window is opening.
+      // Retry with the new settings so unfinished families get recipes too.
+      if (error instanceof Error && error.message === 'EMBEDDING_CONFIGURATION_CHANGED') continue
+      throw error
+    }
+    if (ownsIndex()) await requestIndex()
+    return
+  }
+}
+
 const gotLock = app.requestSingleInstanceLock()
 if (!gotLock) app.quit()
 
@@ -183,6 +216,9 @@ app
 
     await initializeBackupSafety()
     await openDatabase()
+    initializeVaultRegistry()
+    chatStorage().recoverInterruptedOutputs()
+    installKnowledgeLifecycle(getSqlite(), listVaults().find((vault) => vault.active)!.id)
     resetProjectReaderSources()
     backfillNotePrivacy()
     await cleanupDrafts()
@@ -203,6 +239,7 @@ app
     const stopAttachmentEvents = observeAttachmentChanges()
     app.once('will-quit', stopAttachmentEvents)
     registerJobKinds()
+    registerHealthCheckJob()
     registerTaskJob()
     registerFeedJob()
     registerDailyJob()
@@ -230,6 +267,7 @@ app
     registerMistakeEntryGuards()
     registerMistakeJobs()
     reconcilePeopleReferences()
+    stopTrendSampling = registerTrendSampling()
     startJobs()
     startSourceUpgrade()
     void rebuildNoteImageReferences().catch((e) => log.warn('[note images] backfill failed', e))
@@ -245,8 +283,11 @@ app
         log.warn('[review] sync failed', e)
       }
     }, 3000)
-    // 向量模型已安装则补齐索引（例如上次退出时未完成的部分）
-    void refreshStatus().then((s) => s.state === 'ready' && requestIndex())
+    // 配置检索索引（无向量模型时为关键词索引）并补齐未完成的部分
+    void refreshStatus()
+      .catch(() => null)
+      .then(initializeRetrievalIndex)
+      .catch(() => log.warn('[index] ingestion configuration unavailable'))
     handleDeepLink(process.argv.find((a) => a.startsWith('jiwei://')))
 
     const maintenance = async (): Promise<void> => {
@@ -291,36 +332,34 @@ app.on('window-all-closed', () => {
 })
 
 // 退出前：让界面推送未保存的编辑 → 完成派生 → 关闭数据库
-let quitting = false
-app.on('before-quit', (e) => {
-  if (quitting) return
-  e.preventDefault()
-  quitting = true
-  void requestRendererFlush()
-    .catch(() => undefined)
-    .finally(async () => {
-      stopResidency()
-      stopCapture()
-      stopUpdates()
-      await stopPhoneUpload()
-      denyAll()
-      stopChats()
-      await Promise.all([stopServe(), closeAllMcp()]).catch(() => undefined)
-      stopCallbackServer()
-      stopMemoryLearning()
-      stopReminders()
-      shutdownEmbedding()
-      stopSourceUpgrade()
-      // Import checkpoints must settle before closing the database. Other legacy
-      // handlers may await noncancelable network work; they retain stopJobs semantics.
-      await stopJobsAndWait(['import.scan', 'import.run'])
-      stopMoss()
-      stopVoiceprint()
-      await Promise.all([backupOperation.stop(), cryptoOperation.stop()])
-      flushAll()
-      closeDatabase()
-      closeProfileDb()
-      clearRecordingKeys()
-      app.quit()
-    })
-})
+let stopTrendSampling = () => {}
+const quitGuard = createSessionEndQuitGuard(
+  async () => {
+    stopTrendSampling()
+    stopResidency()
+    stopCapture()
+    stopUpdates()
+    await stopPhoneUpload()
+    denyAll()
+    stopChats()
+    await Promise.all([stopServe(), closeAllMcp()]).catch(() => undefined)
+    stopCallbackServer()
+    stopMemoryLearning()
+    stopReminders()
+    shutdownEmbedding()
+    stopSourceUpgrade()
+    // Import checkpoints must settle before closing the database. Other legacy
+    // handlers may await noncancelable network work; they retain stopJobs semantics.
+    await stopJobsAndWait(['import.scan', 'import.run'])
+    stopMoss()
+    stopVoiceprint()
+    await Promise.all([backupOperation.stop(), cryptoOperation.stop()])
+    flushAll()
+    closeDatabase()
+    closeProfileDb()
+    clearRecordingKeys()
+    app.quit()
+  },
+  (error) => log.warn('[quit] session exit did not complete', error instanceof Error ? error.message : 'UNKNOWN')
+)
+app.on('before-quit', quitGuard.beforeQuit)

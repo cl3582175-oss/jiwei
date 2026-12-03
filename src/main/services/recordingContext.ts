@@ -10,6 +10,7 @@ import { listPeople } from './people'
 import { speakerBody, transcriptTime } from '@shared/recording'
 import type { EvidenceSentence } from '@shared/lens'
 import { getSettings } from './settings'
+import { canReadSource } from './attachmentsAccess'
 import zh from '../../renderer/src/i18n/zh-CN'
 import en from '../../renderer/src/i18n/en'
 
@@ -57,7 +58,7 @@ export function requireLensCloud(sourceId: string, identity = getDb()): void {
   if (getDb() !== identity) throw new Error(lensMessage('changed'))
   const source = identity.select().from(sources).where(eq(sources.id, sourceId)).get()
   if (!source || source.deletedAt) throw new Error(lensMessage('transcript'))
-  if (source.aiExcluded) throw new Error(lensMessage('local'))
+  if (source.aiExcluded || !canReadSource(sourceId, null)) throw new Error(lensMessage('local'))
 }
 export function lensSentences(sourceId: string): EvidenceSentence[] {
   const people = listPeople()

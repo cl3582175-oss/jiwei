@@ -30,6 +30,8 @@ export interface CardState {
   question: string
   /** 框选区域 / 视频画面的截图（PNG data URL） */
   image?: string
+  /** Main-owned browser frame retained for first-send/model-setup retries. */
+  browserCaptureId?: string
   /** 同时指向的其他块（笔记中跨段落选区） */
   extra?: Anchor[]
 }
