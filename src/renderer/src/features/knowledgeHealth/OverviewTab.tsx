@@ -91,11 +91,13 @@ export function OverviewTab({ scrollElement }: { scrollElement: HTMLDivElement |
   useEffect(() => {
     const reset = () => {
       operation.current?.abort()
+      operation.current = null
       setActionState({ busy: false, error: null, notice: null })
     }
     const stop = window.jiweiEvents.on('knowledge:invalidated', reset)
     return () => {
       operation.current?.abort()
+      operation.current = null
       stop()
     }
   }, [vaultId, scope])
@@ -104,8 +106,14 @@ export function OverviewTab({ scrollElement }: { scrollElement: HTMLDivElement |
     void client.cancelQueries({ queryKey: ['knowledgeHealth'] }, { revert: false })
     void client.resetQueries({ queryKey: ['knowledgeHealth'] })
   }
+  const reload = () => {
+    // Keep the current authorized rows visible while a submitted action settles.
+    void client.invalidateQueries({ queryKey: ['knowledgeHealth'] })
+  }
   const act = async <T,>(run: () => Promise<HealthResult<T>>, notice: string) => {
-    if (operation.current && !operation.current.signal.aborted && actionState.busy) return
+    // A ref, not render state, owns the in-flight operation. React can batch
+    // several clicks (or Enter repeats) before actionState.busy is observable.
+    if (operation.current) return
     const controller = new AbortController()
     operation.current = controller
     setActionState({ busy: true, error: null, notice: null })
@@ -113,11 +121,13 @@ export function OverviewTab({ scrollElement }: { scrollElement: HTMLDivElement |
       await healthRequest(controller.signal, run)
       if (operation.current !== controller) return
       setActionState({ busy: false, error: null, notice })
-      refresh()
+      reload()
     } catch (error) {
       if (controller.signal.aborted || operation.current !== controller) return
       setActionState({ busy: false, error: error instanceof Error ? error.message : 'INTERNAL', notice: null })
-      refresh()
+      reload()
+    } finally {
+      if (operation.current === controller) operation.current = null
     }
   }
   const filterChange = (patch: Partial<HealthFilters>, targetVault?: string) => {
@@ -222,6 +232,7 @@ export function OverviewTab({ scrollElement }: { scrollElement: HTMLDivElement |
             value={scope.type}
             onChange={(event) => {
               operation.current?.abort()
+              operation.current = null
               setActionState({ busy: false, error: null, notice: null })
               healthLocation.updateSession({
                 scope: { type: event.target.value === 'all-accessible' ? 'all-accessible' : 'current' },

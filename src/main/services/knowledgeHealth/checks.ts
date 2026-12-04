@@ -222,6 +222,18 @@ async function executeHealthCheck(input: HealthCheckJob, ctx: JobContext) {
   const actualTargets: SourceRef[] = [],
     unprocessed: { ref: SourceRef; reasonCode: string }[] = []
   const jobId = ctx.jobId
+  let lastNotification = 0,
+    notificationPending = false
+  const notifyProgress = (force = false) => {
+    const now = Date.now()
+    if (!force && now - lastNotification < 500) {
+      notificationPending = true
+      return
+    }
+    notificationPending = false
+    lastNotification = now
+    notifyHealthCommit('source', opened.vaultId)
+  }
   for (let batch = 0; batch < refs.length; batch += 200)
     for (const ref of refs.slice(batch, batch + 200)) {
       assertOwner(ref)
@@ -461,7 +473,7 @@ async function executeHealthCheck(input: HealthCheckJob, ctx: JobContext) {
             }
           })
           .immediate()
-        notifyHealthCommit('source', opened.vaultId)
+        notifyProgress()
         actualTargets.push(ref)
         if (observations.some((o) => o.value === null)) unprocessed.push({ ref, reasonCode: 'DETECTOR_UNAVAILABLE' })
         ctx.progress(actualTargets.length / refs.length)
@@ -470,6 +482,7 @@ async function executeHealthCheck(input: HealthCheckJob, ctx: JobContext) {
         evidence.release()
       }
     }
+  if (notificationPending) notifyProgress(true)
   return {
     vaultId: opened.vaultId,
     jobId,

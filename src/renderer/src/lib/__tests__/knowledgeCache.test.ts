@@ -58,10 +58,10 @@ it.each([
   expect(listener).toBeUndefined()
 })
 
-it('resets mounted health results on real review, job and source notifications without touching unrelated caches', async () => {
+it('refreshes mounted health results on real review, job and source notifications without clearing unrelated caches', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity } } })
   const listeners = new Map<keyof JiweiEvents, () => void>()
-  let resets = 0
+  let changes = 0
   const stop = subscribeKnowledgeCache(
     client,
     {
@@ -75,27 +75,50 @@ it('resets mounted health results on real review, job and source notifications w
     {
       onInvalidated: () => {},
       onHealthChange: () => {
-        resets++
+        changes++
       }
     }
   )
+  const settle = async () => {
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+  }
   client.setQueryData(['unrelated'], 'preserved')
   const key = ['knowledgeHealth', 'vault', 'detail']
-  const observer = new QueryObserver(client, { queryKey: key, queryFn: () => new Promise<never>(() => {}) })
+  let healthReads = 0
+  const observer = new QueryObserver(client, {
+    queryKey: key,
+    queryFn: async () => {
+      healthReads++
+      return 'new authorized title'
+    }
+  })
   const off = observer.subscribe(() => {})
-  const indexKey = ['source', 'source-id', 'index'],
-    indexObserver = new QueryObserver(client, { queryKey: indexKey, queryFn: () => new Promise<never>(() => {}) }),
-    offIndex = indexObserver.subscribe(() => {})
+  const indexKey = ['source', 'source-id', 'index']
+  let indexReads = 0
+  const indexObserver = new QueryObserver(client, {
+    queryKey: indexKey,
+    queryFn: async () => {
+      indexReads++
+      return { serving: 'ready' }
+    }
+  })
+  const offIndex = indexObserver.subscribe(() => {})
   for (const event of ['knowledgeHealth:changed', 'jobs:changed', 'sources:changed', 'notes:changed'] as const) {
     client.setQueryData(key, 'old authorized title')
     expect(observer.getCurrentResult().data).toBe('old authorized title')
     client.setQueryData(indexKey, { serving: 'ready' })
     expect(indexObserver.getCurrentResult().data).toEqual({ serving: 'ready' })
     listeners.get(event)!()
-    expect(observer.getCurrentResult().data).toBeUndefined()
-    expect(indexObserver.getCurrentResult().data).toBeUndefined()
+    expect(observer.getCurrentResult().data).toBe('old authorized title')
+    expect(indexObserver.getCurrentResult().data).toEqual({ serving: 'ready' })
+    await settle()
+    expect(healthReads).toBeGreaterThan(0)
+    expect(indexReads).toBeGreaterThan(0)
+    expect(observer.getCurrentResult().data).toBe('new authorized title')
+    expect(indexObserver.getCurrentResult().data).toEqual({ serving: 'ready' })
   }
-  expect(resets).toBe(4)
+  expect(changes).toBe(4)
   expect(client.getQueryData(['unrelated'])).toBe('preserved')
   stop()
   off()
@@ -104,42 +127,113 @@ it('resets mounted health results on real review, job and source notifications w
   expect(listeners.size).toBe(0)
 })
 
-it.each(['jobs:changed', 'knowledge:invalidated'] as const)(
-  'keeps a replacement health read pending without surfacing the retired read after %s',
-  async (event) => {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
-    let notify: (() => void) | undefined
-    const stop = subscribeKnowledgeCache(client, {
-      on: (name, listener) => {
-        if (name === event) notify = () => listener({ reason: 'authority_changed' } as never)
-        return () => {}
-      }
-    })
-    const key = ['knowledgeHealth', 'vault', 'detail'],
-      reads: { signal: AbortSignal; resolve: (data: string) => void }[] = [],
-      observer = new QueryObserver(client, {
-        queryKey: key,
-        queryFn: ({ signal }) => new Promise<string>((resolve) => reads.push({ signal, resolve }))
-      }),
-      unsubscribe = observer.subscribe(() => {})
-    try {
-      expect(reads).toHaveLength(1)
-      notify!()
-      expect(reads).toHaveLength(2)
-      expect(reads[0].signal.aborted).toBe(true)
-      reads[0].resolve('Retired graph')
-      await new Promise((resolve) => setImmediate(resolve))
-      expect(observer.getCurrentResult()).toMatchObject({ data: undefined, error: null, fetchStatus: 'fetching' })
-      reads[1].resolve('Current resolved graph')
-      await new Promise((resolve) => setImmediate(resolve))
-      expect(observer.getCurrentResult()).toMatchObject({ data: 'Current resolved graph', error: null })
-    } finally {
-      stop()
-      unsubscribe()
-      client.clear()
+it('coalesces a burst of health notifications without replacing the visible list with loading state', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity } } })
+  let notify: (() => void) | undefined
+  const stop = subscribeKnowledgeCache(client, {
+    on: (event, cb) => {
+      if (event === 'knowledgeHealth:changed') notify = () => cb({} as never)
+      return () => {}
     }
+  })
+  const key = ['knowledgeHealth', 'vault', 'sources']
+  let reads = 0
+  const observer = new QueryObserver(client, {
+    queryKey: key,
+    queryFn: async () => {
+      reads++
+      return 'new visible list'
+    }
+  })
+  const off = observer.subscribe(() => {})
+  client.setQueryData(key, 'current visible list')
+  try {
+    for (let index = 0; index < 100; index++) notify!()
+    expect(observer.getCurrentResult().data).toBe('current visible list')
+    for (let index = 0; index < 4; index++) await new Promise((resolve) => setImmediate(resolve))
+    expect(reads).toBeGreaterThan(0)
+    expect(reads).toBeLessThanOrEqual(2)
+    expect(observer.getCurrentResult().data).toBe('new visible list')
+  } finally {
+    stop()
+    off()
+    client.clear()
   }
-)
+})
+
+it('aborts and clears an in-flight health read after authority invalidation', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  let notify: (() => void) | undefined
+  const stop = subscribeKnowledgeCache(client, {
+    on: (name, listener) => {
+      if (name === 'knowledge:invalidated') notify = () => listener({ reason: 'authority_changed' } as never)
+      return () => {}
+    }
+  })
+  const key = ['knowledgeHealth', 'vault', 'detail'],
+    reads: { signal: AbortSignal; resolve: (data: string) => void }[] = [],
+    observer = new QueryObserver(client, {
+      queryKey: key,
+      queryFn: ({ signal }) => new Promise<string>((resolve) => reads.push({ signal, resolve }))
+    }),
+    unsubscribe = observer.subscribe(() => {})
+  try {
+    expect(reads).toHaveLength(1)
+    notify!()
+    expect(reads).toHaveLength(2)
+    expect(reads[0].signal.aborted).toBe(true)
+    reads[0].resolve('Retired graph')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(observer.getCurrentResult()).toMatchObject({ data: undefined, error: null, fetchStatus: 'fetching' })
+    reads[1].resolve('Current resolved graph')
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(observer.getCurrentResult()).toMatchObject({ data: 'Current resolved graph', error: null })
+  } finally {
+    stop()
+    unsubscribe()
+    client.clear()
+  }
+})
+
+it('keeps an in-flight health read and refreshes after jobs:changed without surfacing a retired read', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } })
+  let notify: (() => void) | undefined
+  const stop = subscribeKnowledgeCache(client, {
+    on: (name, listener) => {
+      if (name === 'jobs:changed') notify = () => listener({} as never)
+      return () => {}
+    }
+  })
+  const key = ['knowledgeHealth', 'vault', 'detail'],
+    reads: { signal: AbortSignal; resolve: (data: string) => void }[] = [],
+    observer = new QueryObserver(client, {
+      queryKey: key,
+      queryFn: ({ signal }) => new Promise<string>((resolve) => reads.push({ signal, resolve }))
+    }),
+    unsubscribe = observer.subscribe(() => {})
+  const settle = async () => {
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  try {
+    expect(reads).toHaveLength(1)
+    notify!()
+    expect(reads).toHaveLength(1)
+    expect(reads[0].signal.aborted).toBe(false)
+    reads[0].resolve('First authorized read')
+    await settle()
+    expect(observer.getCurrentResult().data).toBe('First authorized read')
+    for (let index = 0; index < 4 && reads.length < 2; index++) await settle()
+    expect(reads).toHaveLength(2)
+    reads[1].resolve('Current resolved read')
+    await settle()
+    expect(observer.getCurrentResult()).toMatchObject({ data: 'Current resolved read', error: null })
+  } finally {
+    stop()
+    unsubscribe()
+    client.clear()
+  }
+})
 
 it('refreshes the graph on committed health changes without querying it for queue progress alone', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity, staleTime: Infinity } } }),
