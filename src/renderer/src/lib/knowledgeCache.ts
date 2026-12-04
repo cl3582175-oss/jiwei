@@ -7,7 +7,7 @@ import type { JiweiEvents } from '@shared/types'
 export function subscribeKnowledgeCache(
   client: QueryClient,
   events: { on<K extends keyof JiweiEvents>(event: K, cb: (payload: JiweiEvents[K]) => void): () => void },
-  lifecycle?: { onInvalidated: () => void; onHealthChange: () => void }
+  lifecycle?: { onInvalidated: () => void; onHealthChange?: () => void }
 ): () => void {
   const groups = new Set([
     'knowledgeHealth',
@@ -31,6 +31,14 @@ export function subscribeKnowledgeCache(
   const isGraphRead = (query: { queryKey: readonly unknown[] }) =>
     query.queryKey[0] === 'knowledgeHealth' &&
     ['graph-quality', 'graph-quality-node', 'graph-quality-lineage'].includes(String(query.queryKey[2]))
+  const isHealthData = (query: { queryKey: readonly unknown[] }) =>
+    (query.queryKey[0] === 'knowledgeHealth' &&
+      query.queryKey[1] !== 'graph-owner' &&
+      !isHealthForm(query) &&
+      !isGraphRead(query) &&
+      !isGovernanceRead(query)) ||
+    isSourceIndex(query)
+  const isSearchData = (query: { queryKey: readonly unknown[] }) => query.queryKey[0] === 'knowledge-search'
   let subscribed = true
   const coalescedRefresh = (predicate: (query: { queryKey: readonly unknown[] }) => boolean) => {
     let refreshing = false,
@@ -53,7 +61,9 @@ export function subscribeKnowledgeCache(
     }
   }
   const refreshGraph = coalescedRefresh(isGraphRead),
-    refreshGovernance = coalescedRefresh(isGovernanceRead)
+    refreshGovernance = coalescedRefresh(isGovernanceRead),
+    refreshHealth = coalescedRefresh(isHealthData),
+    refreshSearch = coalescedRefresh(isSearchData)
   const stops = [
     events.on('knowledge:invalidated', () => {
       lifecycle?.onInvalidated()
@@ -68,21 +78,17 @@ export function subscribeKnowledgeCache(
   for (const event of ['knowledgeHealth:changed', 'jobs:changed', 'sources:changed', 'notes:changed'] as const)
     stops.push(
       events.on(event, (payload) => {
-        lifecycle?.onHealthChange()
+        lifecycle?.onHealthChange?.()
         const kind = event === 'knowledgeHealth:changed' && payload && 'kind' in payload ? payload.kind : undefined
         const retainGovernance = event === 'jobs:changed' || preservesSavedRevision(kind)
         const retainGraph = event === 'jobs:changed' || event === 'knowledgeHealth:changed'
-        const filter = {
-          predicate: (query: { queryKey: readonly unknown[] }) =>
-            (query.queryKey[0] === 'knowledgeHealth' &&
-              query.queryKey[1] !== 'graph-owner' &&
-              !isHealthForm(query) &&
-              !(retainGraph && isGraphRead(query)) &&
-              !(retainGovernance && isGovernanceRead(query))) ||
-            (query.queryKey[0] === 'knowledge-search' && event !== 'jobs:changed') ||
-            isSourceIndex(query)
-        }
-        void client.resetQueries(filter)
+        // Status and source notifications are frequent during a check. Keep the
+        // authorized list visible and coalesce the refresh instead of resetting
+        // every observer to an empty loading state.
+        void refreshHealth()
+        if (event !== 'jobs:changed') void refreshSearch()
+        if (!retainGraph) void refreshGraph()
+        if (!retainGovernance) void refreshGovernance()
         // A harmless job/review notification must not unmount a user's form.
         // Source authority changes still take the immediate reset path above;
         // every write independently checks source/version/permission in main.

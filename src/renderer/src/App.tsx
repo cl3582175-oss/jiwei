@@ -70,8 +70,7 @@ function useMainEvents(): void {
   useEffect(
     () =>
       subscribeKnowledgeCache(qc, window.jiweiEvents, {
-        onInvalidated: healthLocation.invalidateSession,
-        onHealthChange: healthLocation.resetPages
+        onInvalidated: healthLocation.invalidateSession
       }),
     [qc]
   )
