@@ -10,6 +10,8 @@ import { AuxiliaryFieldSchema } from './auxiliaryFields'
 /** New domain identities are UUIDv7; roots deliberately retain legacy identities. */
 export const DomainIdSchema = z.uuid({ version: 'v7' })
 export const LegacyIdSchema = z.string().min(1).max(64)
+/** Legacy references may be composite note-image keys: noteId:blockId:assetHash. */
+export const LegacyReferenceIdSchema = z.string().min(1).max(256)
 export const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/)
 /** A captured native input is not a persistent SourceIR revision. Retained
  * evidence keeps this exact main-owned binding instead of manufacturing one. */

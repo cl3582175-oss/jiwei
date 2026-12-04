@@ -5,6 +5,7 @@ import {
   CanonicalTextRangeSchema,
   DomainIdSchema,
   LegacyIdSchema,
+  LegacyReferenceIdSchema,
   EpochSchema,
   Sha256Schema,
   NativeEvidenceBindingSchema,
@@ -103,7 +104,10 @@ const relation = z.strictObject({
   validationState: z.enum(['verified', 'confirmed', 'suggested', 'invalid']),
   version: EpochSchema
 })
-const legacyRef = z.strictObject({ legacyType: z.enum(['block', 'segment', 'annotation', 'asset', 'chunk']), legacyId: LegacyIdSchema })
+const legacyRef = z.strictObject({
+  legacyType: z.enum(['block', 'segment', 'annotation', 'asset', 'chunk']),
+  legacyId: LegacyReferenceIdSchema
+})
 const inventorySpans = z.array(z.union([span, legacyRef]))
 const inventory = z.union([
   inventorySpans,

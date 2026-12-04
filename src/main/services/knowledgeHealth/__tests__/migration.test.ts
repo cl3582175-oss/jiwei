@@ -231,6 +231,7 @@ import { join } from 'node:path'
 import { v7 as uuidv7 } from 'uuid'
 import { payloadHash, putDerivedPayload, readDerivedPayload, registerPayloadFunctions } from '../../../db/derivedPayloads'
 import { backfillLegacyRepresentations } from '../../../db/legacyRepresentationBackfill'
+import { validateRepresentationMetadata } from '../../../db/representationMetadata'
 import { collectPhysicalIndex, createPhysicalIndex, purgeDerivedScope, validatePhysicalIndexes } from '../../../db/vectorIndexes'
 
 const now = 1000
@@ -1287,15 +1288,16 @@ describe('storage boundary regressions', () => {
     legacyChunk(annotation, sourceId, 'annotation', 'source')
     const n = uuidv7()
     note(n)
-    const assetId = uuidv7()
+    const assetId = payloadHash('image-bytes')
     conn
       .prepare('INSERT INTO asset_texts(asset_id,text,engine,updated_at) VALUES(?,?,?,?)')
       .run(assetId, '图片识别原文', 'legacy-engine', now)
-    const image = uuidv7()
+    const image = `${n}:${uuidv7()}:${assetId}`
     conn.prepare('INSERT INTO note_asset_blocks(id,note_id,asset_id,block_id) VALUES(?,?,?,?)').run(image, n, assetId, uuidv7())
     legacyChunk(image, n, 'asset', 'note')
     const original = conn.prepare('SELECT * FROM source_segments').all()
     backfillLegacyRepresentations(conn, now)
+    expect(() => validateRepresentationMetadata(conn)).not.toThrow()
     expect(conn.prepare('SELECT * FROM source_segments').all()).toEqual(original)
     const bodies = conn
       .prepare('SELECT p.bytes FROM retrieval_chunk_revisions c JOIN derived_payloads p ON p.id=c.body_payload_id')

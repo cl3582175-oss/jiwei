@@ -363,7 +363,9 @@ const journal43 = JSON.parse(readFileSync('resources/migrations/meta/_journal.js
 journal43.entries = journal43.entries.filter((entry: { idx: number }) => entry.idx <= 43)
 writeFileSync(join(prior43, 'meta/_journal.json'), JSON.stringify(journal43))
 for (const entry of journal43.entries) copyFileSync(`resources/migrations/${entry.tag}.sql`, join(prior43, `${entry.tag}.sql`))
-function inlineFixture(kind: 'projection' | 'chunk' | 'inventory' | 'safe'): { db: Database.Database; before: unknown } {
+function inlineFixture(
+  kind: 'projection' | 'chunk' | 'inventory' | 'safe' | 'asset' | 'oversize-asset'
+): { db: Database.Database; before: unknown } {
   const seed = seed42(),
     db = seed.db
   migrate(drizzle(db), { migrationsFolder: prior43 })
@@ -409,7 +411,13 @@ function inlineFixture(kind: 'projection' | 'chunk' | 'inventory' | 'safe'): { d
   ).run(
     uuidv7(),
     seed.revisionId,
-    kind === 'inventory' ? JSON.stringify([span]) : JSON.stringify([{ legacyType: 'block', legacyId: 'legacy-block' }])
+    kind === 'inventory'
+      ? JSON.stringify([span])
+      : kind === 'asset'
+        ? JSON.stringify([{ legacyType: 'asset', legacyId: `${uuidv7()}:${uuidv7()}:${'a'.repeat(64)}` }])
+        : kind === 'oversize-asset'
+          ? JSON.stringify([{ legacyType: 'asset', legacyId: 'a'.repeat(257) }])
+          : JSON.stringify([{ legacyType: 'block', legacyId: 'legacy-block' }])
   )
   return { db, before: inlineSnapshot(db) }
 }
@@ -451,6 +459,23 @@ describe('private inline locator refusal before additive upgrade', () => {
     await openDatabase()
     expect(getSqlite().prepare('SELECT ordered_source_spans FROM retrieval_projections').all()).toEqual(before)
     expect(getSqlite().prepare('SELECT count(*) n FROM __drizzle_migrations').get()).toEqual({ n: latestMigrationCount })
+  })
+  it('accepts a stored composite note-image legacy reference during startup', async () => {
+    const { db } = inlineFixture('asset')
+    db.close()
+    await openDatabase()
+    expect(
+      getSqlite()
+        .prepare(
+          "SELECT json_extract(represented,'$[0].legacyType') type, length(json_extract(represented,'$[0].legacyId')) length FROM source_content_inventory WHERE json_array_length(represented)=1"
+        )
+        .get()
+    ).toEqual({ type: 'asset', length: 138 })
+  })
+  it('still rejects a legacy reference beyond the bounded composite key limit', async () => {
+    const { db } = inlineFixture('oversize-asset')
+    db.close()
+    await expect(openDatabase()).rejects.toThrow('RAG_INLINE_METADATA_UNSAFE')
   })
   it('does not silently accept unsafe44 rows introduced by direct schema-only migration', async () => {
     const { db } = inlineFixture('projection')
